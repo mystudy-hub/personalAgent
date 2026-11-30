@@ -11,16 +11,18 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from core.agent_router import AgentRouter, RoutePolicy
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
+from core.memory_gateway import MemoryGateway
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
 from core.orchestrator import PlanParameters, build_plan
-from core.task_manager import Conflict, TaskManager
+from core.task_manager import TERMINAL, Conflict, TaskManager
 from core.worker_runtime import run_worker
 
 
@@ -67,6 +69,51 @@ class ModelDraft(BaseModel):
     goal: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
 
 
+class MemoryWriteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal["user", "project", "technical", "execution", "session"]
+    title: ShortText
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
+    source: ShortText = "user"
+    credibility: Literal["confirmed_fact", "current_design", "hypothesis", "deprecated"] = "confirmed_fact"
+    memory_key: ShortText | None = None
+    project_id: ShortText | None = None
+    tags: list[ShortText] = []
+    task_id: ShortText | None = None
+    evidence_ref: Annotated[str, StringConstraints(max_length=1000)] | None = None
+
+
+class MemoryUpdateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: ShortText
+    title: ShortText | None = None
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)] | None = None
+    tags: list[ShortText] | None = None
+    credibility: Literal["confirmed_fact", "current_design", "hypothesis", "deprecated"] | None = None
+    source: ShortText | None = None
+    evidence_ref: Annotated[str, StringConstraints(max_length=1000)] | None = None
+
+
+class MemoryArchiveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: ShortText
+
+
+class MemorySearchInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: Annotated[str, StringConstraints(max_length=500)] = ""
+    category: Literal["user", "project", "technical", "execution", "session"] | None = None
+    project_id: ShortText | None = None
+    authorized_project_id: ShortText | None = None
+    tags: list[ShortText] = []
+    include_archived: bool = False
+    limit: Annotated[int, Query(ge=1, le=200)] = 50
+
+
 def validated_plan(project_id: str, parameters: PlanParameters) -> dict:
     try:
         return build_plan(project_id, parameters)
@@ -91,8 +138,9 @@ def create_app() -> FastAPI:
         raise RuntimeError("PA_REVIEW_LIMIT must be between 1 and 10")
     origin = f"http://127.0.0.1:{port}"
     hosts = {"127.0.0.1", f"127.0.0.1:{port}"}
-    manager = TaskManager(Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3")),
-                          review_limit=review_limit)
+    db_path = Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3"))
+    manager = TaskManager(db_path, review_limit=review_limit)
+    memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
     review_grants = json.loads(os.environ.get("PA_REVIEW_DIFF_ENDPOINTS", "{}"))
     if not isinstance(review_grants, dict) or not all(
@@ -154,11 +202,17 @@ def create_app() -> FastAPI:
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+
     @app.middleware("http")
     async def authorize(request: Request, call_next):
         supplied_origin = request.headers.get("origin")
         if request.headers.get("host") not in hosts or supplied_origin not in (None, origin):
             return JSONResponse({"detail": "Invalid host or origin"}, status_code=403)
+        if request.method == "GET" and frontend_dist.is_dir() and (
+            request.url.path in ("/", "/index.html", "/favicon.ico") or request.url.path.startswith("/assets/")
+        ):
+            return await call_next(request)
         supplied = request.headers.get("authorization", "").encode()
         if not hmac.compare_digest(supplied, f"Bearer {token}".encode()):
             return JSONResponse({"detail": "Invalid session token"}, status_code=401)
@@ -202,6 +256,11 @@ def create_app() -> FastAPI:
         ):
             raise HTTPException(404, "Project not found")
         instructions = "Answer the user's question. You have no tools or repository access."
+        if body.mode == "answer":
+            prefs = await asyncio.to_thread(memory.search, category="user", limit=10)
+            if prefs:
+                pref_lines = "; ".join(f"{p['title']}: {p['content']}" for p in prefs)
+                instructions += f" Active user preferences: {pref_lines}."
         if body.mode == "task":
             instructions = (
                 "Summarize the request as an editable draft. Return only JSON with title and goal. "
@@ -262,6 +321,95 @@ def create_app() -> FastAPI:
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
 
+    @app.get("/tasks/{task_id}/events/stream")
+    async def stream_events(task_id: str, request: Request,
+                            after: Annotated[int, Query(ge=0, le=2**63-1)] = 0):
+        try:
+            await asyncio.to_thread(manager.get_task, task_id)
+        except KeyError as error:
+            raise HTTPException(404, "Task not found") from error
+        last_header = request.headers.get("last-event-id", "").strip()
+        cursor = max(after, int(last_header)) if last_header.isdigit() else after
+
+        async def event_generator():
+            nonlocal cursor
+            idle_ticks = 0
+            while not await request.is_disconnected():
+                batch = await asyncio.to_thread(manager.events, task_id, cursor, 100)
+                if batch:
+                    idle_ticks = 0
+                    for ev in batch:
+                        cursor = ev["sequence"]
+                        payload = json.dumps(ev, ensure_ascii=False)
+                        yield f"id: {cursor}\nevent: {ev['kind']}\ndata: {payload}\n\n"
+                current = await asyncio.to_thread(manager.get_task, task_id)
+                if current["status"] in TERMINAL and not batch:
+                    break
+                idle_ticks += 1
+                if idle_ticks >= 4:
+                    idle_ticks = 0
+                    yield ": keepalive\n\n"
+                await asyncio.sleep(0.25)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/approvals")
+    def list_approvals(limit: Annotated[int, Query(ge=1, le=500)] = 100):
+        return manager.list_approvals(limit)
+
+    @app.post("/api/memory/write", status_code=201)
+    def memory_write(body: MemoryWriteInput):
+        try:
+            return memory.write(**body.model_dump())
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.post("/api/memory/update")
+    def memory_update(body: MemoryUpdateInput):
+        try:
+            return memory.update(
+                body.id, title=body.title, content=body.content, tags=body.tags,
+                credibility=body.credibility, source=body.source, evidence_ref=body.evidence_ref,
+            )
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/memory/archive")
+    def memory_archive(body: MemoryArchiveInput):
+        try:
+            return memory.archive(body.id)
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.post("/api/memory/search")
+    def memory_search(body: MemorySearchInput):
+        try:
+            return memory.search(**body.model_dump())
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/api/memory/project/{project_id}")
+    def memory_by_project(project_id: str, include_archived: bool = False):
+        try:
+            return memory.list_by_project(project_id, include_archived=include_archived)
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
+
+    @app.get("/api/memory/{memory_id}")
+    def memory_get(memory_id: str):
+        try:
+            return memory.get(memory_id)
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
+
     @app.get("/tasks/{task_id}/summary")
     def task_summary(task_id: str):
         try:
@@ -295,6 +443,16 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Task not found") from error
         except Conflict as error:
             raise HTTPException(409, str(error)) from error
+
+    if frontend_dist.is_dir():
+        assets_dir = frontend_dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/")
+        @app.get("/index.html")
+        def workbench_index():
+            return FileResponse(str(frontend_dist / "index.html"))
 
     return app
 

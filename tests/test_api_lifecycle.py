@@ -444,3 +444,54 @@ class ApiLifecycleTests(unittest.TestCase):
         self.assertEqual((status, delivered["receipt"]), (200, candidate))
         self.assertEqual((repo / ".git/index").read_bytes(), index_bytes)
         self.assertEqual((repo / "untracked.txt").read_bytes(), b"keep")
+        status, approvals_list = self.request("/approvals")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(approvals_list), 2)
+
+    def test_memory_gateway_endpoints_and_sse_reconnect_resume(self):
+        project_root = self.root / "mem_proj"
+        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True)
+        self.start(step_seconds="0.1", workers="1")
+        status, project = self.request("/projects", {"name": "MemProj", "path": str(project_root)})
+        self.assertEqual(status, 200)
+
+        # Memory write -> update -> search -> archive over authenticated HTTP API
+        status, v1 = self.request("/api/memory/write", {
+            "category": "user", "memory_key": "lang", "title": "语言偏好",
+            "content": "以后用中文回复", "source": "chat", "tags": ["偏好"],
+        }, post=True)
+        self.assertEqual((status, v1["version"]), (201, 1))
+        status, v2 = self.request("/api/memory/update", {
+            "id": v1["id"], "content": "以后用英文回复",
+        }, post=True)
+        self.assertEqual((status, v2["version"]), (200, 2))
+        status, found = self.request("/api/memory/search", {"category": "user", "query": "英文"}, post=True)
+        self.assertEqual((status, [m["id"] for m in found]), (200, [v2["id"]]))
+        status, _ = self.request("/api/memory/archive", {"id": v2["id"]}, post=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("/api/memory/search", {"category": "user"}, post=True), (200, []))
+
+        # SSE stream and Last-Event-ID reconnect resume
+        status, task = self.request("/tasks", {
+            "project_id": project["id"], "submission_key": "sse-test", "title": "SSE", "goal": "Check SSE",
+        }, post=True)
+        self.assertEqual(status, 201)
+        self.wait_for(lambda: self.task(f"/tasks/{task['id']}")["status"] == "SUCCEEDED")
+        all_events = self.request(f"/tasks/{task['id']}/events")[1]
+        self.assertGreaterEqual(len(all_events), 3)
+        resume_from = all_events[1]["sequence"]
+
+        req = Request(
+            f"http://127.0.0.1:{self.port}/tasks/{task['id']}/events/stream",
+            headers={"Authorization": f"Bearer {self.token}", "Last-Event-ID": str(resume_from)},
+        )
+        with self.client.open(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            raw_sse = resp.read().decode("utf-8")
+        streamed_seqs = [
+            int(line.split(":", 1)[1].strip())
+            for line in raw_sse.splitlines()
+            if line.startswith("id:")
+        ]
+        expected_seqs = [e["sequence"] for e in all_events if e["sequence"] > resume_from]
+        self.assertEqual(streamed_seqs, expected_seqs)

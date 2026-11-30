@@ -143,7 +143,21 @@ class TaskManager:
             if version == 6:
                 db.execute("ALTER TABLE delivery_approvals ADD COLUMN candidate_store TEXT")
                 db.execute("PRAGMA user_version = 7")
-            elif version != 7:
+                version = 7
+            if version == 7:
+                db.execute("""CREATE TABLE memories (
+                    id TEXT PRIMARY KEY, memory_key TEXT NOT NULL, category TEXT NOT NULL,
+                    project_id TEXT REFERENCES projects(id), title TEXT NOT NULL,
+                    content TEXT NOT NULL, tags TEXT NOT NULL, source TEXT NOT NULL,
+                    credibility TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL,
+                    task_id TEXT REFERENCES tasks(id), evidence_ref TEXT,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                )""")
+                db.execute("CREATE INDEX memories_scope ON memories(status, category, project_id)")
+                db.execute("CREATE INDEX memories_key ON memories(memory_key, version)")
+                db.execute("PRAGMA user_version = 8")
+            elif version != 8:
                 raise RuntimeError(f"Unsupported database schema version: {version}")
 
     def deliver_next(self):
@@ -198,6 +212,16 @@ class TaskManager:
                              detail={"operation_id": approval["operation_id"], "ref": approval["target"],
                                      "commit": actual})
             return True
+
+    def list_approvals(self, limit: int = 100) -> list[dict]:
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT a.*, t.title AS task_title, t.status AS task_status
+                   FROM delivery_approvals a JOIN tasks t ON a.task_id = t.id
+                   ORDER BY a.rowid DESC LIMIT ?""",
+                (limit,),
+            )
+            return [dict(row) | {"evidence": json.loads(row["evidence"])} for row in rows]
 
     def approval(self, task_id):
         with self.connection() as db:

@@ -330,3 +330,39 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 | Hash | Message |
 |------|---------|
 | `537d04a` | feat: complete M3a isolated WSL2 Codex delivery pipeline |
+
+
+## Session 20: 推送 M3b 并完成 M4 统一记忆网关与 React 三页面工作台
+<!-- trellis-session: v=3 fp=f4b6fcd044ce427b -->
+
+**Date**: 2026-11-30
+**Task**: 推送 M3b 并完成 M4 统一记忆网关与 React 三页面工作台
+**Branch**: `main`
+
+### Summary
+
+已提交 M3b（736269b）并推送至 origin/main。随后完成 M4：新增 SQLite v8 统一记忆网关（core/memory_gateway.py，支持版本替代、归档、服务端项目作用域隔离与转义 LIKE 中文关键词检索）、6 个 /api/memory/* 接口、SSE 实时事件流与 Last-Event-ID 断线补读（/tasks/{id}/events/stream）、/approvals 列表与 React 19 + TypeScript 三页面工作台（frontend/：聊天中心、任务中心、审批中心）。后端 30 项 unittest 全部通过，前端零错误构建，且通过真实浏览器端到端验收三页面主流程与刷新持久化。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `736269b` | feat: complete M3b multi-CLI router, ACP client, and Claude Code adapter |
+
+
+## Session 21: 完成 M5 V1.0 验收、备份恢复、性能观测与部署手册
+<!-- trellis-session: v=3 fp=80aa30e9d1bc9fdf -->
+
+**Date**: 2026-11-30
+**Task**: 完成 M5 V1.0 验收、备份恢复、性能观测与部署手册
+**Branch**: `main`
+
+### Summary
+
+完成 M5（V1.0 验收）：实现 SQLite 在线热备份与校验恢复工具（scripts/backup_restore.py + tests/test_backup_restore.py）、综合验收与性能观测脚本（scripts/run_m5_acceptance.py）、部署与运维手册（docs/12-部署与运维手册.md）及 V1.0 验收报告（docs/11-V1.0验收报告.md）。实测 31 项 unittest 全部通过（44.82s），pa-worker 双引擎 probe 与跨边界往返通过，前端构建通过，/health P50 3.44ms / P95 16.3ms，并发 20 任务 0.559s，在线热备份与损坏恢复校验通过。M0–M5 全里程碑收官。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)

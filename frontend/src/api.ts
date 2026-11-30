@@ -1,0 +1,246 @@
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  project_id: string;
+  submission_key: string;
+  title: string;
+  goal: string;
+  status: string;
+  version: number;
+  checkpoint: number;
+  pending_action: string | null;
+  blocked_reason: string | null;
+  review_round: number;
+  model_calls: number;
+}
+
+export interface TaskEvent {
+  sequence: number;
+  task_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  task_id: string;
+  task_title?: string;
+  task_status?: string;
+  project_id: string;
+  executor: string;
+  base_ref: string;
+  base: string;
+  target: string;
+  candidate: string;
+  diff_digest: string;
+  expires_at: number;
+  decision: string | null;
+  decided_at: number | null;
+  comment: string | null;
+  receipt: string | null;
+  evidence: {
+    command?: string;
+    diff?: string;
+    baseline_exit?: number;
+    candidate_exit?: number;
+    coding_executor?: string;
+    review_executor?: string;
+    review?: { verdict?: string; reason?: string };
+    usage?: Record<string, number>;
+  };
+}
+
+export interface MemoryRecord {
+  id: string;
+  memory_key: string;
+  category: "user" | "project" | "technical" | "execution" | "session";
+  project_id: string | null;
+  title: string;
+  content: string;
+  tags: string[];
+  source: string;
+  credibility: "confirmed_fact" | "current_design" | "hypothesis" | "deprecated";
+  version: number;
+  status: "active" | "superseded" | "archived";
+  task_id: string | null;
+  evidence_ref: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export class ApiClient {
+  constructor(private token: string) {}
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.token}`,
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (init.body !== undefined && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(path, { ...init, headers });
+    const text = await resp.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!resp.ok) {
+      throw new Error(data?.detail || `HTTP ${resp.status}`);
+    }
+    return data as T;
+  }
+
+  health() {
+    return this.request<{ status: string }>("/health");
+  }
+
+  listProjects() {
+    return this.request<Project[]>("/projects");
+  }
+
+  registerProject(name: string, path: string) {
+    return this.request<Project>("/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, path }),
+    });
+  }
+
+  listTasks() {
+    return this.request<TaskRecord[]>("/tasks?limit=100");
+  }
+
+  submitTask(body: Record<string, unknown>) {
+    return this.request<TaskRecord>("/tasks", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  controlTask(taskId: string, action: "pause" | "resume" | "cancel") {
+    return this.request<TaskRecord>(`/tasks/${taskId}/${action}`, { method: "POST" });
+  }
+
+  getEvents(taskId: string, after = 0) {
+    return this.request<TaskEvent[]>(`/tasks/${taskId}/events?after=${after}&limit=200`);
+  }
+
+  chat(message: string, mode: "answer" | "task", projectId?: string) {
+    return this.request<{ kind: string; answer?: string; draft?: Record<string, unknown> }>("/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, mode, project_id: projectId || null }),
+    });
+  }
+
+  listApprovals() {
+    return this.request<ApprovalRecord[]>("/approvals?limit=100");
+  }
+
+  decideApproval(taskId: string, approvalId: string, decision: "approve" | "reject" | "return", comment: string) {
+    return this.request<TaskRecord>(`/tasks/${taskId}/approvals/${approvalId}`, {
+      method: "POST",
+      body: JSON.stringify({ decision, comment }),
+    });
+  }
+
+  searchMemory(body: {
+    query?: string;
+    category?: string | null;
+    project_id?: string | null;
+    authorized_project_id?: string | null;
+    tags?: string[];
+    include_archived?: boolean;
+  }) {
+    return this.request<MemoryRecord[]>("/api/memory/search", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  writeMemory(body: Record<string, unknown>) {
+    return this.request<MemoryRecord>("/api/memory/write", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  updateMemory(id: string, body: Record<string, unknown>) {
+    return this.request<MemoryRecord>("/api/memory/update", {
+      method: "POST",
+      body: JSON.stringify({ id, ...body }),
+    });
+  }
+
+  archiveMemory(id: string) {
+    return this.request<MemoryRecord>("/api/memory/archive", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+  }
+
+  /** Fetch-based SSE subscriber that carries Authorization + Last-Event-ID for lossless reconnect. */
+  subscribeTaskEvents(
+    taskId: string,
+    lastSeq: number,
+    onEvent: (ev: TaskEvent) => void,
+    onStatus: (state: string) => void,
+  ): () => void {
+    const controller = new AbortController();
+    let cursor = lastSeq;
+
+    const connect = async () => {
+      while (!controller.signal.aborted) {
+        try {
+          onStatus("connecting");
+          const resp = await fetch(`/tasks/${taskId}/events/stream?after=${cursor}`, {
+            headers: {
+              Authorization: `Bearer ${this.token}`,
+              "Last-Event-ID": String(cursor),
+            },
+            signal: controller.signal,
+          });
+          if (!resp.ok || !resp.body) {
+            onStatus(`error:${resp.status}`);
+            return;
+          }
+          onStatus("live");
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const blocks = buffer.split("\n\n");
+            buffer = blocks.pop() || "";
+            for (const block of blocks) {
+              const dataLines = block
+                .split("\n")
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trim());
+              if (dataLines.length > 0) {
+                const ev = JSON.parse(dataLines.join("\n")) as TaskEvent;
+                if (ev.sequence > cursor) {
+                  cursor = ev.sequence;
+                  onEvent(ev);
+                }
+              }
+            }
+          }
+          onStatus("closed");
+          return;
+        } catch {
+          if (controller.signal.aborted) return;
+          onStatus("reconnecting");
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+    };
+
+    void connect();
+    return () => controller.abort();
+  }
+}
