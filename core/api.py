@@ -14,6 +14,8 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
+from core.agent_router import AgentRouter, RoutePolicy
+from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
@@ -115,8 +117,19 @@ def create_app() -> FastAPI:
         ):
             raise ValueError("Configure the WSL distro, user, and project-to-[full local branch ref, full commit ID] map")
         version = os.environ.get("PA_WSL_CODEX_VERSION", DEFAULT_CODEX_VERSION)
-        csv_worker = (CodexAdapter(worker_distro, worker_user, expected_version=version),
-                      worker_distro, worker_user, worker_projects)
+        codex_adapter = CodexAdapter(worker_distro, worker_user, expected_version=version)
+        if os.environ.get("PA_WSL_CLAUDE_ENABLED") == "1":
+            claude_version = os.environ.get("PA_WSL_CLAUDE_VERSION", DEFAULT_CLAUDE_VERSION)
+            claude_adapter = ClaudeCodeAdapter(worker_distro, worker_user, expected_version=claude_version)
+            coding_order = tuple(e.strip() for e in os.environ.get("PA_CODING_ENGINES", "codex,claude_code").split(",") if e.strip())
+            review_order = tuple(e.strip() for e in os.environ.get("PA_REVIEW_ENGINES", "claude_code,codex").split(",") if e.strip())
+            router = AgentRouter(
+                [codex_adapter, claude_adapter],
+                policy=RoutePolicy(coding_order=coding_order, review_order=review_order),
+            )
+            csv_worker = (router, worker_distro, worker_user, worker_projects)
+        else:
+            csv_worker = (codex_adapter, worker_distro, worker_user, worker_projects)
 
     @asynccontextmanager
     async def lifespan(_app):

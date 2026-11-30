@@ -311,3 +311,22 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 19: 完成 M3b 多引擎路由、ACP 客户端、受控模型代理与 Claude Code 适配
+<!-- trellis-session: v=3 fp=6d07c79ed0bdf783 -->
+
+**Date**: 2026-11-30
+**Task**: 完成 M3b 多引擎路由、ACP 客户端、受控模型代理与 Claude Code 适配
+**Branch**: `main`
+
+### Summary
+
+已将 M3a 提交至本地 Git（537d04a）。随后完成 M3b：实现通用 ACP Stdio 客户端（core/acp_client.py）、受控模型代理及成对访问门禁（core/model_proxy.py）、第二引擎 ClaudeCodeAdapter/wsl_claude_worker（Read/Edit 编码与无工具纯只读审查）及 AgentRouter（失败/额度自动降级与跨引擎异构审查）并接入运行时与 API。完整 27 项单元测试全部通过；pa-worker 双引擎 probe 通过，真实 Claude API 往返待配置可达的 Anthropic 兼容端点后经 scripts/verify_m3b_cross_review.py 复验。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `537d04a` | feat: complete M3a isolated WSL2 Codex delivery pipeline |

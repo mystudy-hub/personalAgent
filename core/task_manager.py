@@ -548,7 +548,7 @@ class TaskManager:
                        (attempt.id, task["id"], json.dumps(payload)))
             self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
 
-    def finish_git_review(self, attempt, review, *, ttl):
+    def finish_git_review(self, attempt, review, *, ttl, review_executor: str | None = None):
         """Atomically fence the review lease and bind the operator decision to host evidence."""
         output = RESULT_TYPES["review"].model_validate(review)
         if not 0 < ttl <= 86400:
@@ -575,14 +575,18 @@ class TaskManager:
                                     blocked_reason=output.reason if exhausted else None)
                 return None
             approval_id = uuid4().hex
+            evidence_doc = {
+                **{k: evidence[k] for k in ("command", "diff", "baseline_exit", "candidate_exit",
+                                            "baseline_log", "candidate_log")},
+                "coding_attempt": artifact["attempt_id"], "review_attempt": attempt.id,
+                "coding_executor": evidence.get("executor"),
+                "usage": evidence.get("usage"),
+                "review": output.model_dump(),
+            }
+            if review_executor is not None:
+                evidence_doc["review_executor"] = review_executor
             binding = dict(evidence, id=approval_id, task_id=task["id"], project_id=task["project_id"],
-                           expires_at=now + ttl, evidence=json.dumps({
-                               **{k: evidence[k] for k in ("command", "diff", "baseline_exit", "candidate_exit",
-                                                           "baseline_log", "candidate_log")},
-                               "coding_attempt": artifact["attempt_id"], "review_attempt": attempt.id,
-                               "usage": evidence.get("usage"),
-                               "review": output.model_dump(),
-                           }))
+                           expires_at=now + ttl, evidence=json.dumps(evidence_doc))
             db.execute("""INSERT INTO delivery_approvals
                 (id,task_id,project_id,executor,base_ref,base,target,candidate,diff_digest,evidence,expires_at,candidate_store)
                 VALUES (:id,:task_id,:project_id,:executor,:base_ref,:base,:target,:candidate,:diff_digest,

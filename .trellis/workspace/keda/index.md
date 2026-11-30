@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 18
+- **Total Sessions**: 19
 - **Last Active**: 2026-11-30
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~313 | Active |
+| `journal-1.md` | ~332 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 19 | 2026-11-30 | 完成 M3b 多引擎路由、ACP 客户端、受控模型代理与 Claude Code 适配 | `537d04a` | `main` |
 | 18 | 2026-11-30 | 完成 M3a 专用 WSL2 部署与真实 Codex 端到端验收 | - | `main` |
 | 17 | 2026-11-30 | 补齐 M3a 最小 CLIAdapter、真实 Research 与全套 22 项回归测试 | - | `main` |
 | 16 | 2026-11-30 | 定稿多 CLI 架构评审修订与 M3 分阶段基线 | - | `main` |
