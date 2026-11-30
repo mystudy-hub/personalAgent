@@ -1,8 +1,10 @@
 """SQLite persistence for projects, tasks and their ordered events."""
 
 import json
+import hashlib
 import os
 import sqlite3
+import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +14,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core.worker_protocol import CodingResult, RESULT_TYPES, evidence_problem
+from core.git_delivery import DeliveryConflict, check_delivery_digest, create_delivery_ref, delivery_diff, read_delivery_ref
+from core.git_candidate import import_reviewed_candidate
 
 
 SCHEMA = (
@@ -118,9 +122,124 @@ class TaskManager:
             if version == 3:
                 for statement in ROLE_SCHEMA:
                     db.execute(statement)
-                db.execute("PRAGMA user_version = 4")
-            elif version != 4:
+                version = 4
+            if version == 4:
+                db.execute("""CREATE TABLE delivery_approvals (
+                    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+                    project_id TEXT NOT NULL REFERENCES projects(id), executor TEXT NOT NULL,
+                    base_ref TEXT NOT NULL, base TEXT NOT NULL, target TEXT NOT NULL,
+                    candidate TEXT NOT NULL, diff_digest TEXT NOT NULL, evidence TEXT NOT NULL,
+                    expires_at REAL NOT NULL, decision TEXT, decided_at REAL,
+                    decided_by TEXT, comment TEXT, receipt TEXT
+                )""")
+                db.execute("""CREATE UNIQUE INDEX pending_approval ON delivery_approvals(task_id)
+                              WHERE decision IS NULL""")
+                db.execute("PRAGMA user_version = 5")
+                version = 5
+            if version == 5:
+                db.execute("ALTER TABLE delivery_approvals ADD COLUMN operation_id TEXT")
+                db.execute("PRAGMA user_version = 6")
+                version = 6
+            if version == 6:
+                db.execute("ALTER TABLE delivery_approvals ADD COLUMN candidate_store TEXT")
+                db.execute("PRAGMA user_version = 7")
+            elif version != 7:
                 raise RuntimeError(f"Unsupported database schema version: {version}")
+
+    def deliver_next(self):
+        query = """SELECT a.*, p.path FROM delivery_approvals a
+                   JOIN tasks t ON a.task_id=t.id AND a.project_id=t.project_id
+                   JOIN projects p ON p.id=t.project_id
+                   WHERE a.decision='approve' AND a.receipt IS NULL AND t.status='RUNNING'
+                   ORDER BY a.rowid LIMIT 1"""
+        with self.connection() as db:
+            pending = db.execute(query).fetchone()
+        if pending is None:
+            return False
+        with self.connection(write=True) as db:
+            approval = db.execute(query).fetchone()
+            if approval is None:
+                return False
+            repo = Path(approval["path"])
+            task = self._load(db, approval["task_id"])
+            try:
+                actual = read_delivery_ref(repo, approval["target"])
+                if actual is not None:
+                    if not approval["operation_id"] or actual != approval["candidate"]:
+                        raise DeliveryConflict(f"Delivery target already points to {actual}")
+                elif task["pending_action"]:
+                    paused = task["pending_action"] == "pause"
+                    self._transition(db, task, "delivery.interrupted",
+                                     status="PAUSED" if paused else "CANCELLED",
+                                     resume_status="RUNNING" if paused else None, pending_action=None)
+                    return True
+                elif self.clock() >= approval["expires_at"]:
+                    raise DeliveryConflict("Delivery approval expired")
+                else:
+                    if read_delivery_ref(repo, approval["base_ref"]) != approval["base"]:
+                        raise DeliveryConflict("Approved baseline has changed")
+                    store = Path(approval["candidate_store"]) if approval["candidate_store"] else repo
+                    check_delivery_digest(store, approval["base"], approval["candidate"], approval["diff_digest"])
+                    if not approval["operation_id"]:
+                        db.execute("UPDATE delivery_approvals SET operation_id=? WHERE id=?",
+                                   (uuid4().hex, approval["id"]))
+                        return True
+                    if approval["candidate_store"]:
+                        import_reviewed_candidate(store, repo, approval["base"], approval["candidate"],
+                                                  approval["diff_digest"])
+                    actual = create_delivery_ref(repo, approval["base_ref"], approval["base"],
+                                                 approval["target"], approval["candidate"])
+            except (ValueError, DeliveryConflict, subprocess.SubprocessError, OSError) as error:
+                self._transition(db, task, "delivery.blocked", status="BLOCKED",
+                                 pending_action=None, blocked_reason=str(error))
+                return True
+            db.execute("UPDATE delivery_approvals SET receipt=? WHERE id=?", (actual, approval["id"]))
+            self._transition(db, task, "delivery.completed", status="SUCCEEDED", pending_action=None,
+                             detail={"operation_id": approval["operation_id"], "ref": approval["target"],
+                                     "commit": actual})
+            return True
+
+    def approval(self, task_id):
+        with self.connection() as db:
+            self._load(db, task_id)
+            row = db.execute("""SELECT * FROM delivery_approvals WHERE task_id = ?
+                                ORDER BY rowid DESC LIMIT 1""", (task_id,)).fetchone()
+            if row is None:
+                raise KeyError("No delivery approval for this task")
+            return dict(row) | {"evidence": json.loads(row["evidence"])}
+
+    def decide_approval(self, task_id, approval_id, decision, comment):
+        if decision not in {"approve", "reject", "return"}:
+            raise ValueError("Invalid approval decision")
+        if decision == "return" and not comment.strip():
+            raise ValueError("Returning a candidate requires a comment")
+        with self.connection(write=True) as db:
+            task = self._load(db, task_id)
+            row = db.execute("""SELECT * FROM delivery_approvals
+                                WHERE id = ? AND task_id = ? AND project_id = ?""",
+                             (approval_id, task_id, task["project_id"])).fetchone()
+            if row is None:
+                raise KeyError("Approval not found")
+            if row["decision"] == decision and row["comment"] == comment:
+                return task
+            if row["decision"] is not None or task["status"] != "WAITING_APPROVAL":
+                raise Conflict("Approval is no longer pending")
+            now = self.clock()
+            changes = {}
+            if row["expires_at"] <= now:
+                decision = "expired"
+                changes.update(status="BLOCKED", blocked_reason="Delivery approval expired")
+            elif decision == "return":
+                rounds = task["review_round"] + 1
+                exhausted = rounds >= self.review_limit
+                changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=1,
+                               review_round=rounds, blocked_reason="Review limit reached" if exhausted else None)
+            else:
+                changes["status"] = "RUNNING" if decision == "approve" else "CANCELLED"
+            db.execute("""UPDATE delivery_approvals SET decision=?, decided_at=?, decided_by=?,
+                          comment=? WHERE id=?""", (decision, now, "local_operator", comment, approval_id))
+            return self._transition(db, task, "delivery_decision",
+                                    detail={"approval_id": approval_id, "decision": decision}, **changes)
 
     @staticmethod
     def _task(row):
@@ -223,6 +342,11 @@ class TaskManager:
                     if pending == "cancel":
                         return task
                     return self._transition(db, task, "task.cancel_requested", pending_action="cancel")
+                db.execute(
+                    """UPDATE delivery_approvals SET decision='revoked', decided_at=?,
+                       decided_by='local_operator' WHERE task_id=? AND decision IS NULL""",
+                    (self.clock(), task_id),
+                )
                 return self._transition(db, task, "task.cancelled", status="CANCELLED",
                                         pending_action=None, resume_status=None)
             if action == "pause":
@@ -304,7 +428,16 @@ class TaskManager:
             ).fetchall()
             for row in expired:
                 task = self._load(db, row["task_id"])
-                self._close_attempt(db, task, row["id"], "expired", now)
+                external = db.execute(
+                    """SELECT 1 FROM events WHERE task_id=? AND kind='coding.call_reserved'
+                       AND json_extract(payload, '$.attempt_id')=?""",
+                    (row["task_id"], row["id"]),
+                ).fetchone()
+                if external:
+                    self._close_attempt(db, task, row["id"], "expired", now, status="BLOCKED",
+                                        blocked_reason="Expired Coding lease; WSL cleanup unconfirmed")
+                else:
+                    self._close_attempt(db, task, row["id"], "expired", now)
             row = db.execute(
                 "SELECT * FROM tasks WHERE status IN ('CREATED', 'READY') ORDER BY rowid LIMIT 1",
             ).fetchone()
@@ -340,11 +473,122 @@ class TaskManager:
     def reserve_main_call(self, attempt: Attempt) -> bool:
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if (task is None or task["status"] != "PLANNING" or task["pending_action"] == "cancel"
+            if (task is None or task["status"] != "PLANNING" or task["pending_action"]
                     or task["model_calls"] >= 2):
                 return False
             self._transition(db, task, "main.call_reserved", model_calls=task["model_calls"] + 1)
             return True
+
+    def reserve_coding_call(self, attempt: Attempt, engine: str, limit: int) -> bool:
+        with self.connection(write=True) as db:
+            task = self._live_task(db, attempt, self.clock())
+            if not task or self._node_id(task) != "coding" or task["pending_action"]:
+                return False
+            count, duplicate = db.execute(
+                """SELECT count(*) FILTER (WHERE json_extract(payload, '$.engine') = ?),
+                          coalesce(max(json_extract(payload, '$.attempt_id') = ?), 0)
+                   FROM events WHERE task_id=? AND kind='coding.call_reserved'""",
+                (engine, attempt.id, attempt.task_id),
+            ).fetchone()
+            if duplicate or count >= limit:
+                return False
+            self._event(db, task, "coding.call_reserved", attempt_id=attempt.id, engine=engine)
+            return True
+
+    def reserve_research_call(self, attempt, limit):
+        with self.connection(write=True) as db:
+            task = self._live_task(db, attempt, self.clock())
+            if (not task or self._node_id(task) != "research" or task["pending_action"]
+                    or task["model_calls"] >= limit):
+                return False
+            self._transition(db, task, "research.call_reserved", model_calls=task["model_calls"] + 1)
+            return True
+
+    def reserve_review_call(self, attempt, limit):
+        with self.connection(write=True) as db:
+            task = self._live_task(db, attempt, self.clock())
+            if (not task or self._node_id(task) != "review" or task["pending_action"]
+                    or task["model_calls"] >= limit):
+                return False
+            self._transition(db, task, "review.call_reserved", model_calls=task["model_calls"] + 1)
+            return True
+
+    def block_attempt(self, attempt, reason, *, cleanup_unconfirmed=False):
+        with self.connection(write=True) as db:
+            now = self.clock()
+            task = self._live_task(db, attempt, now)
+            if task is None:
+                return
+            if task["pending_action"] and not cleanup_unconfirmed:
+                self._close_attempt(db, task, attempt.id, "released", now)
+            else:
+                self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
+                                    blocked_reason=reason)
+
+    def record_tested_candidate(self, attempt, *, store, base_ref, base, candidate, target,
+                                executor, baseline_log, candidate_log, baseline_exit, candidate_exit,
+                                usage=None):
+        """Called by the host after isolated regressions; no public candidate submission API."""
+        diff = delivery_diff(store, base, candidate)
+        payload = {
+            "kind": "tested_git_candidate", "candidate_store": str(store.resolve(strict=True)),
+            "base_ref": base_ref, "base": base, "candidate": candidate, "target": target,
+            "executor": executor, "diff_digest": hashlib.sha256(diff).hexdigest(),
+            "diff": diff.decode("utf-8", errors="backslashreplace"),
+            "command": "python -B -m unittest -v", "baseline_exit": baseline_exit,
+            "candidate_exit": candidate_exit, "baseline_log": baseline_log, "candidate_log": candidate_log,
+            "usage": usage,
+        }
+        with self.connection(write=True) as db:
+            now = self.clock()
+            task = self._live_task(db, attempt, now)
+            if task is None or self._node_id(task) != "coding" or task["pending_action"]:
+                raise Conflict("Coding attempt cannot publish candidate")
+            db.execute("INSERT INTO artifacts VALUES (?, ?, 'coding', ?)",
+                       (attempt.id, task["id"], json.dumps(payload)))
+            self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
+
+    def finish_git_review(self, attempt, review, *, ttl):
+        """Atomically fence the review lease and bind the operator decision to host evidence."""
+        output = RESULT_TYPES["review"].model_validate(review)
+        if not 0 < ttl <= 86400:
+            raise ValueError("Invalid approval lifetime")
+        with self.connection(write=True) as db:
+            now = self.clock()
+            task = self._live_task(db, attempt, now)
+            if task is None or self._node_id(task) != "review" or task["pending_action"]:
+                raise Conflict("Review attempt cannot sign off")
+            artifact = self._artifact(db, task["id"], "coding")
+            if (not artifact or artifact["attempt_id"] != output.candidate_id
+                    or artifact["payload"].get("kind") != "tested_git_candidate"):
+                raise Conflict("Review must identify the current tested Git candidate")
+            evidence = artifact["payload"]
+            if evidence["baseline_exit"] != 1 or evidence["candidate_exit"] != 0:
+                output = output.model_copy(update={"verdict": "revise", "reason": "Regression evidence failed"})
+            db.execute("INSERT INTO artifacts VALUES (?, ?, 'review', ?)",
+                       (attempt.id, task["id"], output.model_dump_json()))
+            if output.verdict == "revise":
+                rounds = task["review_round"] + 1
+                exhausted = rounds >= self.review_limit
+                self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=1, review_round=rounds,
+                                    status="BLOCKED" if exhausted else "READY",
+                                    blocked_reason=output.reason if exhausted else None)
+                return None
+            approval_id = uuid4().hex
+            binding = dict(evidence, id=approval_id, task_id=task["id"], project_id=task["project_id"],
+                           expires_at=now + ttl, evidence=json.dumps({
+                               **{k: evidence[k] for k in ("command", "diff", "baseline_exit", "candidate_exit",
+                                                           "baseline_log", "candidate_log")},
+                               "coding_attempt": artifact["attempt_id"], "review_attempt": attempt.id,
+                               "usage": evidence.get("usage"),
+                               "review": output.model_dump(),
+                           }))
+            db.execute("""INSERT INTO delivery_approvals
+                (id,task_id,project_id,executor,base_ref,base,target,candidate,diff_digest,evidence,expires_at,candidate_store)
+                VALUES (:id,:task_id,:project_id,:executor,:base_ref,:base,:target,:candidate,:diff_digest,
+                        :evidence,:expires_at,:candidate_store)""", binding)
+            self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
+            return approval_id
 
     def _finish_role(self, db, task, attempt, result, now):
         node_id = self._node_id(task)
@@ -393,16 +637,19 @@ class TaskManager:
             self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
 
     def advance(self, attempt: Attempt, lease_seconds: float, *, finished=False, release=False,
-                result=None, settling=False) -> bool:
-        """Advance a live attempt. A settling caller closes its stream before acknowledging cancellation."""
+                result=None, settling=False, cleaning=False) -> bool:
+        """Advance a live attempt. A settling caller closes its stream before acknowledging control."""
         with self.connection(write=True) as db:
             now = self.clock()
             task = self._live_task(db, attempt, now)
             if task is None:
                 return False
+            if cleaning:
+                db.execute("UPDATE attempts SET lease_until=? WHERE id=?", (now + lease_seconds, attempt.id))
+                return True
+            if settling and task["pending_action"]:
+                return False
             if task["pending_action"] == "cancel":
-                if settling:
-                    return False
                 self._close_attempt(db, task, attempt.id, "cancelled", now)
             elif finished:
                 self._finish_role(db, task, attempt, result, now)

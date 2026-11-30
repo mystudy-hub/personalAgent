@@ -243,3 +243,71 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 15: 升级为多 CLI Agent 统一调度架构
+<!-- trellis-session: v=3 fp=51b0d33fcc1dbfaa -->
+
+**Date**: 2026-11-30
+**Task**: 升级为多 CLI Agent 统一调度架构
+**Branch**: `main`
+
+### Summary
+
+将 Personal Agent 从 Codex 专用架构调整为多 CLI Agent 统一调度架构（支持 Codex、Claude Code、Pi、DSH、Qoder）。保留单写者状态机、租约恢复与 WSL2 隔离交付底座，新增 6 项核心 CLI Adapter 契约、通用 ACP/JSON 流驱动、受控模型代理隔离及异构交叉审查路由，其余四种 CLI 须先通过 6.6 同等沙箱门禁再入池。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 16: 定稿多 CLI 架构评审修订与 M3 分阶段基线
+<!-- trellis-session: v=3 fp=de4d75a70aa07123 -->
+
+**Date**: 2026-11-30
+**Task**: 定稿多 CLI 架构评审修订与 M3 分阶段基线
+**Branch**: `main`
+
+### Summary
+
+采纳交叉评审意见修订规划书：受控模型代理改为 CLI 主进程可达而项目/测试子进程不可达的成对验收门禁并按项目与尝试限流；租约续期保持由运行时单调时钟独立驱动并新增静默超租期测试夹具；将 M3 拆分为 M3a 单引擎真实开发闭环与 M3b 第二引擎路由及异构审查两个可独立验收增量，并消除 git diff --check 行尾空白。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 17: 补齐 M3a 最小 CLIAdapter、真实 Research 与全套 22 项回归测试
+<!-- trellis-session: v=3 fp=d7a0fdf06a56fc41 -->
+
+**Date**: 2026-11-30
+**Task**: 补齐 M3a 最小 CLIAdapter、真实 Research 与全套 22 项回归测试
+**Branch**: `main`
+
+### Summary
+
+抽离最小 CLIAdapter 契约（core/cli_adapter.py）并让 CodexAdapter 实现能力声明；在 worker_runtime.py 接入基于固定基线与模型授权的真实 Research 节点；补齐 CLI 长静默超租期续租与取消清理测试、真实 Research 测试及 HTTP 审批黑盒生命周期测试，全部 22 项 unittest 通过；同步规划书 M3a 实现与 CLAUDE.md。剩余唯一签收门禁为真实 Windows 服务身份下的专用 WSL2 发行版部署与端到端实测。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 18: 完成 M3a 专用 WSL2 部署与真实 Codex 端到端验收
+<!-- trellis-session: v=3 fp=ea6da35787e580ca -->
+
+**Date**: 2026-11-30
+**Task**: 完成 M3a 专用 WSL2 部署与真实 Codex 端到端验收
+**Branch**: `main`
+
+### Summary
+
+基于最小 ubuntu-base-22.04.5 创建专用隔离 WSL2 发行版 pa-worker（非 root paworker，关闭 automount/interop，安装 codex-cli 0.172.0、/opt/personal-agent/worker.pyz 与 pa_csv 禁网 codex.toml）。通过 check_m3_worker_deployment.py、check_m3_wsl_roundtrip.py（树一致 7594bb1c7f17cedf4a98845647e51ee99646a879）及新增脚本 verify_m3a_e2e.py 的真实批准交付与拒绝终止双路径验收；期间修复了 review_git_candidate 剥离 Markdown JSON 围栏及 wsl_codex_worker 落盘提示词。M3a 正式闭环完成。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)

@@ -2,7 +2,9 @@
 
 import asyncio
 import hmac
+import json
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -13,12 +15,20 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from core.model_adapter import ModelError, ResponsesModel
+from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
+from core.github_metadata import GitHubMetadata, MetadataUnavailable
 from core.orchestrator import PlanParameters, build_plan
 from core.task_manager import Conflict, TaskManager
 from core.worker_runtime import run_worker
 
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class ApprovalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["approve", "reject", "return"]
+    comment: Annotated[str, StringConstraints(max_length=2000)] = ""
 
 
 class ProjectInput(BaseModel):
@@ -82,6 +92,31 @@ def create_app() -> FastAPI:
     manager = TaskManager(Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3")),
                           review_limit=review_limit)
     model = ResponsesModel.from_environment()
+    review_grants = json.loads(os.environ.get("PA_REVIEW_DIFF_ENDPOINTS", "{}"))
+    if not isinstance(review_grants, dict) or not all(
+        isinstance(value, str) for value in review_grants.values()
+    ):
+        raise ValueError("PA_REVIEW_DIFF_ENDPOINTS must map project IDs to Responses endpoint URLs")
+    model_call_limit = int(os.environ.get("PA_TASK_MODEL_CALL_LIMIT", "6"))
+    if model_call_limit < 2:
+        raise ValueError("PA_TASK_MODEL_CALL_LIMIT must allow the two Main planning requests")
+    github = GitHubMetadata(json.loads(os.environ.get("PA_GITHUB_REPOSITORIES", "{}")),
+                            os.environ.get("PA_GITHUB_METADATA_TOKEN", ""))
+    csv_worker = None
+    worker_distro = os.environ.get("PA_WSL_WORKER_DISTRO")
+    worker_user = os.environ.get("PA_WSL_WORKER_USER")
+    worker_projects = json.loads(os.environ.get("PA_CSV_WORKER_PROJECTS", "{}"))
+    if worker_distro or worker_user or worker_projects:
+        if not worker_distro or not worker_user or not isinstance(worker_projects, dict) or not all(
+            isinstance(binding, list) and len(binding) == 2
+            and isinstance(binding[0], str) and binding[0].startswith("refs/heads/")
+            and isinstance(binding[1], str) and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", binding[1])
+            for binding in worker_projects.values()
+        ):
+            raise ValueError("Configure the WSL distro, user, and project-to-[full local branch ref, full commit ID] map")
+        version = os.environ.get("PA_WSL_CODEX_VERSION", DEFAULT_CODEX_VERSION)
+        csv_worker = (CodexAdapter(worker_distro, worker_user, expected_version=version),
+                      worker_distro, worker_user, worker_projects)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -92,12 +127,15 @@ def create_app() -> FastAPI:
                 for _ in range(workers):
                     group.create_task(run_worker(
                         manager, stop, step_seconds=step_seconds, lease_seconds=lease_seconds, model=model,
+                        review_grants=review_grants, model_call_limit=model_call_limit,
+                        csv_worker=csv_worker,
                     ))
                 try:
                     yield
                 finally:
                     stop.set()
         finally:
+            await github.close()
             if model is not None:
                 await model.close()
 
@@ -130,6 +168,17 @@ def create_app() -> FastAPI:
     @app.get("/projects")
     def list_projects():
         return manager.list_projects()
+
+    @app.get("/projects/{project_id}/github/metadata")
+    async def github_metadata(project_id: str):
+        if not await asyncio.to_thread(manager.project_exists, project_id):
+            raise HTTPException(404, "Project not found")
+        try:
+            return await github.metadata(project_id)
+        except KeyError as error:
+            raise HTTPException(404, "No GitHub repository registered for project") from error
+        except MetadataUnavailable as error:
+            raise HTTPException(502, str(error)) from error
 
     @app.post("/chat")
     async def chat(body: ChatInput):
@@ -206,6 +255,24 @@ def create_app() -> FastAPI:
             return manager.summary(task_id)
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
+
+    @app.get("/tasks/{task_id}/approval")
+    def approval(task_id: str):
+        try:
+            return manager.approval(task_id)
+        except KeyError as error:
+            raise HTTPException(404, "Task or approval not found") from error
+
+    @app.post("/tasks/{task_id}/approvals/{approval_id}")
+    def decide_approval(task_id: str, approval_id: str, body: ApprovalInput):
+        try:
+            return manager.decide_approval(task_id, approval_id, body.decision, body.comment)
+        except KeyError as error:
+            raise HTTPException(404, "Task or approval not found") from error
+        except Conflict as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
 
     @app.post("/tasks/{task_id}/{action}")
     def control_task(task_id: str, action: Literal["pause", "resume", "cancel"]):

@@ -1,0 +1,210 @@
+"""End-to-end M3a verification against a dedicated WSL2 distro and real Codex CLI."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from core.git_delivery import read_delivery_ref
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, timeout=30,
+    ).stdout.strip()
+
+
+def snapshot(repo: Path):
+    return (
+        git(repo, "symbolic-ref", "HEAD"),
+        git(repo, "rev-parse", "HEAD"),
+        git(repo, "status", "--porcelain"),
+        (repo / ".git/index").read_bytes(),
+    )
+
+
+def load_model_env_from_wsl(source_distro: str) -> dict[str, str]:
+    script = (
+        "import json, os, pathlib, tomllib; "
+        "p = pathlib.Path.home()/'.codex/config.toml'; "
+        "d = tomllib.loads(p.read_text(encoding='utf-8')); "
+        "cfg = d['model_providers'][d['model_provider']]; "
+        "tok = cfg.get('experimental_bearer_token') or os.environ.get(cfg.get('env_key','OPENAI_API_KEY'), ''); "
+        "print(json.dumps({'url': cfg['base_url'], 'model': d['model'], 'token': tok}))"
+    )
+    raw = subprocess.run(
+        ["wsl.exe", "-d", source_distro, "--exec", "/usr/bin/python3.11", "-c", script],
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+    ).stdout
+    data = json.loads(raw)
+    return {
+        "PA_MODEL_BASE_URL": data["url"].rstrip("/"),
+        "PA_MODEL_NAME": data["model"],
+        "PA_MODEL_API_KEY": data["token"],
+    }
+
+
+def api_request(opener, port: int, token: str, route: str, body=None, *, post: bool = False):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = Request(f"http://127.0.0.1:{port}{route}", data, headers, method="POST" if post else None)
+    try:
+        with opener.open(req, timeout=10) as resp:
+            return resp.status, json.load(resp)
+    except HTTPError as resp:
+        with resp:
+            return resp.code, json.load(resp)
+
+
+def wait_for(predicate, timeout: float, label: str):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            value = predicate()
+            if value:
+                return value
+        except URLError:
+            pass
+        time.sleep(0.25)
+    raise TimeoutError(f"Timed out waiting for: {label}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--distro", default="pa-worker")
+    parser.add_argument("--user", default="paworker")
+    parser.add_argument("--model-source-distro", default="Ubuntu-22.04")
+    args = parser.parse_args()
+
+    model_env = load_model_env_from_wsl(args.model_source_distro)
+    opener = build_opener(ProxyHandler({}))
+    token = secrets.token_hex(16)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    with tempfile.TemporaryDirectory(prefix="pa-m3a-e2e-") as temp:
+        base_dir = Path(temp)
+        repo = base_dir / "csv-repo"
+        db_path = base_dir / "pa.sqlite3"
+        subprocess.run([sys.executable, "-B", str(ROOT / "scripts/init_csv_fixture.py"), str(repo)],
+                       check=True, capture_output=True, timeout=20)
+        git(repo, "config", "core.autocrlf", "true")
+        (repo / "untracked.txt").write_bytes(b"operator-local-note\n")
+        base_commit = git(repo, "rev-parse", "HEAD")
+        before = snapshot(repo)
+
+        # Register project ahead of time so PA_CSV_WORKER_PROJECTS and PA_REVIEW_DIFF_ENDPOINTS can bind its ID.
+        from core.task_manager import TaskManager
+        tm = TaskManager(db_path)
+        tm.migrate()
+        project = tm.register_project("CSV-Fixture", repo)
+        project_id = project["id"]
+        responses_endpoint = model_env["PA_MODEL_BASE_URL"].rstrip("/") + "/responses"
+
+        env = dict(os.environ)
+        env.update(model_env)
+        env.update(
+            PA_SESSION_TOKEN=token,
+            PA_PORT=str(port),
+            PA_DB_PATH=str(db_path),
+            PA_SIM_WORKERS="1",
+            PA_SIM_STEP_SECONDS="0.1",
+            PA_SIM_LEASE_SECONDS="5",
+            PA_WSL_WORKER_DISTRO=args.distro,
+            PA_WSL_WORKER_USER=args.user,
+            PA_CSV_WORKER_PROJECTS=json.dumps({project_id: ["refs/heads/main", base_commit]}),
+            PA_REVIEW_DIFF_ENDPOINTS=json.dumps({project_id: responses_endpoint}),
+        )
+        server_log = base_dir / "server.log"
+        log_handle = server_log.open("wb")
+        server = subprocess.Popen(
+            [sys.executable, "-B", "-m", "core.api"], cwd=str(ROOT), env=env,
+            stdout=log_handle, stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for(lambda: api_request(opener, port, token, "/health")[0] == 200, 15, "service health")
+            print(f"PASS service started on 127.0.0.1:{port} (distro={args.distro}, user={args.user})", flush=True)
+
+            def submit_and_wait_approval(key: str):
+                params = {"project_id": project_id, "template": "csv_blank_line",
+                          "source_file": "csv_import.py", "test": "unittest"}
+                status, task = api_request(opener, port, token, "/tasks", {
+                    "project_id": project_id, "submission_key": key, "title": "Fix CSV blank line",
+                    "goal": "Fix physically empty CSV line producing an extra empty record",
+                    "plan_parameters": params,
+                }, post=True)
+                assert status == 201, f"submit failed: {status} {task}"
+                tid = task["id"]
+
+                def check_done():
+                    _, current = api_request(opener, port, token, f"/tasks/{tid}")
+                    if current["status"] in ("BLOCKED", "FAILED", "CANCELLED"):
+                        raise RuntimeError(f"Task {tid} stopped unexpectedly: {current}")
+                    return current["status"] == "WAITING_APPROVAL"
+
+                wait_for(check_done, 180, f"task {tid} WAITING_APPROVAL")
+                assert snapshot(repo) == before, "Repository changed before approval"
+                status, approval = api_request(opener, port, token, f"/tasks/{tid}/approval")
+                assert status == 200, f"approval fetch failed: {status} {approval}"
+                ev = approval["evidence"]
+                assert ev["baseline_exit"] == 1 and ev["candidate_exit"] == 0, f"bad evidence: {ev}"
+                return tid, approval
+
+            # 1. Approve path
+            approve_tid, approve_rec = submit_and_wait_approval("m3a-approve")
+            print(f"PASS approve path reached WAITING_APPROVAL (task={approve_tid}, candidate={approve_rec['candidate'][:12]}, usage={approve_rec['evidence'].get('usage')})", flush=True)
+            status, task = api_request(
+                opener, port, token, f"/tasks/{approve_tid}/approvals/{approve_rec['id']}",
+                {"decision": "approve", "comment": "M3a e2e approve"}, post=True,
+            )
+            assert status == 200 and task["status"] == "RUNNING"
+            wait_for(lambda: api_request(opener, port, token, f"/tasks/{approve_tid}")[1]["status"] == "SUCCEEDED",
+                     30, "approved delivery SUCCEEDED")
+            delivered_ref = read_delivery_ref(repo, approve_rec["target"])
+            assert delivered_ref == approve_rec["candidate"], f"ref mismatch: {delivered_ref}"
+            _, final_approval = api_request(opener, port, token, f"/tasks/{approve_tid}/approval")
+            assert final_approval["receipt"] == approve_rec["candidate"]
+            assert snapshot(repo) == before, "Approve delivery modified checkout"
+            print(f"PASS approve delivery verified: {approve_rec['target']} -> {delivered_ref[:12]} (checkout untouched)", flush=True)
+
+            # 2. Reject path
+            reject_tid, reject_rec = submit_and_wait_approval("m3a-reject")
+            status, task = api_request(
+                opener, port, token, f"/tasks/{reject_tid}/approvals/{reject_rec['id']}",
+                {"decision": "reject", "comment": "M3a e2e reject"}, post=True,
+            )
+            assert status == 200 and task["status"] == "CANCELLED"
+            assert read_delivery_ref(repo, reject_rec["target"]) is None
+            assert snapshot(repo) == before, "Reject modified checkout"
+            print(f"PASS reject path verified: task={reject_tid} CANCELLED, no branch created", flush=True)
+        except Exception:
+            log_handle.flush()
+            tail = server_log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            print("--- server.log tail ---\n" + "\n".join(tail), file=sys.stderr, flush=True)
+            raise
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+            log_handle.close()
+
+
+if __name__ == "__main__":
+    main()

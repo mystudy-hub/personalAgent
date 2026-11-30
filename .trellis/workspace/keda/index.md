@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 14
-- **Last Active**: 2026-11-27
+- **Total Sessions**: 18
+- **Last Active**: 2026-11-30
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~245 | Active |
+| `journal-1.md` | ~313 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,10 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 18 | 2026-11-30 | 完成 M3a 专用 WSL2 部署与真实 Codex 端到端验收 | - | `main` |
+| 17 | 2026-11-30 | 补齐 M3a 最小 CLIAdapter、真实 Research 与全套 22 项回归测试 | - | `main` |
+| 16 | 2026-11-30 | 定稿多 CLI 架构评审修订与 M3 分阶段基线 | - | `main` |
+| 15 | 2026-11-30 | 升级为多 CLI Agent 统一调度架构 | - | `main` |
 | 14 | 2026-11-27 | 修复 M2 模型断流与取消 | - | `main` |
 | 13 | 2026-11-27 | 确认 M3 Windows 控制服务与专用 WSL2 Worker | - | `main` |
 | 12 | 2026-11-27 | 完成 M2 Agent 协作与审查验收 | - | `main` |

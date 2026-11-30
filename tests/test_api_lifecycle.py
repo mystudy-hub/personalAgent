@@ -16,8 +16,13 @@ from threading import Event, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from core.git_candidate import build_candidate
+from core.git_delivery import read_delivery_ref
+from core.git_snapshot import SourceFile
 from core.model_adapter import ModelError, ResponsesModel
+from core.orchestrator import PlanParameters, build_plan
 from core.task_manager import TaskManager
+from core.worker_protocol import simulate_role
 from core.worker_runtime import run_worker
 
 
@@ -316,6 +321,19 @@ class ApiLifecycleTests(unittest.TestCase):
         self.assertEqual(self.request(slow + "/cancel", post=True)[0], 200)
         self.wait_for(lambda: self.task(slow)["status"] == "CANCELLED", timeout=3)
         self.assertTrue(model.stream_closed.wait(2), "Cancelled Main still has an open model stream")
+        model.stream_started.clear()
+        model.stream_closed.clear()
+        status, paused_task = self.request("/tasks", {
+            "project_id": project["id"], "submission_key": "pause-stream", "title": "CSV",
+            "goal": "heartbeat", "model_plan": True,
+        })
+        self.assertEqual(status, 201)
+        paused = "/tasks/" + paused_task["id"]
+        self.assertTrue(model.stream_started.wait(3))
+        self.assertEqual(self.request(paused + "/pause", post=True)[0], 200)
+        self.wait_for(lambda: self.task(paused)["status"] == "PAUSED", timeout=3)
+        self.assertTrue(model.stream_closed.wait(2), "Paused Main still has an open model stream")
+        self.assertEqual(self.task(paused)["model_calls"], 1)
         broken = submit("truncated")
         self.wait_for(lambda: self.task(broken)["status"] == "BLOCKED")
         self.assertIn("Model connection closed", self.task(broken)["blocked_reason"])
@@ -352,3 +370,77 @@ class ApiLifecycleTests(unittest.TestCase):
         self.assertEqual((current["status"], current["active_attempt_id"], current["model_calls"]),
                          ("CREATED", None, 1))
         self.assertEqual(manager.events(task["id"], 0, 100)[-1]["kind"], "attempt.released")
+
+    def test_approval_endpoints_enforce_auth_and_deliver_or_reject_branches(self):
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "-b", "main", "--quiet", "--template=", str(repo)], check=True)
+        (repo / "csv_import.py").write_bytes(b"# baseline\n")
+        subprocess.run(["git", "-C", str(repo), "add", "csv_import.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
+             "-c", "commit.gpgsign=false", "commit", "-m", "baseline"],
+            check=True, capture_output=True,
+        )
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        (repo / "untracked.txt").write_bytes(b"keep")
+        index_bytes = (repo / ".git/index").read_bytes()
+
+        db_path = self.root / "m1.sqlite3"
+        manager = TaskManager(db_path)
+        manager.migrate()
+        project = manager.register_project("CSV", repo)
+        params = PlanParameters(project_id=project["id"], template="csv_blank_line",
+                                source_file="csv_import.py", test="unittest")
+        plan = build_plan(project["id"], params)
+
+        def seed_waiting_approval(key, target_ref):
+            task, _ = manager.submit(project["id"], key, "CSV", "Repair", plan=plan)
+            store = self.root / f"store-{key}.git"
+            candidate = build_candidate(repo, store, base, {"csv_import.py"},
+                                        [SourceFile("csv_import.py", "100644", b"# fixed\n")])
+            r = manager.claim("seed", 5)
+            manager.advance(r, 5, finished=True, result=simulate_role("research", None))
+            c = manager.claim("seed", 5)
+            manager.record_tested_candidate(
+                c, store=store, base_ref="refs/heads/main", base=base, candidate=candidate,
+                target=target_ref, executor="codex", baseline_log="fail", candidate_log="pass",
+                baseline_exit=1, candidate_exit=0,
+            )
+            rev = manager.claim("seed", 5)
+            approval_id = manager.finish_git_review(
+                rev, {"candidate_id": c.id, "verdict": "pass", "reason": "ok"}, ttl=3600,
+            )
+            return task["id"], approval_id, candidate
+
+        approved_id, approved_aid, candidate = seed_waiting_approval("approve", "refs/heads/pa/api-approved")
+        rejected_id, rejected_aid, _ = seed_waiting_approval("reject", "refs/heads/pa/api-rejected")
+
+        self.start(step_seconds="0.1", workers="1")
+        # Auth and origin enforcement on approval endpoints
+        self.assertEqual(self.request(f"/tasks/{approved_id}/approval", headers={"Authorization": ""})[0], 401)
+        self.assertEqual(self.request(f"/tasks/{approved_id}/approvals/{approved_aid}",
+                                      {"decision": "approve"}, post=True,
+                                      headers={"Origin": "https://evil.invalid"})[0], 403)
+        # Return without comment is rejected with 422
+        self.assertEqual(self.request(f"/tasks/{rejected_id}/approvals/{rejected_aid}",
+                                      {"decision": "return", "comment": "   "}, post=True)[0], 422)
+        # Fetch approval details and reject
+        status, record = self.request(f"/tasks/{rejected_id}/approval")
+        self.assertEqual((status, record["id"], record["executor"]), (200, rejected_aid, "codex"))
+        status, task = self.request(f"/tasks/{rejected_id}/approvals/{rejected_aid}",
+                                    {"decision": "reject", "comment": "No"}, post=True)
+        self.assertEqual((status, task["status"]), (200, "CANCELLED"))
+        self.assertEqual(self.request(f"/tasks/{rejected_id}/approvals/{rejected_aid}",
+                                      {"decision": "approve"}, post=True)[0], 409)
+        self.assertIsNone(read_delivery_ref(repo, "refs/heads/pa/api-rejected"))
+
+        # Approve and verify live worker delivers branch without touching checkout
+        status, task = self.request(f"/tasks/{approved_id}/approvals/{approved_aid}",
+                                    {"decision": "approve"}, post=True)
+        self.assertEqual((status, task["status"]), (200, "RUNNING"))
+        self.wait_for(lambda: self.task(f"/tasks/{approved_id}")["status"] == "SUCCEEDED")
+        self.assertEqual(read_delivery_ref(repo, "refs/heads/pa/api-approved"), candidate)
+        status, delivered = self.request(f"/tasks/{approved_id}/approval")
+        self.assertEqual((status, delivered["receipt"]), (200, candidate))
+        self.assertEqual((repo / ".git/index").read_bytes(), index_bytes)
+        self.assertEqual((repo / "untracked.txt").read_bytes(), b"keep")

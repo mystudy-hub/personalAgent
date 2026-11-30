@@ -24,6 +24,30 @@ class TaskManagerTests(unittest.TestCase):
         task, _ = self.manager.submit(project["id"], "draft-1", "CSV", "Skip empty lines")
         return task["id"]
 
+    def test_expired_coding_reservation_requires_cleanup_before_reclaim(self):
+        self.manager.migrate()
+        project = self.manager.register_project("Fixture", self.path)
+        parameters = PlanParameters(project_id=project["id"], template="csv_blank_line",
+                                    source_file="csv_import.py", test="unittest")
+        task, _ = self.manager.submit(project["id"], "expiry", "CSV", "Repair",
+                                      plan=build_plan(project["id"], parameters))
+        research = self.manager.claim("worker", 5)
+        self.manager.advance(research, 5, finished=True, result=simulate_role("research", None))
+        coding = self.manager.claim("worker", 5)
+        self.assertTrue(self.manager.reserve_coding_call(coding, "codex", 3))
+        self.now += 6
+        self.assertIsNone(self.manager.claim("replacement", 5))
+        self.assertEqual(self.manager.get_task(task["id"])["status"], "BLOCKED")
+
+    def test_unconfirmed_cleanup_blocks_pending_cancellation(self):
+        task_id = self.new_task()
+        attempt = self.manager.claim("worker", 5)
+        self.manager.control(task_id, "cancel")
+        self.manager.block_attempt(attempt, "WSL cleanup unconfirmed", cleanup_unconfirmed=True)
+        task = self.manager.get_task(task_id)
+        self.assertEqual(task["status"], "BLOCKED")
+        self.assertEqual(task["blocked_reason"], "WSL cleanup unconfirmed")
+
     def test_concurrent_submission_and_restart_keep_one_task_and_event(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory)
