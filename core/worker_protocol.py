@@ -12,19 +12,19 @@ class RoleResult(BaseModel):
 
 class ResearchResult(RoleResult):
     kind: Literal["findings"] = "findings"
-    source_file: Literal["csv_import.py"]
+    source_file: str = Field(min_length=1, max_length=260)
     finding: str = Field(min_length=1, max_length=1000)
 
 
 class TestEvidence(RoleResult):
-    command: Literal["python -B -m unittest -v"]
+    command: str = Field(min_length=1, max_length=500)
     baseline_exit: int
     candidate_exit: int
 
 
 class CodingResult(RoleResult):
     kind: Literal["candidate"] = "candidate"
-    source_file: Literal["csv_import.py"]
+    source_file: str = Field(min_length=1, max_length=260)
     change: str = Field(min_length=1, max_length=2000)
     digest: str = Field(pattern="^[0-9a-f]{64}$")
     evidence: TestEvidence | None = None

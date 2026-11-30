@@ -4,6 +4,7 @@ import {
   ApprovalRecord,
   MemoryRecord,
   Project,
+  ProjectStructure,
   TaskEvent,
   TaskRecord,
 } from "./api";
@@ -60,12 +61,17 @@ export default function App() {
   const [memQuery, setMemQuery] = useState("");
   const [memScope, setMemScope] = useState<"user" | "project">("user");
 
-  // Task state
+  // Task & V1.1 Project Config state
   const [projName, setProjName] = useState("");
   const [projPath, setProjPath] = useState("");
-  const [taskTitle, setTaskTitle] = useState("修复 CSV 导入空行");
-  const [taskGoal, setTaskGoal] = useState("修复 CSV 导入遇到空行产生多余记录的问题，保留引号内多行与空字段");
-  const [useCsvTemplate, setUseCsvTemplate] = useState(true);
+  const [cfgBaseRef, setCfgBaseRef] = useState("refs/heads/main");
+  const [cfgTestCmd, setCfgTestCmd] = useState("python3 -B -m unittest -v");
+  const [cfgAllowedPaths, setCfgAllowedPaths] = useState("");
+  const [projStructure, setProjStructure] = useState<ProjectStructure | null>(null);
+  const [taskTemplate, setTaskTemplate] = useState<"repo_change" | "csv_blank_line" | "none">("repo_change");
+  const [targetFilesInput, setTargetFilesInput] = useState("");
+  const [taskTitle, setTaskTitle] = useState("通用代码修改任务");
+  const [taskGoal, setTaskGoal] = useState("根据目标修改授权文件并运行项目回归测试");
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [taskEvents, setTaskEvents] = useState<TaskEvent[]>([]);
   const [sseStatus, setSseStatus] = useState("idle");
@@ -273,6 +279,37 @@ export default function App() {
     }
   };
 
+  const handleSaveProjectConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selectedProjectId) return;
+    try {
+      const cmd = cfgTestCmd.trim().split(/\s+/).filter(Boolean);
+      const paths = cfgAllowedPaths.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      await client.setProjectConfig(selectedProjectId, {
+        base_ref: cfgBaseRef.trim() || "refs/heads/main",
+        test_command: cmd,
+        allowed_paths: paths,
+      });
+      setBannerError("");
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInspectStructure = async () => {
+    if (!client || !selectedProjectId) return;
+    try {
+      const info = await client.getProjectStructure(selectedProjectId);
+      setProjStructure(info);
+      if (!cfgAllowedPaths.trim() && info.files.length > 0) {
+        setCfgAllowedPaths(info.files.slice(0, 20).join(", "));
+      }
+      setBannerError("");
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !selectedProjectId || !taskTitle.trim() || !taskGoal.trim()) return;
@@ -283,12 +320,19 @@ export default function App() {
         title: taskTitle.trim(),
         goal: taskGoal.trim(),
       };
-      if (useCsvTemplate) {
+      if (taskTemplate === "csv_blank_line") {
         body.plan_parameters = {
           project_id: selectedProjectId,
           template: "csv_blank_line",
           source_file: "csv_import.py",
           test: "unittest",
+        };
+      } else if (taskTemplate === "repo_change") {
+        const targets = targetFilesInput.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+        body.plan_parameters = {
+          project_id: selectedProjectId,
+          template: "repo_change",
+          target_files: targets,
         };
       }
       const created = await client.submitTask(body);
@@ -598,6 +642,48 @@ export default function App() {
                 </section>
 
                 <section className="card">
+                  <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                    <h2 style={{ margin: 0 }}>项目执行配置与结构扫描（V1.1）</h2>
+                    <button className="btn" type="button" disabled={!selectedProjectId} onClick={() => void handleInspectStructure()}>
+                      扫描项目结构
+                    </button>
+                  </div>
+                  <form onSubmit={handleSaveProjectConfig}>
+                    <div className="row" style={{ marginBottom: 8 }}>
+                      <input
+                        placeholder="基线分支 (如 refs/heads/main)"
+                        value={cfgBaseRef}
+                        onChange={(e) => setCfgBaseRef(e.target.value)}
+                        style={{ width: 190 }}
+                      />
+                      <input
+                        placeholder="回归测试命令 (如 python3 -B -m unittest -v)"
+                        value={cfgTestCmd}
+                        onChange={(e) => setCfgTestCmd(e.target.value)}
+                        style={{ flex: 1 }}
+                      />
+                    </div>
+                    <div className="row">
+                      <input
+                        placeholder="授权相对路径白名单（逗号分隔，如 src/app.py, tests/test_app.py）"
+                        value={cfgAllowedPaths}
+                        onChange={(e) => setCfgAllowedPaths(e.target.value)}
+                        style={{ flex: 1 }}
+                      />
+                      <button className="btn primary" type="submit" disabled={!selectedProjectId}>
+                        保存配置
+                      </button>
+                    </div>
+                  </form>
+                  {projStructure && (
+                    <div className="muted" style={{ marginTop: 8 }}>
+                      分支 {projStructure.branch} ({projStructure.commit.slice(0, 12)}) · 共 {projStructure.file_count} 个受控文件 ·{" "}
+                      {Object.entries(projStructure.extensions).map(([k, v]) => `${k}:${v}`).join(" / ")}
+                    </div>
+                  )}
+                </section>
+
+                <section className="card">
                   <h2>创建任务</h2>
                   <form onSubmit={handleCreateTask}>
                     <div className="field">
@@ -608,16 +694,25 @@ export default function App() {
                       <label>任务目标</label>
                       <textarea rows={2} value={taskGoal} onChange={(e) => setTaskGoal(e.target.value)} />
                     </div>
-                    <div className="row" style={{ justifyContent: "space-between" }}>
-                      <label className="muted">
+                    <div className="row" style={{ marginBottom: 8 }}>
+                      <select
+                        aria-label="任务模板"
+                        value={taskTemplate}
+                        onChange={(e) => setTaskTemplate(e.target.value as "repo_change" | "csv_blank_line" | "none")}
+                        style={{ width: 220 }}
+                      >
+                        <option value="repo_change">通用本地仓库开发 (repo_change)</option>
+                        <option value="csv_blank_line">CSV 验收模板 (csv_blank_line)</option>
+                        <option value="none">轻量模拟步骤</option>
+                      </select>
+                      {taskTemplate === "repo_change" && (
                         <input
-                          type="checkbox"
-                          checked={useCsvTemplate}
-                          onChange={(e) => setUseCsvTemplate(e.target.checked)}
-                          style={{ width: "auto", marginRight: 6 }}
+                          placeholder="目标修改文件（逗号分隔，须在授权白名单内）"
+                          value={targetFilesInput}
+                          onChange={(e) => setTargetFilesInput(e.target.value)}
+                          style={{ flex: 1 }}
                         />
-                        使用 CSV 空行修复模板（Research → Coding → Review）
-                      </label>
+                      )}
                       <button className="btn primary" type="submit" disabled={!selectedProjectId}>
                         提交任务
                       </button>

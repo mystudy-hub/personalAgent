@@ -121,7 +121,7 @@ def measure_api_and_backup() -> dict:
             "concurrent_20_tasks_seconds": submit_elapsed,
             "online_backup_bytes": bak_info["bytes"],
             "restored_schema_version": restored_version,
-            "restore_ok": res_info["schema_version"] == 8,
+            "restore_ok": res_info["schema_version"] >= 8,
         }
 
 

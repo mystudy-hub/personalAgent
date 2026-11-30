@@ -366,3 +366,22 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 22: 完成 V1.1 通用本地 Git 仓库泛化与项目管理增强
+<!-- trellis-session: v=3 fp=c4574de7f29516ad -->
+
+**Date**: 2026-11-30
+**Task**: 完成 V1.1 通用本地 Git 仓库泛化与项目管理增强
+**Branch**: `main`
+
+### Summary
+
+已推送 M4+M5（82430e8）。随后完成 V1.1：SQLite 升至 v9 新增 project_configs 表（GET/PUT /projects/{id}/config），实现只读项目结构扫描（core/project_inspector.py 与 GET /projects/{id}/structure），在 orchestrator/worker_protocol 新增通用 repo_change 模板（严格校检 allowed_paths 与防路径穿越），实现通用多目录隔离编码与自定义断网回归测试（core/wsl_repo_worker.py、core/repo_execution.py，打包安装入 pa-worker）并接入 worker_runtime 与 React 工作台。实测非 CSV 多目录仓库在 pa-worker 断网回归通过，33 项 unittest 与前端构建全部通过。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `82430e8` | feat: complete M4 memory gateway, React workbench, and M5 V1.0 acceptance |

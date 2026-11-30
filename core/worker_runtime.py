@@ -17,6 +17,7 @@ from core.csv_scope import CSV_SOURCE
 from core.git_delivery import read_delivery_ref
 from core.git_snapshot import read_source_files
 from core.orchestrator import parse_model_plan
+from core.repo_execution import collect_repo_evidence, generate_repo_candidate
 from core.task_manager import Conflict, TaskManager
 from core.worker_protocol import ResearchResult, ReviewResult, simulate_role
 
@@ -312,6 +313,112 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
         await asyncio.to_thread(manager.block_attempt, attempt, "CSV Coding execution or evidence collection failed")
 
 
+async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuration):
+    adapter_or_router, distro, user, _csv_projects = configuration
+    task = await asyncio.to_thread(manager.get_task, attempt.task_id)
+    plan = task.get("plan") or {}
+    cfg = await asyncio.to_thread(manager.get_project_config, task["project_id"])
+    if cfg is None:
+        await asyncio.to_thread(manager.block_attempt, attempt, "Project execution config not set")
+        return
+    project = await asyncio.to_thread(manager.get_project, task["project_id"])
+    repo = Path(project["path"])
+    base_ref = cfg["base_ref"]
+    allowed_paths = cfg["allowed_paths"]
+    test_command = cfg["test_command"]
+    target_files = plan.get("target_files") or []
+    require_fail = bool(plan.get("require_failing_baseline", False))
+    preferred = cfg.get("coding_engine")
+    candidates = (adapter_or_router.coding_candidates(task["project_id"], preferred_engine=preferred)
+                  if isinstance(adapter_or_router, AgentRouter) else [adapter_or_router])
+
+    async def execute():
+        base_commit = await asyncio.to_thread(read_delivery_ref, repo, base_ref)
+        if not base_commit:
+            raise ValueError(f"Configured base_ref {base_ref} does not exist")
+        if not candidates:
+            raise ValueError("No coding CLI engine available in router")
+        last_error: Exception | None = None
+        selected_engine = None
+        candidate = None
+        store = None
+        for idx, adapter in enumerate(candidates):
+            engine = adapter.engine_id if isinstance(getattr(adapter, "engine_id", None), str) else "codex"
+            try:
+                await adapter.probe()
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                logger.warning("Repo coding engine %s probe failed; trying fallback: %s", engine, error)
+                last_error = error
+                continue
+            if not await asyncio.to_thread(manager.reserve_coding_call, attempt, engine, 3):
+                last_error = ValueError(f"{engine} attempt budget unavailable")
+                continue
+            candidate_store = (
+                manager.database.resolve().parent / "candidates"
+                / (attempt.id + ("" if idx == 0 else f"-{engine}") + ".git")
+            )
+            try:
+                candidate = await generate_repo_candidate(
+                    distro=distro, user=user, engine=engine, repo=repo, store=candidate_store,
+                    base=base_commit, allowed_paths=allowed_paths, target_files=target_files,
+                    goal=task["goal"], test_command=test_command,
+                )
+                selected_engine = engine
+                store = candidate_store
+                break
+            except CleanupUnconfirmed:
+                raise
+            except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+                logger.warning("Repo coding engine %s failed; trying fallback: %s", engine, error)
+                last_error = error
+                continue
+        if candidate is None or store is None or selected_engine is None:
+            raise last_error or ValueError("All repo coding engines failed or exhausted budget")
+        regression = asyncio.create_task(asyncio.to_thread(
+            collect_repo_evidence, repo=repo, store=store, base=base_commit,
+            candidate=candidate.commit, allowed_paths=allowed_paths, test_command=test_command,
+            distro=distro, user=user, require_failing_baseline=require_fail,
+        ))
+        try:
+            evidence = await asyncio.shield(regression)
+        except asyncio.CancelledError:
+            await asyncio.gather(regression, return_exceptions=True)
+            raise
+        if stop.is_set():
+            raise asyncio.CancelledError
+        await asyncio.to_thread(
+            manager.record_tested_candidate, attempt, store=store, base_ref=base_ref,
+            base=base_commit, candidate=candidate.commit, target=f"refs/heads/pa/{attempt.task_id}",
+            executor=selected_engine, usage=candidate.usage, **evidence,
+        )
+
+    running = asyncio.create_task(execute())
+    try:
+        while not running.done():
+            await asyncio.wait({running}, timeout=min(0.1, lease_seconds / 3))
+            if not running.done() and (
+                stop.is_set() or not await asyncio.to_thread(manager.advance, attempt, lease_seconds, settling=True)
+            ):
+                running.cancel()
+                while not running.done():
+                    await asyncio.wait({running}, timeout=min(0.1, lease_seconds / 3))
+                    if not running.done():
+                        await asyncio.to_thread(manager.advance, attempt, lease_seconds, cleaning=True)
+                break
+        await running
+    except asyncio.CancelledError:
+        await asyncio.to_thread(manager.advance, attempt, lease_seconds, release=True)
+    except CleanupUnconfirmed:
+        await asyncio.to_thread(manager.block_attempt, attempt, "WSL process cleanup unconfirmed",
+                                cleanup_unconfirmed=True)
+    except ValueError as error:
+        logger.warning("Repo Coding attempt rejected: %s", error)
+        await asyncio.to_thread(manager.block_attempt, attempt, f"Repo Coding rejected: {error}")
+    except Exception:
+        logger.exception("Repo Coding attempt failed")
+        await asyncio.to_thread(manager.block_attempt, attempt, "Repo Coding execution or evidence collection failed")
+
+
 async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds: float,
                      lease_seconds: float, model: ResponsesModel | None = None,
                      review_grants=None, model_call_limit=6, csv_worker=None) -> None:
@@ -329,11 +436,17 @@ async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds:
                 await finish_planning(manager, attempt, model, stop, lease_seconds)
                 continue
             if attempt.node_id == "research" and csv_worker is not None:
-                await research_csv_project(manager, attempt, stop, lease_seconds,
-                                           model, review_grants or {}, model_call_limit, csv_worker)
-                continue
+                task_row = await asyncio.to_thread(manager.get_task, attempt.task_id)
+                if (task_row.get("plan") or {}).get("template") == "csv_blank_line":
+                    await research_csv_project(manager, attempt, stop, lease_seconds,
+                                               model, review_grants or {}, model_call_limit, csv_worker)
+                    continue
             if attempt.node_id == "coding" and csv_worker is not None:
-                await finish_csv_coding(manager, attempt, stop, lease_seconds, csv_worker)
+                task_row = await asyncio.to_thread(manager.get_task, attempt.task_id)
+                if (task_row.get("plan") or {}).get("template") == "repo_change":
+                    await finish_repo_coding(manager, attempt, stop, lease_seconds, csv_worker)
+                else:
+                    await finish_csv_coding(manager, attempt, stop, lease_seconds, csv_worker)
                 continue
             if attempt.node_id == "review":
                 candidate = await asyncio.to_thread(manager.role_input, attempt)

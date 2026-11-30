@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from core.agent_router import AgentRouter, RoutePolicy
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
@@ -21,7 +21,8 @@ from core.memory_gateway import MemoryGateway
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
-from core.orchestrator import PlanParameters, build_plan
+from core.orchestrator import AnyPlanParameters, PlanParameters, RepoChangeParameters, build_plan
+from core.project_inspector import inspect_project_structure, validate_repo_relative_path
 from core.task_manager import TERMINAL, Conflict, TaskManager
 from core.worker_runtime import run_worker
 
@@ -40,6 +41,16 @@ class ProjectInput(BaseModel):
     path: Annotated[str, StringConstraints(min_length=1, max_length=32767)]
 
 
+class ProjectConfigInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_ref: ShortText = "refs/heads/main"
+    test_command: list[ShortText] = Field(min_length=1, max_length=20)
+    allowed_paths: list[ShortText] = Field(min_length=1, max_length=100)
+    coding_engine: ShortText | None = None
+    review_engine: ShortText | None = None
+
+
 class TaskFields(BaseModel):
     project_id: ShortText
     title: ShortText
@@ -47,12 +58,12 @@ class TaskFields(BaseModel):
 
 
 class DraftInput(TaskFields):
-    plan_parameters: PlanParameters
+    plan_parameters: AnyPlanParameters
 
 
 class TaskInput(TaskFields):
     submission_key: ShortText
-    plan_parameters: PlanParameters | None = None
+    plan_parameters: AnyPlanParameters | None = None
     model_plan: bool = False
 
 
@@ -114,9 +125,10 @@ class MemorySearchInput(BaseModel):
     limit: Annotated[int, Query(ge=1, le=200)] = 50
 
 
-def validated_plan(project_id: str, parameters: PlanParameters) -> dict:
+def validated_plan(project_id: str, parameters: PlanParameters | RepoChangeParameters,
+                   *, allowed_paths: list[str] | None = None) -> dict:
     try:
-        return build_plan(project_id, parameters)
+        return build_plan(project_id, parameters, allowed_paths=allowed_paths)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
 
@@ -236,6 +248,43 @@ def create_app() -> FastAPI:
     def list_projects():
         return manager.list_projects()
 
+    @app.get("/projects/{project_id}/config")
+    def get_project_config(project_id: str):
+        try:
+            config = manager.get_project_config(project_id)
+        except KeyError as error:
+            raise HTTPException(404, "Project not found") from error
+        if config is None:
+            raise HTTPException(404, "Project execution config not set")
+        return config
+
+    @app.put("/projects/{project_id}/config")
+    def set_project_config(project_id: str, body: ProjectConfigInput):
+        try:
+            clean_paths = [validate_repo_relative_path(p) for p in body.allowed_paths]
+            return manager.set_project_config(
+                project_id,
+                base_ref=body.base_ref,
+                test_command=body.test_command,
+                allowed_paths=clean_paths,
+                coding_engine=body.coding_engine,
+                review_engine=body.review_engine,
+            )
+        except KeyError as error:
+            raise HTTPException(404, "Project not found") from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/projects/{project_id}/structure")
+    def project_structure(project_id: str, ref: str = "HEAD"):
+        try:
+            project = manager.get_project(project_id)
+            return inspect_project_structure(Path(project["path"]), ref=ref)
+        except KeyError as error:
+            raise HTTPException(404, "Project not found") from error
+        except Exception as error:
+            raise HTTPException(422, f"Unable to inspect Git structure: {error}") from error
+
     @app.get("/projects/{project_id}/github/metadata")
     async def github_metadata(project_id: str):
         if not await asyncio.to_thread(manager.project_exists, project_id):
@@ -279,18 +328,29 @@ def create_app() -> FastAPI:
             "project_id": body.project_id, "submission_key": uuid4().hex, "model_plan": True,
         }}
 
+    def _resolve_plan(project_id: str, parameters: PlanParameters | RepoChangeParameters) -> dict:
+        allowed_paths = None
+        if isinstance(parameters, RepoChangeParameters):
+            cfg = manager.get_project_config(project_id)
+            if cfg is None:
+                raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
+            allowed_paths = cfg["allowed_paths"]
+        return validated_plan(project_id, parameters, allowed_paths=allowed_paths)
+
     @app.post("/chat/drafts")
     def create_draft(body: DraftInput):
         if not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
-        plan = validated_plan(body.project_id, body.plan_parameters)
+        plan = _resolve_plan(body.project_id, body.plan_parameters)
         return {"draft": body.model_dump() | {"submission_key": uuid4().hex}, "plan": plan}
 
     @app.post("/tasks", status_code=201)
     def submit_task(body: TaskInput, response: Response):
         if body.model_plan and body.plan_parameters:
             raise HTTPException(422, "Choose a submitted plan or Main planning")
-        plan = validated_plan(body.project_id, body.plan_parameters) if body.plan_parameters else None
+        if body.plan_parameters and not manager.project_exists(body.project_id):
+            raise HTTPException(404, "Project not found")
+        plan = _resolve_plan(body.project_id, body.plan_parameters) if body.plan_parameters else None
         try:
             task, created = manager.submit(body.project_id, body.submission_key, body.title, body.goal,
                                            plan=plan, model_plan=body.model_plan)

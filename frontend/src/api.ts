@@ -4,6 +4,25 @@ export interface Project {
   path: string;
 }
 
+export interface ProjectConfig {
+  project_id: string;
+  base_ref: string;
+  test_command: string[];
+  allowed_paths: string[];
+  coding_engine: string | null;
+  review_engine: string | null;
+  updated_at?: string;
+}
+
+export interface ProjectStructure {
+  branch: string;
+  commit: string;
+  file_count: number;
+  truncated: boolean;
+  extensions: Record<string, number>;
+  files: string[];
+}
+
 export interface TaskRecord {
   id: string;
   project_id: string;
@@ -107,6 +126,27 @@ export class ApiClient {
       method: "POST",
       body: JSON.stringify({ name, path }),
     });
+  }
+
+  getProjectConfig(projectId: string) {
+    return this.request<ProjectConfig>(`/projects/${projectId}/config`);
+  }
+
+  setProjectConfig(projectId: string, body: {
+    base_ref: string;
+    test_command: string[];
+    allowed_paths: string[];
+    coding_engine?: string | null;
+    review_engine?: string | null;
+  }) {
+    return this.request<ProjectConfig>(`/projects/${projectId}/config`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  }
+
+  getProjectStructure(projectId: string) {
+    return this.request<ProjectStructure>(`/projects/${projectId}/structure`);
   }
 
   listTasks() {

@@ -157,7 +157,19 @@ class TaskManager:
                 db.execute("CREATE INDEX memories_scope ON memories(status, category, project_id)")
                 db.execute("CREATE INDEX memories_key ON memories(memory_key, version)")
                 db.execute("PRAGMA user_version = 8")
-            elif version != 8:
+                version = 8
+            if version == 8:
+                db.execute("""CREATE TABLE project_configs (
+                    project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                    base_ref TEXT NOT NULL,
+                    test_command TEXT NOT NULL,
+                    allowed_paths TEXT NOT NULL,
+                    coding_engine TEXT,
+                    review_engine TEXT,
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                )""")
+                db.execute("PRAGMA user_version = 9")
+            elif version != 9:
                 raise RuntimeError(f"Unsupported database schema version: {version}")
 
     def deliver_next(self):
@@ -314,6 +326,57 @@ class TaskManager:
     def project_exists(self, project_id: str) -> bool:
         with self.connection() as db:
             return db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is not None
+
+    def get_project(self, project_id: str) -> dict:
+        with self.connection() as db:
+            row = db.execute("SELECT id, name, path FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                raise KeyError("Project not found")
+            return dict(row)
+
+    def set_project_config(self, project_id: str, *, base_ref: str, test_command: list[str],
+                           allowed_paths: list[str], coding_engine: str | None = None,
+                           review_engine: str | None = None) -> dict:
+        if not base_ref.startswith("refs/heads/"):
+            raise ValueError("base_ref must be a full local branch reference (refs/heads/...)")
+        if not test_command or not all(isinstance(part, str) and part.strip() for part in test_command):
+            raise ValueError("test_command must be a non-empty list of command arguments")
+        if not allowed_paths:
+            raise ValueError("allowed_paths must contain at least one repository relative path")
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            db.execute(
+                """INSERT INTO project_configs
+                   (project_id, base_ref, test_command, allowed_paths, coding_engine, review_engine)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(project_id) DO UPDATE SET
+                     base_ref=excluded.base_ref,
+                     test_command=excluded.test_command,
+                     allowed_paths=excluded.allowed_paths,
+                     coding_engine=excluded.coding_engine,
+                     review_engine=excluded.review_engine,
+                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
+                (project_id, base_ref, json.dumps(test_command, ensure_ascii=False),
+                 json.dumps(allowed_paths, ensure_ascii=False), coding_engine, review_engine),
+            )
+            row = db.execute("SELECT * FROM project_configs WHERE project_id = ?", (project_id,)).fetchone()
+            return dict(row) | {
+                "test_command": json.loads(row["test_command"]),
+                "allowed_paths": json.loads(row["allowed_paths"]),
+            }
+
+    def get_project_config(self, project_id: str) -> dict | None:
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            row = db.execute("SELECT * FROM project_configs WHERE project_id = ?", (project_id,)).fetchone()
+            if row is None:
+                return None
+            return dict(row) | {
+                "test_command": json.loads(row["test_command"]),
+                "allowed_paths": json.loads(row["allowed_paths"]),
+            }
 
     def submit(self, project_id: str, key: str, title: str, goal: str, *,
                plan=None, model_plan: bool = False) -> tuple[dict, bool]:
@@ -551,7 +614,8 @@ class TaskManager:
 
     def record_tested_candidate(self, attempt, *, store, base_ref, base, candidate, target,
                                 executor, baseline_log, candidate_log, baseline_exit, candidate_exit,
-                                usage=None):
+                                usage=None, command: str = "python -B -m unittest -v",
+                                require_failing_baseline: bool = True):
         """Called by the host after isolated regressions; no public candidate submission API."""
         diff = delivery_diff(store, base, candidate)
         payload = {
@@ -559,9 +623,9 @@ class TaskManager:
             "base_ref": base_ref, "base": base, "candidate": candidate, "target": target,
             "executor": executor, "diff_digest": hashlib.sha256(diff).hexdigest(),
             "diff": diff.decode("utf-8", errors="backslashreplace"),
-            "command": "python -B -m unittest -v", "baseline_exit": baseline_exit,
+            "command": command, "baseline_exit": baseline_exit,
             "candidate_exit": candidate_exit, "baseline_log": baseline_log, "candidate_log": candidate_log,
-            "usage": usage,
+            "usage": usage, "require_failing_baseline": require_failing_baseline,
         }
         with self.connection(write=True) as db:
             now = self.clock()
@@ -587,7 +651,8 @@ class TaskManager:
                     or artifact["payload"].get("kind") != "tested_git_candidate"):
                 raise Conflict("Review must identify the current tested Git candidate")
             evidence = artifact["payload"]
-            if evidence["baseline_exit"] != 1 or evidence["candidate_exit"] != 0:
+            require_fail = evidence.get("require_failing_baseline", True)
+            if (require_fail and evidence["baseline_exit"] == 0) or evidence["candidate_exit"] != 0:
                 output = output.model_copy(update={"verdict": "revise", "reason": "Regression evidence failed"})
             db.execute("INSERT INTO artifacts VALUES (?, ?, 'review', ?)",
                        (attempt.id, task["id"], output.model_dump_json()))
