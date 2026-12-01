@@ -149,14 +149,41 @@ class TaskManagerTests(unittest.TestCase):
             self.manager.advance(review, 5, finished=True, result=ReviewResult(
                 candidate_id=coding.id, verdict="pass", reason="Reviewer overlooked missing evidence",
             ))
-            self.assertEqual(self.manager.get_task(task["id"])["checkpoint"], 1)
+            self.assertEqual(self.manager.get_task(task["id"])["checkpoint"], round_number)
         summary = self.manager.summary(task["id"])
         self.assertEqual((summary["status"], summary["review_round"]), ("BLOCKED", 2))
         self.assertIn("missing runtime test evidence", summary["blocked_reason"])
+        _, coding_node, review_node = summary["nodes"]
+        self.assertEqual((coding_node["status"], coding_node["artifact_attempt_id"]), ("SUCCEEDED", coding.id))
+        self.assertEqual(review_node["status"], "BLOCKED")
         reviews = [artifact for artifact in summary["artifacts"] if artifact["node_id"] == "review"]
         self.assertEqual([review["payload"]["verdict"] for review in reviews], ["revise", "revise"])
         self.assertEqual(len({review["payload"]["candidate_id"] for review in reviews}), 2)
         self.assertIsNone(self.manager.claim("worker", 5))
+
+    def test_review_binds_coding_through_readonly_dependency(self):
+        self.manager.migrate()
+        project = self.manager.register_project("Fixture", self.path)
+        plan = {"nodes": [
+            {"id": "change", "role": "Coding", "depends_on": []},
+            {"id": "inspect", "role": "Research", "depends_on": ["change"]},
+            {"id": "assess", "role": "Review", "depends_on": ["inspect"]},
+        ]}
+        task, _ = self.manager.submit(project["id"], "transitive", "CSV", "Repair", plan=plan)
+        coding = self.manager.claim("worker", 5)
+        self.manager.advance(coding, 5, finished=True, result=CodingResult(
+            source_file="csv_import.py", change="fixture", digest=candidate_digest("fixture"),
+        ))
+        inspection = self.manager.claim("worker", 5)
+        self.manager.advance(inspection, 5, finished=True, result=simulate_role("research", None))
+        review = self.manager.claim("worker", 5)
+        node = self.manager.summary(task["id"])["nodes"][-1]
+        self.assertEqual(node["input_attempts"], {"inspect": inspection.id, "change": coding.id})
+        self.assertEqual(self.manager.role_input(review)["attempt_id"], coding.id)
+        self.manager.advance(review, 5, finished=True, result=ReviewResult(
+            candidate_id=coding.id, verdict="revise", reason="Needs revision",
+        ))
+        self.assertEqual(self.manager.get_task(task["id"])["checkpoint"], 0)
 
 
 if __name__ == "__main__":

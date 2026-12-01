@@ -1,6 +1,6 @@
 import asyncio
 from pathlib import Path
-from shutil import copytree
+from shutil import copyfile, copytree
 import subprocess
 import tempfile
 import unittest
@@ -11,7 +11,7 @@ from core.git_candidate import build_candidate
 from core.git_delivery import read_delivery_ref
 from core.git_snapshot import SourceFile
 from core.orchestrator import CustomPlanInput, PlanNodeInput, generate_editable_plan, validate_and_order_plan
-from core.task_manager import TaskManager
+from core.task_manager import Conflict, TaskManager
 from core.worker_protocol import simulate_role
 from core.worker_runtime import finish_repo_coding
 
@@ -153,6 +153,17 @@ class V12MultiStepPlanTests(unittest.TestCase):
             a2 = tm.claim("w", 5)
             self.assertEqual((a2.node_id, a2.role), ("research_tests", "research"))
             self.assertEqual(tm.role_input(a2)["node_id"], "research_scope")
+            with tm.connection(write=True) as db:
+                db.execute("DROP TABLE task_nodes")
+                db.execute("PRAGMA user_version = 10")
+            tm = TaskManager(tm.database)
+            tm.migrate()
+            first, second, *_ = tm.summary(task["id"])["nodes"]
+            self.assertEqual((first["status"], first["artifact_attempt_id"]), ("SUCCEEDED", a1.id))
+            self.assertEqual((second["status"], second["attempt_id"]), ("RUNNING", a2.id))
+            self.assertEqual(second["input_attempts"], {"research_scope": a1.id})
+            self.assertEqual(tm.role_input(a2)["attempt_id"], a1.id)
+            self.assertIsNone(tm.claim("replacement", 5))
             tm.advance(a2, 5, finished=True, result=simulate_role("research", None).model_dump())
 
             # Step 3: coding_impl (depends on both research_scope and research_tests)
@@ -198,6 +209,8 @@ class V12MultiStepPlanTests(unittest.TestCase):
             self.assertIsNone(aid_none)
             after_return = tm.get_task(task["id"])
             self.assertEqual((after_return["status"], after_return["checkpoint"]), ("READY", 2))
+            self.assertEqual([node["status"] for node in tm.summary(task["id"])["nodes"]][-2:],
+                             ["READY", "PENDING"])
 
             # Re-run coding_impl and review_final -> pass -> approve -> deliver
             a5 = tm.claim("w", 5)
@@ -209,11 +222,35 @@ class V12MultiStepPlanTests(unittest.TestCase):
                 ))
             a6 = tm.claim("w", 5)
             self.assertEqual((a6.node_id, a6.role), ("review_final", "review"))
+            self.assertEqual(tm.summary(task["id"])["nodes"][-1]["input_attempts"], {"coding_impl": a5.id})
+            newer = "fixture-unbound-candidate"
+            with tm.connection(write=True) as db:
+                db.execute("""INSERT INTO attempts(id, task_id, worker, checkpoint, lease_until, started_at, outcome)
+                              VALUES (?, ?, 'fixture', 2, 0, 0, 'completed')""", (newer, task["id"]))
+                db.execute("""INSERT INTO artifacts SELECT ?, task_id, node_id, payload
+                              FROM artifacts WHERE attempt_id=?""", (newer, a5.id))
+            self.assertEqual(tm.role_input(a6)["attempt_id"], a5.id)
+            with self.assertRaises(Conflict):
+                tm.finish_git_review(a6, {"candidate_id": a3.id, "verdict": "pass", "reason": "Old candidate"},
+                                     ttl=3600)
+            with self.assertRaises(Conflict):
+                tm.finish_git_review(a6, {"candidate_id": newer, "verdict": "pass", "reason": "Unbound candidate"},
+                                     ttl=3600)
+            with tm.connection(write=True) as db:
+                db.execute("DELETE FROM artifacts WHERE attempt_id=?", (newer,))
+                db.execute("DELETE FROM attempts WHERE id=?", (newer,))
             aid = tm.finish_git_review(
                 a6, {"candidate_id": a5.id, "verdict": "pass", "reason": "Looks good"},
                 ttl=3600, review_executor="claude_code",
             )
             self.assertIsNotNone(aid)
+            returned = TaskManager(root / "return-at-limit.sqlite3")
+            copyfile(tm.database, returned.database)
+            stopped = returned.decide_approval(task["id"], aid, "return", "Review limit fixture")
+            self.assertEqual(stopped["status"], "BLOCKED")
+            coding_node, review_node = returned.summary(task["id"])["nodes"][-2:]
+            self.assertEqual((coding_node["status"], coding_node["artifact_attempt_id"]), ("SUCCEEDED", a5.id))
+            self.assertEqual(review_node["status"], "BLOCKED")
             tm.decide_approval(task["id"], aid, "approve", "Approved")
             self.assertTrue(tm.deliver_next())
             self.assertTrue(tm.deliver_next())
@@ -224,6 +261,7 @@ class V12MultiStepPlanTests(unittest.TestCase):
             self.assertEqual(summary["plan"]["execution_order"], ["research_scope", "research_tests", "coding_impl", "review_final"])
             self.assertEqual(summary["review_round"], 1)
             self.assertEqual(summary["deliveries"][0]["receipt"], candidate)
+            self.assertTrue({a3.id, a4.id} <= {artifact["attempt_id"] for artifact in summary["artifacts"]})
 
     def test_readonly_multistep_plan_succeeds_without_approval(self):
         with tempfile.TemporaryDirectory() as temp:

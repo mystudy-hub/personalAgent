@@ -177,7 +177,19 @@ class TaskManager:
                 db.execute("ALTER TABLE memories ADD COLUMN path_patterns TEXT NOT NULL DEFAULT '[]'")
                 db.execute("ALTER TABLE memories ADD COLUMN guard_spec TEXT")
                 db.execute("PRAGMA user_version = 10")
-            elif version != 10:
+                version = 10
+            if version == 10:
+                db.execute("""CREATE TABLE task_nodes (
+                    task_id TEXT NOT NULL REFERENCES tasks(id), node_id TEXT NOT NULL,
+                    position INTEGER NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL,
+                    attempt_id TEXT REFERENCES attempts(id), artifact_attempt_id TEXT REFERENCES artifacts(attempt_id),
+                    input_attempts TEXT NOT NULL, PRIMARY KEY (task_id, node_id), UNIQUE(task_id, position)
+                )""")
+                tasks = db.execute("SELECT * FROM tasks WHERE plan IS NOT NULL").fetchall()
+                for row in tasks:
+                    self._sync_task_nodes(db, self._task(row))
+                db.execute("PRAGMA user_version = 11")
+            elif version != 11:
                 raise RuntimeError(f"Unsupported database schema version: {version}")
 
     def deliver_next(self):
@@ -276,7 +288,14 @@ class TaskManager:
             elif decision == "return":
                 rounds = task["review_round"] + 1
                 exhausted = rounds >= self.review_limit
-                retry_checkpoint = self._coding_checkpoint_for_review(task)
+                evidence = json.loads(row["evidence"])
+                source = db.execute(
+                    "SELECT checkpoint FROM attempts WHERE id=? AND task_id=?",
+                    (evidence.get("review_attempt" if exhausted else "coding_attempt"), task_id),
+                ).fetchone()
+                retry_checkpoint = (source["checkpoint"] if source else
+                                    max(0, task["checkpoint"] - 1) if exhausted else
+                                    self._coding_checkpoint_for_review(task))
                 changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=retry_checkpoint,
                                review_round=rounds, blocked_reason="Review limit reached" if exhausted else None)
             else:
@@ -303,6 +322,76 @@ class TaskManager:
         db.execute("INSERT INTO events (task_id, kind, payload) VALUES (?, ?, ?)",
                    (task["id"], kind, json.dumps(payload | details)))
 
+    @staticmethod
+    def _sync_task_nodes(db, task):
+        nodes = (task["plan"] or {}).get("nodes") or []
+        if not nodes:
+            return
+        artifacts = {
+            row["node_id"]: row["attempt_id"]
+            for row in db.execute("SELECT node_id, attempt_id FROM artifacts WHERE task_id=? ORDER BY rowid",
+                                  (task["id"],))
+        }
+        completed = {}
+        by_id = {node["id"]: node for node in nodes}
+        rows = []
+        for position, node in enumerate(nodes):
+            node_id = node["id"]
+            stage = "PENDING"
+            active = artifact = None
+            inputs = {}
+            if position < task["checkpoint"]:
+                stage = "SUCCEEDED"
+                artifact = artifacts.get(node_id)
+                completed[node_id] = artifact
+            elif task["status"] in {"CANCELLED", "FAILED"}:
+                stage = task["status"]
+            elif position == task["checkpoint"]:
+                if task["active_attempt_id"] and task["status"] in {"RUNNING", "REVIEWING"}:
+                    stage, active = "RUNNING", task["active_attempt_id"]
+                elif task["status"] in {"READY", "BLOCKED", "PAUSED"}:
+                    stage = task["status"]
+            if stage in {"RUNNING", "SUCCEEDED"}:
+                inputs = {dep: completed[dep] for dep in node.get("depends_on", [])
+                          if completed.get(dep) is not None}
+            role = node.get("role") or node_id
+            if role.lower() == "review" and stage in {"RUNNING", "SUCCEEDED"}:
+                coding = TaskManager._review_coding_dependency(node, by_id, completed)
+                if coding is not None:
+                    inputs[coding] = completed[coding]
+            rows.append((task["id"], node_id, position, role, stage, active, artifact, json.dumps(inputs)))
+        db.executemany(
+            """INSERT INTO task_nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(task_id, node_id) DO UPDATE SET
+                 status=excluded.status, attempt_id=excluded.attempt_id,
+                 artifact_attempt_id=excluded.artifact_attempt_id,
+                 input_attempts=CASE
+                   WHEN task_nodes.attempt_id IS NOT NULL AND
+                        (task_nodes.attempt_id=excluded.attempt_id OR
+                         task_nodes.attempt_id=excluded.artifact_attempt_id)
+                     THEN task_nodes.input_attempts
+                   WHEN task_nodes.artifact_attempt_id IS NOT NULL AND
+                        task_nodes.artifact_attempt_id=excluded.artifact_attempt_id
+                     THEN task_nodes.input_attempts
+                   ELSE excluded.input_attempts END""",
+            rows,
+        )
+
+    @staticmethod
+    def _review_coding_dependency(node, by_id, completed):
+        pending = list(reversed(node.get("depends_on", [])))
+        seen = set()
+        while pending:
+            dependency = pending.pop(0)
+            if dependency in seen or not completed.get(dependency):
+                continue
+            seen.add(dependency)
+            upstream = by_id[dependency]
+            if (upstream.get("role") or dependency).lower() == "coding":
+                return dependency
+            pending.extend(reversed(upstream.get("depends_on", [])))
+        return None
+
     def _transition(self, db, task, kind, *, detail=None, **updates):
         task = task | updates | {"version": task["version"] + 1}
         db.execute(
@@ -312,6 +401,8 @@ class TaskManager:
             review_round=:review_round, blocked_reason=:blocked_reason WHERE id=:id""",
             task | {"stored_plan": json.dumps(task["plan"]) if task["plan"] is not None else None},
         )
+        if {"plan", "checkpoint", "status", "active_attempt_id"} & updates.keys():
+            self._sync_task_nodes(db, task)
         self._event(db, task, kind, **(detail or {}))
         return task
 
@@ -416,6 +507,7 @@ class TaskManager:
                 task,
             )
             task = self._load(db, task["id"])
+            self._sync_task_nodes(db, task)
             self._event(db, task, "task.created")
             return task, True
 
@@ -514,23 +606,39 @@ class TaskManager:
         ).fetchone()
         return dict(row) | {"payload": json.loads(row["payload"])} if row is not None else None
 
+    @staticmethod
+    def _bound_inputs(db, attempt):
+        row = db.execute(
+            "SELECT input_attempts FROM task_nodes WHERE task_id=? AND node_id=? AND attempt_id=?",
+            (attempt.task_id, attempt.node_id, attempt.id),
+        ).fetchone()
+        return json.loads(row["input_attempts"]) if row else None
+
+    @staticmethod
+    def _bound_artifact(db, task_id, node_id, attempt_id):
+        row = db.execute(
+            "SELECT attempt_id, node_id, payload FROM artifacts WHERE task_id=? AND node_id=? AND attempt_id=?",
+            (task_id, node_id, attempt_id),
+        ).fetchone()
+        return dict(row) | {"payload": json.loads(row["payload"])} if row else None
+
     @classmethod
-    def _latest_coding_artifact(cls, db, task, current_node: dict | None = None):
-        nodes = (task.get("plan") or {}).get("nodes") or []
-        by_id = {node["id"]: node for node in nodes}
-        if current_node is not None:
-            for dep in reversed(current_node.get("depends_on") or []):
-                dep_node = by_id.get(dep)
-                if dep_node and (dep_node.get("role") or "").lower() == "coding":
-                    art = cls._artifact(db, task["id"], dep)
-                    if art is not None:
-                        return art
-        for node in reversed(nodes):
-            if (node.get("role") or "").lower() == "coding":
-                art = cls._artifact(db, task["id"], node["id"])
-                if art is not None:
-                    return art
-        return cls._artifact(db, task["id"], "coding")
+    def _bound_review_candidate(cls, db, task, inputs):
+        current = cls._current_node(task)
+        if current is None or inputs is None:
+            return None
+        coding_ids = {node["id"] for node in task["plan"]["nodes"]
+                      if (node.get("role") or node["id"]).lower() == "coding"}
+        direct = reversed(current.get("depends_on", []))
+        node_id = next((dep for dep in direct if dep in coding_ids and dep in inputs), None)
+        if node_id is None:
+            node_id = next((dep for dep in inputs if dep in coding_ids), None)
+        return cls._bound_artifact(db, task["id"], node_id, inputs[node_id]) if node_id else None
+
+    @staticmethod
+    def _candidate_position(task, candidate):
+        return next(position for position, node in enumerate(task["plan"]["nodes"])
+                    if node["id"] == candidate["node_id"])
 
     def role_input(self, attempt: Attempt) -> dict | None:
         with self.connection() as db:
@@ -540,16 +648,19 @@ class TaskManager:
             if current is None:
                 dependency = {"coding": "research", "review": "coding"}.get(attempt.node_id)
                 return self._artifact(db, attempt.task_id, dependency) if dependency else None
+            inputs = self._bound_inputs(db, attempt)
+            if inputs is None:
+                return None
             role = (current.get("role") or "").lower()
             if role == "review":
-                return self._latest_coding_artifact(db, task, current)
+                return self._bound_review_candidate(db, task, inputs)
             deps = list(current.get("depends_on") or [])
             if not deps:
                 return None
             upstream: dict[str, dict] = {}
             primary = None
             for dep in deps:
-                art = self._artifact(db, attempt.task_id, dep)
+                art = self._bound_artifact(db, attempt.task_id, dep, inputs.get(dep))
                 if art is not None:
                     upstream[dep] = art
                     primary = art
@@ -615,6 +726,13 @@ class TaskManager:
                                                "blocked_reason", "model_calls")} | {
                 "plan": task["plan"], "artifacts": artifacts, "deliveries": delivery_history,
                 "recalled_memories": recalled_memories,
+                "nodes": [
+                    dict(row) | {"input_attempts": json.loads(row["input_attempts"])}
+                    for row in db.execute(
+                        """SELECT node_id, position, role, status, attempt_id, artifact_attempt_id, input_attempts
+                           FROM task_nodes WHERE task_id=? ORDER BY position""", (task_id,),
+                    )
+                ],
             }
 
     def _close_attempt(self, db, task, attempt_id, outcome, now, *, checkpoint=None, **overrides):
@@ -674,7 +792,9 @@ class TaskManager:
                 if current_node is not None:
                     missing_deps = [
                         dep for dep in (current_node.get("depends_on") or [])
-                        if self._artifact(db, task["id"], dep) is None
+                        if db.execute("""SELECT 1 FROM task_nodes WHERE task_id=? AND node_id=?
+                                         AND status='SUCCEEDED' AND artifact_attempt_id IS NOT NULL""",
+                                      (task["id"], dep)).fetchone() is None
                     ]
                     if missing_deps:
                         self._transition(
@@ -797,8 +917,7 @@ class TaskManager:
             task = self._live_task(db, attempt, now)
             if task is None or self._node_role(task) != "review" or task["pending_action"]:
                 raise Conflict("Review attempt cannot sign off")
-            current_node = self._current_node(task)
-            artifact = self._latest_coding_artifact(db, task, current_node)
+            artifact = self._bound_review_candidate(db, task, self._bound_inputs(db, attempt))
             if (not artifact or artifact["attempt_id"] != output.candidate_id
                     or artifact["payload"].get("kind") != "tested_git_candidate"):
                 raise Conflict("Review must identify the current tested Git candidate")
@@ -849,7 +968,7 @@ class TaskManager:
             if output.verdict == "revise":
                 rounds = task["review_round"] + 1
                 exhausted = rounds >= self.review_limit
-                retry_checkpoint = self._coding_checkpoint_for_review(task)
+                retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_position(task, artifact)
                 self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
                                     review_round=rounds,
                                     status="BLOCKED" if exhausted else "READY",
@@ -899,7 +1018,7 @@ class TaskManager:
                                 blocked_reason=f"Invalid {node_id} result", resume_status=None)
             return
         if role == "review":
-            candidate = self._latest_coding_artifact(db, task, self._current_node(task))
+            candidate = self._bound_review_candidate(db, task, self._bound_inputs(db, attempt))
             if candidate is None or output.candidate_id != candidate["attempt_id"]:
                 self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
                                     blocked_reason="Review did not identify the current candidate", resume_status=None)
@@ -913,7 +1032,7 @@ class TaskManager:
             rounds = task["review_round"] + 1
             blocked = rounds >= self.review_limit
             paused = not blocked and task["pending_action"] == "pause"
-            retry_checkpoint = self._coding_checkpoint_for_review(task)
+            retry_checkpoint = task["checkpoint"] if blocked else self._candidate_position(task, candidate)
             self._close_attempt(
                 db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint, review_round=rounds,
                 status="BLOCKED" if blocked else "PAUSED" if paused else "READY",
