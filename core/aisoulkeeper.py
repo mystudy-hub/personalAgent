@@ -9,6 +9,10 @@ class CloudMemoryError(RuntimeError):
     pass
 
 
+class CloudMemoryTimeout(CloudMemoryError):
+    pass
+
+
 class AISoulKeeper:
     endpoint = "https://aisoulkeeper.com/v1/cli"
 
@@ -30,6 +34,8 @@ class AISoulKeeper:
             result = response.json()
         except httpx.HTTPStatusError as error:
             raise CloudMemoryError(f"AISoulKeeper returned HTTP {error.response.status_code}") from None
+        except httpx.TimeoutException:
+            raise CloudMemoryTimeout("AISoulKeeper did not respond in time") from None
         except (httpx.HTTPError, ValueError):
             raise CloudMemoryError("AISoulKeeper returned no usable response") from None
         if not isinstance(result, dict) or not isinstance(result.get("output"), str):

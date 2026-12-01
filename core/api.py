@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from core.agent_router import AgentRouter, RoutePolicy
-from core.aisoulkeeper import AISoulKeeper, CloudMemoryError
+from core.aisoulkeeper import AISoulKeeper, CloudMemoryError, CloudMemoryTimeout
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
 from core.memory_extractor import extract_memory_drafts
 from core.memory_gateway import MemoryGateway
@@ -575,6 +575,8 @@ def create_app() -> FastAPI:
             raise HTTPException(503, "AISoulKeeper is not configured")
         try:
             return {"output": cloud_memory.login()}
+        except CloudMemoryTimeout as error:
+            raise HTTPException(504, str(error)) from error
         except CloudMemoryError as error:
             raise HTTPException(502, str(error)) from error
 

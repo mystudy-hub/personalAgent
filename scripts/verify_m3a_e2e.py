@@ -81,6 +81,50 @@ def wait_for(predicate, timeout: float, label: str):
     raise TimeoutError(f"Timed out waiting for: {label}")
 
 
+def inspect_wsl_processes(distro, user, marker, tracked=None, *, stall=False):
+    observer = """
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+
+marker = sys.argv[1].encode()
+tracked = json.loads(sys.argv[2])
+live = {}
+found = {}
+for path in Path('/proc').glob('[0-9]*/stat'):
+    try:
+        fields = path.read_text().rsplit(')', 1)[1].split()
+        if fields[0] == 'Z':
+            continue
+        pid = path.parent.name
+        live[pid] = (fields[1], fields[19])
+        argv = (path.parent / 'cmdline').read_bytes().split(b'\\0')
+        if b'codex' in argv[0].rsplit(b'/', 1)[-1] and any(marker in arg for arg in argv[1:]):
+            found[pid] = fields[19]
+            if sys.argv[3] == "stall":
+                os.kill(int(pid), signal.SIGSTOP)
+    except OSError:
+        continue
+for pid, (parent, started) in live.items():
+    if tracked.get(pid) == started:
+        found[pid] = started
+while True:
+    children = {pid: started for pid, (parent, started) in live.items() if parent in found and pid not in found}
+    if not children:
+        break
+    found.update(children)
+print(json.dumps(found))
+"""
+    proc = subprocess.run([
+        "wsl.exe", "-d", distro, "-u", user, "--cd", "/tmp", "--exec",
+        "/usr/bin/python3.11", "-I", "-c", observer, marker, json.dumps(tracked or {}),
+        "stall" if stall else "inspect",
+    ], capture_output=True, check=True, timeout=10)
+    return json.loads(proc.stdout)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--distro", default="pa-worker")
@@ -90,8 +134,10 @@ def main():
                         help="Verify V1.1 using Codex Coding and real Claude Code Review")
     parser.add_argument("--memory-loop", action="store_true",
                         help="Verify V1.3 memory guards with the general repository fixture")
+    parser.add_argument("--interrupt", choices=("cancel", "service-killed", "timeout"),
+                        help="Interrupt an observed real Codex process before approval")
     args = parser.parse_args()
-    args.general_repo = args.general_repo or args.memory_loop
+    args.general_repo = args.general_repo or args.memory_loop or bool(args.interrupt)
 
     model_env = load_model_env_from_wsl(args.model_source_distro)
     opener = build_opener(ProxyHandler({}))
@@ -165,7 +211,7 @@ def main():
             wait_for(lambda: api_request(opener, port, token, "/health")[0] == 200, 15, "service health")
             print(f"PASS service started on 127.0.0.1:{port} (distro={args.distro}, user={args.user})", flush=True)
 
-            def submit_and_wait_approval(key: str, expected="WAITING_APPROVAL"):
+            def submit(key: str):
                 params = {"project_id": project_id, "template": "csv_blank_line",
                           "source_file": "csv_import.py", "test": "unittest"}
                 goal = "Fix physically empty CSV line producing an extra empty record"
@@ -183,8 +229,10 @@ def main():
                     "plan_parameters": params,
                 }, post=True)
                 assert status == 201, f"submit failed: {status} {task}"
-                tid = task["id"]
+                return task["id"]
 
+            def submit_and_wait_approval(key: str, expected="WAITING_APPROVAL"):
+                tid = submit(key)
                 def check_done():
                     _, current = api_request(opener, port, token, f"/tasks/{tid}")
                     if current["status"] == expected:
@@ -205,6 +253,50 @@ def main():
                 if args.general_repo:
                     assert ev["coding_executor"] == "codex" and ev["review_executor"] == "claude_code", ev
                 return tid, approval
+
+            if args.interrupt:
+                marker = "pa-interrupt-" + secrets.token_hex(12)
+                tid = submit(marker)
+                def request(route, *, post=False):
+                    status, data = api_request(opener, port, token, route, post=post)
+                    assert status == 200, (status, data)
+                    return data
+
+                observed = {}
+                def record_live():
+                    observed.update(inspect_wsl_processes(
+                        args.distro, args.user, marker, stall=args.interrupt == "timeout",
+                    ))
+                    return bool(observed)
+
+                wait_for(record_live, 35, "live Codex process with fixture marker")
+                print(f"PASS observed Codex before {args.interrupt}: {len(observed)} processes", flush=True)
+                start = time.monotonic()
+                if args.interrupt == "cancel":
+                    request(f"/tasks/{tid}/cancel", post=True)
+                elif args.interrupt == "service-killed":
+                    server.kill()
+                    server.wait(timeout=10)
+                wait_for(lambda: not inspect_wsl_processes(args.distro, args.user, marker, observed),
+                         135 if args.interrupt == "timeout" else 15, "fixture process tree exit")
+                print(f"PASS zero observed processes remain after {time.monotonic() - start:.2f}s", flush=True)
+                if args.interrupt == "service-killed":
+                    server = subprocess.Popen(
+                        [sys.executable, "-B", "-m", "core.api"], cwd=str(ROOT), env=env,
+                        stdout=log_handle, stderr=subprocess.STDOUT,
+                    )
+                    wait_for(lambda: api_request(opener, port, token, "/health")[0] == 200, 15, "restarted service")
+                expected = "CANCELLED" if args.interrupt == "cancel" else "BLOCKED"
+                wait_for(lambda: request(f"/tasks/{tid}")["status"] == expected, 15, expected)
+                if args.interrupt == "timeout":
+                    log_handle.flush()
+                    assert "exited with status 124" in server_log.read_text(encoding="utf-8", errors="replace")
+                summary = request(f"/tasks/{tid}/summary")
+                assert not any(a["payload"].get("kind") == "tested_git_candidate" for a in summary["artifacts"])
+                assert read_delivery_ref(repo, f"refs/heads/pa/{tid}") is None
+                assert snapshot(repo) == before
+                print(f"PASS task {expected}, no candidate or delivery branch, checkout intact", flush=True)
+                return
 
             # 1. Approve path
             approve_tid, approve_rec = submit_and_wait_approval("m3a-approve")
