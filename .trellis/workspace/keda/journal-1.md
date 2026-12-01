@@ -402,3 +402,20 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 24: 保留可选云端记忆
+<!-- trellis-session: v=3 fp=72e248394fa15d4f -->
+
+**Date**: 2026-12-01
+**Task**: 保留可选云端记忆
+**Branch**: `main`
+
+### Summary
+
+用户确认保留云端记忆接入方向，AISoulKeeper 作为候选，待实现。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)

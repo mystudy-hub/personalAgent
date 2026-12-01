@@ -26,6 +26,16 @@ def check_delivery_digest(repo, base, candidate, expected):
         raise DeliveryConflict("candidate diff differs from the approved digest")
 
 
+def delivery_paths(repo: Path, base: str, candidate: str) -> list[str]:
+    for oid in (base, candidate):
+        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", oid):
+            raise ValueError("expected full object ID")
+    result = _git(repo, "diff", "--name-only", "-z", "--no-renames", base, candidate, "--")
+    result.check_returncode()
+    return [item.decode("utf-8", errors="surrogateescape")
+            for item in result.stdout.split(b"\0") if item]
+
+
 def _git(repo: Path, *args: str, data: bytes | None = None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,

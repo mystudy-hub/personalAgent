@@ -3,6 +3,8 @@ import {
   ApiClient,
   ApprovalRecord,
   CustomPlan,
+  GuardHint,
+  MemoryDraft,
   MemoryRecord,
   PlanNode,
   Project,
@@ -76,8 +78,11 @@ export default function App() {
   const [taskTitle, setTaskTitle] = useState("通用代码修改任务");
   const [taskGoal, setTaskGoal] = useState("根据目标修改授权文件并运行项目回归测试");
   const [editablePlan, setEditablePlan] = useState<CustomPlan | null>(null);
+  const [planRecalledMemories, setPlanRecalledMemories] = useState<MemoryRecord[]>([]);
+  const [planGuardHints, setPlanGuardHints] = useState<GuardHint[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [taskSummary, setTaskSummary] = useState<TaskSummary | null>(null);
+  const [memoryDrafts, setMemoryDrafts] = useState<MemoryDraft[]>([]);
   const [taskEvents, setTaskEvents] = useState<TaskEvent[]>([]);
   const [sseStatus, setSseStatus] = useState("idle");
   const sseUnsub = useRef<(() => void) | null>(null);
@@ -186,6 +191,7 @@ export default function App() {
       return;
     }
     setTaskEvents([]);
+    setMemoryDrafts([]);
     void client.getTaskSummary(selectedTaskId).then(setTaskSummary).catch(() => setTaskSummary(null));
     const unsub = client.subscribeTaskEvents(
       selectedTaskId,
@@ -328,6 +334,39 @@ export default function App() {
         target_files: targets.length > 0 ? targets : null,
       });
       setEditablePlan(res.plan);
+      setPlanRecalledMemories(res.recalled_memories || []);
+      setPlanGuardHints(res.guard_hints || []);
+      setBannerError("");
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExtractMemoryDrafts = async () => {
+    if (!client || !selectedTaskId) return;
+    try {
+      const res = await client.extractTaskMemoryDrafts(selectedTaskId);
+      setMemoryDrafts(res.drafts || []);
+      setBannerError("");
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleConfirmMemoryDraft = async (draftItem: MemoryDraft, index: number) => {
+    if (!client) return;
+    try {
+      const guard = draftItem.guard_spec;
+      const guard_spec = guard && {
+        ...guard,
+        when_path_matches: guard.when_path_matches.filter((item) => item.trim()),
+        when_diff_contains: guard.when_diff_contains?.filter((item) => item.trim()),
+        require_test_log_contains: guard.require_test_log_contains?.filter((item) => item.trim()),
+        require_diff_path_matches: guard.require_diff_path_matches?.filter((item) => item.trim()),
+      };
+      await client.writeMemory({ ...draftItem, guard_spec });
+      setMemoryDrafts((prev) => prev.filter((_, i) => i !== index));
+      await refreshMemories();
       setBannerError("");
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -414,6 +453,8 @@ export default function App() {
       setSelectedTaskId(created.id);
       if (taskTemplate === "multi_step") {
         setEditablePlan(null);
+        setPlanRecalledMemories([]);
+        setPlanGuardHints([]);
       }
       await refreshAll();
     } catch (err) {
@@ -643,6 +684,11 @@ export default function App() {
                       <div className="row" style={{ justifyContent: "space-between" }}>
                         <strong>
                           {m.title} <span className="badge active">v{m.version}</span>
+                          {m.guard_spec && (
+                            <span className="badge RUNNING" style={{ marginLeft: 6 }}>
+                              宿主守卫
+                            </span>
+                          )}
                         </strong>
                         <button
                           className="btn danger"
@@ -811,6 +857,30 @@ export default function App() {
                     </div>
                     {taskTemplate === "multi_step" && editablePlan && (
                       <div className="card" style={{ marginTop: 10, background: "var(--panel-alt)" }}>
+                        {(planRecalledMemories.length > 0 || planGuardHints.length > 0) && (
+                          <div className="list-item" style={{ cursor: "default", marginBottom: 10 }}>
+                            {planRecalledMemories.length > 0 && (
+                              <div style={{ marginBottom: planGuardHints.length > 0 ? 6 : 0 }}>
+                                <strong>自动唤起项目经验（V1.3）：</strong>
+                                {planRecalledMemories.map((mem) => (
+                                  <div key={mem.id} className="muted" style={{ marginTop: 2 }}>
+                                    · {mem.title} (v{mem.version}, source={mem.source})：{mem.content}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {planGuardHints.length > 0 && (
+                              <div>
+                                <strong>命中宿主规则提示：</strong>
+                                {planGuardHints.map((hint) => (
+                                  <div key={hint.memory_id} className="muted" style={{ marginTop: 2 }}>
+                                    · {hint.title}：{hint.message}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
                           <strong>可编辑多步骤计划（共 {editablePlan.nodes.length} 步）</strong>
                           <button className="btn" type="button" onClick={addPlanNode}>
@@ -956,6 +1026,110 @@ export default function App() {
                             {d.receipt ? ` · 回执=${d.receipt.slice(0, 12)}` : ""}
                           </div>
                         ))}
+                        {taskSummary.recalled_memories && taskSummary.recalled_memories.length > 0 && (
+                          <div className="muted" style={{ marginTop: 6 }}>
+                            已引用项目记忆：
+                            {taskSummary.recalled_memories
+                              .map(
+                                (r) =>
+                                  `[${r.stage}] ` +
+                                  r.memories.map((m) => `${m.title}(v${m.version})`).join(", "),
+                              )
+                              .join(" | ")}
+                          </div>
+                        )}
+                        {selectedTask.status === "SUCCEEDED" && (
+                          <div style={{ marginTop: 8 }}>
+                            <button className="btn" type="button" onClick={() => void handleExtractMemoryDrafts()}>
+                              提取经验/规则草稿 (V1.3)
+                            </button>
+                          </div>
+                        )}
+                        {memoryDrafts.length > 0 && (
+                          <div style={{ marginTop: 10 }}>
+                            <strong>待确认记忆与守卫草稿</strong>
+                            {memoryDrafts.map((item, idx) => (
+                              <div key={idx} className="list-item" style={{ cursor: "default", marginTop: 6 }}>
+                                <div className="row" style={{ marginBottom: 4 }}>
+                                  <input
+                                    value={item.title}
+                                    onChange={(e) =>
+                                      setMemoryDrafts((prev) =>
+                                        prev.map((d, i) => (i === idx ? { ...d, title: e.target.value } : d)),
+                                      )
+                                    }
+                                    style={{ flex: 1 }}
+                                  />
+                                  {item.guard_spec && <span className="badge RUNNING">含宿主守卫</span>}
+                                  <button
+                                    className="btn primary"
+                                    type="button"
+                                    onClick={() => void handleConfirmMemoryDraft(item, idx)}
+                                  >
+                                    确认写入记忆网关
+                                  </button>
+                                </div>
+                                <textarea
+                                  rows={2}
+                                  value={item.content}
+                                  onChange={(e) =>
+                                    setMemoryDrafts((prev) =>
+                                      prev.map((d, i) => (i === idx ? { ...d, content: e.target.value } : d)),
+                                    )
+                                  }
+                                  style={{ width: "100%" }}
+                                />
+                                {item.guard_spec && (
+                                  <fieldset>
+                                    <legend>交付规则</legend>
+                                    {([
+                                      ["when_path_matches", "触发路径模式"],
+                                      ["when_diff_contains", "触发 diff 关键词"],
+                                      ["require_test_log_contains", "必需的测试日志关键词"],
+                                      ["require_diff_path_matches", "必需变更的路径模式"],
+                                    ] as const).map(([field, label]) => (
+                                      <label key={field}>
+                                        {label}（每行一项）
+                                        <textarea
+                                          rows={2}
+                                          value={(item.guard_spec?.[field] ?? []).join("\n")}
+                                          onChange={(event) => {
+                                            const values = event.target.value.split("\n");
+                                            setMemoryDrafts((prev) => prev.map((d, i) =>
+                                              i === idx && d.guard_spec
+                                                ? { ...d, guard_spec: { ...d.guard_spec, [field]: values } }
+                                                : d,
+                                            ));
+                                          }}
+                                        />
+                                      </label>
+                                    ))}
+                                    <label>
+                                      <input type="checkbox" checked={item.guard_spec.require_failing_baseline ?? false}
+                                        onChange={(event) => {
+                                          const required = event.target.checked;
+                                          setMemoryDrafts((prev) => prev.map((d, i) => i === idx && d.guard_spec
+                                            ? { ...d, guard_spec: { ...d.guard_spec, require_failing_baseline: required } }
+                                            : d));
+                                        }}
+                                      />
+                                      要求基线测试失败
+                                    </label>
+                                    <label>
+                                      证据不足时的提示
+                                      <input value={item.guard_spec.message} onChange={(event) => {
+                                        const message = event.target.value;
+                                        setMemoryDrafts((prev) => prev.map((d, i) => i === idx && d.guard_spec
+                                          ? { ...d, guard_spec: { ...d.guard_spec, message } }
+                                          : d));
+                                      }} />
+                                    </label>
+                                  </fieldset>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                     <div className="timeline">

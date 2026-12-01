@@ -1,5 +1,6 @@
 """SQLite persistence for projects, tasks and their ordered events."""
 
+import base64
 import json
 import hashlib
 import os
@@ -14,7 +15,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core.worker_protocol import CodingResult, RESULT_TYPES, evidence_problem
-from core.git_delivery import DeliveryConflict, check_delivery_digest, create_delivery_ref, delivery_diff, read_delivery_ref
+from core.git_delivery import DeliveryConflict, check_delivery_digest, create_delivery_ref, delivery_diff, delivery_paths, read_delivery_ref
 from core.git_candidate import import_reviewed_candidate
 
 
@@ -170,7 +171,13 @@ class TaskManager:
                     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 )""")
                 db.execute("PRAGMA user_version = 9")
-            elif version != 9:
+                version = 9
+            if version == 9:
+                db.execute("ALTER TABLE memories ADD COLUMN trigger_events TEXT NOT NULL DEFAULT '[]'")
+                db.execute("ALTER TABLE memories ADD COLUMN path_patterns TEXT NOT NULL DEFAULT '[]'")
+                db.execute("ALTER TABLE memories ADD COLUMN guard_spec TEXT")
+                db.execute("PRAGMA user_version = 10")
+            elif version != 10:
                 raise RuntimeError(f"Unsupported database schema version: {version}")
 
     def deliver_next(self):
@@ -552,6 +559,22 @@ class TaskManager:
                 return primary
             return primary | {"upstream": upstream}
 
+    def record_memory_recall(self, task_id: str, *, stage: str, memories: list[dict]) -> None:
+        if not memories:
+            return
+        compact = [
+            {
+                "id": m["id"],
+                "version": m["version"],
+                "title": m["title"],
+                "memory_key": m.get("memory_key"),
+            }
+            for m in memories
+        ]
+        with self.connection(write=True) as db:
+            task = self._load(db, task_id)
+            self._event(db, task, "memory.recalled", stage=stage, memories=compact)
+
     def summary(self, task_id: str) -> dict:
         with self.connection() as db:
             task = self._load(db, task_id)
@@ -575,9 +598,23 @@ class TaskManager:
                     ) if key in evidence
                 }
                 delivery_history.append(delivery)
+            recall_rows = db.execute(
+                "SELECT sequence, payload, created_at FROM events WHERE task_id=? AND kind='memory.recalled' ORDER BY sequence",
+                (task_id,),
+            ).fetchall()
+            recalled_memories = []
+            for row in recall_rows:
+                payload = json.loads(row["payload"])
+                recalled_memories.append({
+                    "sequence": row["sequence"],
+                    "stage": payload.get("stage"),
+                    "memories": payload.get("memories") or [],
+                    "created_at": row["created_at"],
+                })
             return {key: task[key] for key in ("id", "status", "checkpoint", "review_round",
                                                "blocked_reason", "model_calls")} | {
                 "plan": task["plan"], "artifacts": artifacts, "deliveries": delivery_history,
+                "recalled_memories": recalled_memories,
             }
 
     def _close_attempt(self, db, task, attempt_id, outcome, now, *, checkpoint=None, **overrides):
@@ -769,6 +806,43 @@ class TaskManager:
             require_fail = evidence.get("require_failing_baseline", True)
             if (require_fail and evidence["baseline_exit"] == 0) or evidence["candidate_exit"] != 0:
                 output = output.model_copy(update={"verdict": "revise", "reason": "Regression evidence failed"})
+            if output.verdict == "pass":
+                from core.memory_gateway import MemoryGateway
+                from core.memory_guard import evaluate_delivery_guards
+
+                guards = MemoryGateway(self.database).active_guards(task["project_id"])
+                if guards:
+                    raw_log = evidence.get("candidate_log")
+                    if isinstance(raw_log, dict) and raw_log.get("encoding") == "base64":
+                        candidate_log_text = base64.b64decode(raw_log.get("data", "")).decode("utf-8", errors="replace")
+                    elif isinstance(raw_log, str):
+                        candidate_log_text = raw_log
+                    else:
+                        candidate_log_text = ""
+                    diff_text = evidence.get("diff", "")
+                    try:
+                        changed_paths = delivery_paths(Path(evidence["candidate_store"]),
+                                                       evidence["base"], evidence["candidate"])
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
+                                            blocked_reason="Cannot verify candidate paths for memory guards")
+                        return None
+                    violations = evaluate_delivery_guards(
+                        guards,
+                        changed_paths=changed_paths,
+                        diff_text=diff_text,
+                        baseline_exit=evidence["baseline_exit"],
+                        candidate_exit=evidence["candidate_exit"],
+                        candidate_log_text=candidate_log_text,
+                    )
+                    if violations:
+                        parts = [
+                            f"{v['title']} (memory={v['memory_id'][:8]}): {v['message']} [missing: {', '.join(v['missing'])}]"
+                            for v in violations
+                        ]
+                        guard_reason = "; ".join(parts)[:1000]
+                        self._event(db, task, "memory.guard_blocked", violations=violations)
+                        output = output.model_copy(update={"verdict": "revise", "reason": guard_reason})
             review_node_id = self._node_id(task) or "review"
             db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
                        (attempt.id, task["id"], review_node_id, output.model_dump_json()))

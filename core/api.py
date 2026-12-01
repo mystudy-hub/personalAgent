@@ -17,7 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from core.agent_router import AgentRouter, RoutePolicy
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
+from core.memory_extractor import extract_memory_drafts
 from core.memory_gateway import MemoryGateway
+from core.memory_guard import evaluate_plan_guards
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
@@ -110,6 +112,9 @@ class MemoryWriteInput(BaseModel):
     tags: list[ShortText] = []
     task_id: ShortText | None = None
     evidence_ref: Annotated[str, StringConstraints(max_length=1000)] | None = None
+    trigger_events: list[Literal["plan", "coding", "review"]] | None = None
+    path_patterns: list[ShortText] | None = None
+    guard_spec: dict | None = None
 
 
 class MemoryUpdateInput(BaseModel):
@@ -122,6 +127,19 @@ class MemoryUpdateInput(BaseModel):
     credibility: Literal["confirmed_fact", "current_design", "hypothesis", "deprecated"] | None = None
     source: ShortText | None = None
     evidence_ref: Annotated[str, StringConstraints(max_length=1000)] | None = None
+    trigger_events: list[Literal["plan", "coding", "review"]] | None = None
+    path_patterns: list[ShortText] | None = None
+    guard_spec: dict | None = None
+
+
+class MemoryRecallInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: ShortText
+    event: Literal["plan", "coding", "review"] = "plan"
+    paths: list[ShortText] = []
+    keywords: list[ShortText] = []
+    limit: Annotated[int, Query(ge=1, le=50)] = 8
 
 
 class MemoryArchiveInput(BaseModel):
@@ -172,6 +190,12 @@ def create_app() -> FastAPI:
     memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
     review_grants = json.loads(os.environ.get("PA_REVIEW_DIFF_ENDPOINTS", "{}"))
+    memory_grants = json.loads(os.environ.get("PA_MEMORY_EXPORT_GRANTS", "{}"))
+    if not isinstance(memory_grants, dict) or not all(
+        isinstance(destinations, list) and all(isinstance(item, str) and item for item in destinations)
+        for destinations in memory_grants.values()
+    ):
+        raise ValueError("PA_MEMORY_EXPORT_GRANTS must map project IDs to destination lists")
     if not isinstance(review_grants, dict) or not all(
         isinstance(value, str) for value in review_grants.values()
     ):
@@ -218,6 +242,7 @@ def create_app() -> FastAPI:
                     group.create_task(run_worker(
                         manager, stop, step_seconds=step_seconds, lease_seconds=lease_seconds, model=model,
                         review_grants=review_grants, model_call_limit=model_call_limit,
+                        memory_grants=memory_grants,
                         csv_worker=csv_worker,
                     ))
                 try:
@@ -418,6 +443,15 @@ def create_app() -> FastAPI:
                 )
             else:
                 raise HTTPException(422, str(error)) from error
+        recalled = await asyncio.to_thread(
+            memory.recall_for_event,
+            body.project_id,
+            event="plan",
+            paths=plan["target_files"],
+            keywords=[body.title, body.goal],
+        )
+        guards = await asyncio.to_thread(memory.active_guards, body.project_id)
+        guard_hints = evaluate_plan_guards(guards, plan["target_files"])
         return {
             "draft": {
                 "project_id": body.project_id,
@@ -433,6 +467,8 @@ def create_app() -> FastAPI:
                 },
             },
             "plan": plan,
+            "recalled_memories": recalled,
+            "guard_hints": guard_hints,
         }
 
     @app.post("/plans/validate")
@@ -546,6 +582,8 @@ def create_app() -> FastAPI:
             return memory.update(
                 body.id, title=body.title, content=body.content, tags=body.tags,
                 credibility=body.credibility, source=body.source, evidence_ref=body.evidence_ref,
+                trigger_events=body.trigger_events, path_patterns=body.path_patterns,
+                guard_spec=body.guard_spec,
             )
         except KeyError as error:
             raise HTTPException(404, str(error)) from error
@@ -563,6 +601,23 @@ def create_app() -> FastAPI:
     def memory_search(body: MemorySearchInput):
         try:
             return memory.search(**body.model_dump())
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.post("/api/memory/recall")
+    def memory_recall(body: MemoryRecallInput):
+        try:
+            items = memory.recall_for_event(
+                body.project_id,
+                event=body.event,
+                paths=body.paths,
+                keywords=body.keywords,
+                limit=body.limit,
+            )
+            guard_hints = evaluate_plan_guards(memory.active_guards(body.project_id), body.paths)
+            return {"memories": items, "guard_hints": guard_hints}
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
 
@@ -586,6 +641,18 @@ def create_app() -> FastAPI:
             return manager.summary(task_id)
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
+
+    @app.post("/tasks/{task_id}/memory-drafts")
+    def extract_task_memory_drafts(task_id: str):
+        try:
+            task = manager.get_task(task_id)
+            summary = manager.summary(task_id)
+        except KeyError as error:
+            raise HTTPException(404, "Task not found") from error
+        try:
+            return {"drafts": extract_memory_drafts(task, summary)}
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.get("/tasks/{task_id}/approval")
     def approval(task_id: str):

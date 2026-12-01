@@ -42,6 +42,40 @@ export interface CustomPlan {
   nodes: PlanNode[];
 }
 
+export interface GuardSpec {
+  kind: "require_evidence";
+  when_path_matches: string[];
+  when_diff_contains?: string[];
+  require_test_log_contains?: string[];
+  require_diff_path_matches?: string[];
+  require_failing_baseline?: boolean;
+  message: string;
+}
+
+export interface GuardHint {
+  memory_id: string;
+  version: number;
+  title: string;
+  message: string;
+  guard_spec: GuardSpec;
+}
+
+export interface MemoryDraft {
+  category: "user" | "project" | "technical" | "execution" | "session";
+  project_id: string | null;
+  memory_key: string;
+  title: string;
+  content: string;
+  source: string;
+  credibility: "confirmed_fact" | "current_design" | "hypothesis" | "deprecated";
+  task_id: string | null;
+  evidence_ref: string | null;
+  tags: string[];
+  trigger_events: Array<"plan" | "coding" | "review">;
+  path_patterns: string[];
+  guard_spec: GuardSpec | null;
+}
+
 export interface TaskSummary {
   id: string;
   status: string;
@@ -71,6 +105,12 @@ export interface TaskSummary {
       review_executor?: string;
       review?: { verdict?: string; reason?: string };
     };
+  }>;
+  recalled_memories?: Array<{
+    sequence: number;
+    stage: string;
+    memories: Array<{ id: string; version: number; title: string; memory_key?: string }>;
+    created_at: string;
   }>;
 }
 
@@ -140,6 +180,9 @@ export interface MemoryRecord {
   status: "active" | "superseded" | "archived";
   task_id: string | null;
   evidence_ref: string | null;
+  trigger_events?: Array<"plan" | "coding" | "review">;
+  path_patterns?: string[];
+  guard_spec?: GuardSpec | null;
   created_at: string;
   updated_at: string;
 }
@@ -216,9 +259,20 @@ export class ApiClient {
     require_failing_baseline?: boolean;
     use_model?: boolean;
   }) {
-    return this.request<{ draft: Record<string, unknown>; plan: CustomPlan }>("/plans/generate", {
+    return this.request<{
+      draft: Record<string, unknown>;
+      plan: CustomPlan;
+      recalled_memories?: MemoryRecord[];
+      guard_hints?: GuardHint[];
+    }>("/plans/generate", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  }
+
+  extractTaskMemoryDrafts(taskId: string) {
+    return this.request<{ drafts: MemoryDraft[] }>(`/tasks/${taskId}/memory-drafts`, {
+      method: "POST",
     });
   }
 

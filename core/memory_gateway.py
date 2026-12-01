@@ -1,19 +1,40 @@
-"""Unified Memory Gateway backed by SQLite with versioned records, scoping, and escaped LIKE search."""
+"""Unified Memory Gateway backed by SQLite with versioned records, scoping, and event recall."""
 
 from contextlib import contextmanager
+from fnmatch import fnmatch
 import json
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from core.memory_guard import validate_guard_spec
+
 
 CATEGORIES = frozenset({"user", "project", "technical", "execution", "session"})
 CREDIBILITY_LEVELS = frozenset({"confirmed_fact", "current_design", "hypothesis", "deprecated"})
 STATUSES = frozenset({"active", "superseded", "archived"})
+TRIGGER_EVENTS = frozenset({"plan", "coding", "review"})
+RECALLABLE_CREDIBILITY = frozenset({"confirmed_fact", "current_design"})
 
 
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_str_list(values: list[str] | None, *, allowed: frozenset[str] | None = None,
+                        label: str = "items") -> list[str]:
+    if not values:
+        return []
+    cleaned: list[str] = []
+    for item in values:
+        text = str(item).strip()
+        if not text:
+            continue
+        if allowed is not None and text not in allowed:
+            raise ValueError(f"Unsupported {label}: {text}")
+        if text not in cleaned:
+            cleaned.append(text)
+    return cleaned
 
 
 class MemoryGateway:
@@ -36,12 +57,23 @@ class MemoryGateway:
 
     @staticmethod
     def _row(row) -> dict:
-        return dict(row) | {"tags": json.loads(row["tags"])}
+        data = dict(row)
+        data["tags"] = json.loads(data["tags"])
+        raw_triggers = data.get("trigger_events")
+        data["trigger_events"] = json.loads(raw_triggers) if raw_triggers else []
+        raw_paths = data.get("path_patterns")
+        data["path_patterns"] = json.loads(raw_paths) if raw_paths else []
+        raw_guard = data.get("guard_spec")
+        data["guard_spec"] = json.loads(raw_guard) if raw_guard else None
+        return data
 
     def write(self, *, category: str, title: str, content: str, source: str,
               credibility: str = "confirmed_fact", memory_key: str | None = None,
               project_id: str | None = None, tags: list[str] | None = None,
-              task_id: str | None = None, evidence_ref: str | None = None) -> dict:
+              task_id: str | None = None, evidence_ref: str | None = None,
+              trigger_events: list[str] | None = None,
+              path_patterns: list[str] | None = None,
+              guard_spec: dict | None = None) -> dict:
         if category not in CATEGORIES:
             raise ValueError(f"Unsupported memory category: {category}")
         if credibility not in CREDIBILITY_LEVELS:
@@ -51,6 +83,11 @@ class MemoryGateway:
         if category in ("project", "execution") and not project_id:
             raise ValueError(f"{category} memory requires a registered project_id")
         clean_tags = sorted({t.strip() for t in (tags or []) if t.strip()})
+        clean_triggers = _normalize_str_list(trigger_events, allowed=TRIGGER_EVENTS, label="trigger event")
+        clean_paths = _normalize_str_list(path_patterns, label="path pattern")
+        validated_guard = validate_guard_spec(guard_spec)
+        if validated_guard is not None and (not project_id or category == "user"):
+            raise ValueError("Guard rules must belong to a specific non-user project scope")
         key = (memory_key or title).strip()
         if not key:
             raise ValueError("memory_key or title is required")
@@ -92,18 +129,25 @@ class MemoryGateway:
             db.execute(
                 """INSERT INTO memories
                    (id, memory_key, category, project_id, title, content, tags, source,
-                    credibility, version, status, task_id, evidence_ref)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)""",
+                    credibility, version, status, task_id, evidence_ref,
+                    trigger_events, path_patterns, guard_spec)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
                 (record_id, key, category, project_id, title.strip(), content.strip(),
                  json.dumps(clean_tags, ensure_ascii=False), source.strip(),
-                 credibility, next_version, task_id, evidence_ref),
+                 credibility, next_version, task_id, evidence_ref,
+                 json.dumps(clean_triggers, ensure_ascii=False),
+                 json.dumps(clean_paths, ensure_ascii=False),
+                 json.dumps(validated_guard, ensure_ascii=False) if validated_guard is not None else None),
             )
             row = db.execute("SELECT * FROM memories WHERE id = ?", (record_id,)).fetchone()
             return self._row(row)
 
     def update(self, memory_id: str, *, title: str | None = None, content: str | None = None,
                tags: list[str] | None = None, credibility: str | None = None,
-               source: str | None = None, evidence_ref: str | None = None) -> dict:
+               source: str | None = None, evidence_ref: str | None = None,
+               trigger_events: list[str] | None = None,
+               path_patterns: list[str] | None = None,
+               guard_spec: dict | None = None) -> dict:
         with self.connection(write=True) as db:
             current = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             if current is None:
@@ -115,6 +159,20 @@ class MemoryGateway:
                 raise ValueError(f"Unsupported credibility level: {new_cred}")
             new_tags = (sorted({t.strip() for t in tags if t.strip()})
                         if tags is not None else json.loads(current["tags"]))
+            current_row = self._row(current)
+            new_triggers = (
+                _normalize_str_list(trigger_events, allowed=TRIGGER_EVENTS, label="trigger event")
+                if trigger_events is not None else current_row["trigger_events"]
+            )
+            new_paths = (
+                _normalize_str_list(path_patterns, label="path pattern")
+                if path_patterns is not None else current_row["path_patterns"]
+            )
+            new_guard = (
+                validate_guard_spec(guard_spec) if guard_spec is not None else current_row["guard_spec"]
+            )
+            if new_guard is not None and (not current["project_id"] or current["category"] == "user"):
+                raise ValueError("Guard rules must belong to a specific non-user project scope")
             db.execute(
                 "UPDATE memories SET status='superseded', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?",
                 (memory_id,),
@@ -123,15 +181,19 @@ class MemoryGateway:
             db.execute(
                 """INSERT INTO memories
                    (id, memory_key, category, project_id, title, content, tags, source,
-                    credibility, version, status, task_id, evidence_ref)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)""",
+                    credibility, version, status, task_id, evidence_ref,
+                    trigger_events, path_patterns, guard_spec)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
                 (new_id, current["memory_key"], current["category"], current["project_id"],
                  (title if title is not None else current["title"]).strip(),
                  (content if content is not None else current["content"]).strip(),
                  json.dumps(new_tags, ensure_ascii=False),
                  (source if source is not None else current["source"]).strip(),
                  new_cred, current["version"] + 1, current["task_id"],
-                 evidence_ref if evidence_ref is not None else current["evidence_ref"]),
+                 evidence_ref if evidence_ref is not None else current["evidence_ref"],
+                 json.dumps(new_triggers, ensure_ascii=False),
+                 json.dumps(new_paths, ensure_ascii=False),
+                 json.dumps(new_guard, ensure_ascii=False) if new_guard is not None else None),
             )
             row = db.execute("SELECT * FROM memories WHERE id = ?", (new_id,)).fetchone()
             return self._row(row)
@@ -212,3 +274,80 @@ class MemoryGateway:
             required = {t.strip() for t in tags if t.strip()}
             rows = [r for r in rows if required.issubset(set(r["tags"]))]
         return rows
+
+    def recall_for_event(self, project_id: str, *, event: str,
+                         paths: list[str] | None = None,
+                         keywords: list[str] | None = None,
+                         limit: int = 8) -> list[dict]:
+        """Recall active confirmed project memories relevant to a task lifecycle event."""
+        if event not in TRIGGER_EVENTS:
+            raise ValueError(f"Unsupported trigger event: {event}")
+        clean_paths = _normalize_str_list(paths, label="path")
+        terms = [t.strip().lower() for t in (keywords or []) if t and t.strip()]
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            rows = db.execute(
+                """SELECT * FROM memories
+                   WHERE project_id = ? AND status = 'active'
+                     AND credibility IN ('confirmed_fact', 'current_design')
+                   ORDER BY updated_at DESC, rowid DESC""",
+                (project_id,),
+            ).fetchall()
+
+        scored: list[tuple[int, str, dict]] = []
+        for raw in rows:
+            item = self._row(raw)
+            triggers = item["trigger_events"]
+            if triggers and event not in triggers:
+                continue
+
+            score = 0
+            path_patterns = item["path_patterns"]
+            if clean_paths and path_patterns:
+                if any(fnmatch(p, pat) for p in clean_paths for pat in path_patterns):
+                    score += 4
+
+            spec = item["guard_spec"]
+            if clean_paths and isinstance(spec, dict):
+                when_paths = spec.get("when_path_matches") or []
+                if any(fnmatch(p, pat) for p in clean_paths for pat in when_paths):
+                    score += 3
+
+            if terms:
+                haystack = " ".join([
+                    item["title"],
+                    item["content"],
+                    item["memory_key"],
+                    " ".join(item["tags"]),
+                ]).lower()
+                for term in terms:
+                    if term in haystack:
+                        score += 1
+
+            # Project-wide general confirmed memories (without path filters) remain eligible.
+            if score == 0 and not path_patterns and not (isinstance(spec, dict) and spec.get("when_path_matches")):
+                score = 1
+            elif score == 0 and not clean_paths and not terms:
+                score = 1
+
+            if score > 0:
+                scored.append((score, item["updated_at"], item))
+
+        scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+        return [entry[2] for entry in scored[:max(1, min(limit, 50))]]
+
+    def active_guards(self, project_id: str) -> list[dict]:
+        """List active confirmed memories that carry a host-enforced guard_spec for a project."""
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            rows = db.execute(
+                """SELECT * FROM memories
+                   WHERE project_id = ? AND status = 'active'
+                     AND credibility IN ('confirmed_fact', 'current_design')
+                     AND guard_spec IS NOT NULL
+                   ORDER BY updated_at DESC, rowid DESC""",
+                (project_id,),
+            ).fetchall()
+            return [self._row(row) for row in rows]
