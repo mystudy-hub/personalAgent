@@ -924,12 +924,47 @@ export default function App() {
                                 删除
                               </button>
                             </div>
-                            <input
-                              value={node.acceptance}
-                              onChange={(e) => updatePlanNode(idx, { acceptance: e.target.value })}
-                              placeholder="验收标准"
-                              style={{ width: "100%" }}
-                            />
+                            <div className="row" style={{ marginBottom: 6 }}>
+                              <select
+                                aria-label="节点引擎"
+                                value={node.preferred_engine || ""}
+                                onChange={(e) =>
+                                  updatePlanNode(idx, {
+                                    preferred_engine: e.target.value ? e.target.value : undefined,
+                                  })
+                                }
+                                style={{ width: 140 }}
+                              >
+                                <option value="">默认路由</option>
+                                <option value="codex">codex</option>
+                                <option value="claude_code">claude_code</option>
+                              </select>
+                              <select
+                                aria-label="推理强度提示（仅 Coding）"
+                                disabled={node.role.toLowerCase() !== "coding"}
+                                title="仅作为 Coding 提示，不改变模型的推理参数"
+                                value={node.effort || ""}
+                                onChange={(e) =>
+                                  updatePlanNode(idx, {
+                                    effort: e.target.value
+                                      ? (e.target.value as "low" | "medium" | "high")
+                                      : undefined,
+                                  })
+                                }
+                                style={{ width: 120 }}
+                              >
+                                <option value="">默认提示</option>
+                                <option value="low">low</option>
+                                <option value="medium">medium</option>
+                                <option value="high">high</option>
+                              </select>
+                              <input
+                                value={node.acceptance}
+                                onChange={(e) => updatePlanNode(idx, { acceptance: e.target.value })}
+                                placeholder="验收标准"
+                                style={{ flex: 1 }}
+                              />
+                            </div>
                           </div>
                         ))}
                       </div>

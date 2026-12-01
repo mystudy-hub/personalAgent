@@ -31,6 +31,8 @@ export interface PlanNode {
   artifact: string;
   acceptance: string;
   target_files?: string[];
+  preferred_engine?: string | null;
+  effort?: "low" | "medium" | "high" | null;
 }
 
 export interface CustomPlan {

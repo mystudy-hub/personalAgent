@@ -10,6 +10,7 @@ from core.project_inspector import validate_repo_relative_path
 
 
 NODE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
+ENGINE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 
 class PlanParameters(BaseModel):
@@ -48,6 +49,20 @@ class PlanNodeInput(BaseModel):
     artifact: str = Field(min_length=1, max_length=120)
     acceptance: str = Field(min_length=1, max_length=1000)
     target_files: list[str] = Field(default_factory=list, max_length=20)
+    preferred_engine: str | None = None
+    effort: Literal["low", "medium", "high"] | None = None
+
+    @field_validator("preferred_engine")
+    @classmethod
+    def _clean_engine(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if not ENGINE_ID_PATTERN.fullmatch(text):
+            raise ValueError(f"Invalid preferred_engine {value!r}")
+        return text
 
     @field_validator("id")
     @classmethod
@@ -196,7 +211,7 @@ def validate_and_order_plan(
     for nid in ordered_ids:
         node = nodes_by_id[nid]
         node_targets = list(node.target_files) or (list(effective_targets) if node.role == "Coding" else [])
-        ordered_nodes.append({
+        entry = {
             "id": node.id,
             "role": node.role,
             "depends_on": list(node.depends_on),
@@ -204,7 +219,12 @@ def validate_and_order_plan(
             "artifact": node.artifact,
             "acceptance": node.acceptance,
             "target_files": node_targets,
-        })
+        }
+        if node.preferred_engine is not None:
+            entry["preferred_engine"] = node.preferred_engine
+        if node.effort is not None:
+            entry["effort"] = node.effort
+        ordered_nodes.append(entry)
 
     return {
         "template": "multi_step",

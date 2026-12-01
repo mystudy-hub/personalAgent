@@ -35,6 +35,7 @@ from core.orchestrator import (
 )
 from core.project_inspector import inspect_project_structure, validate_repo_relative_path
 from core.task_manager import TERMINAL, Conflict, TaskManager
+from core.task_observer import observe_batch, observe_task
 from core.worker_runtime import run_worker
 
 
@@ -143,6 +144,14 @@ class MemoryRecallInput(BaseModel):
     limit: Annotated[int, Query(ge=1, le=50)] = 8
 
 
+class BatchObserveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_ids: list[ShortText] = Field(min_length=1, max_length=20)
+    max_bytes: Annotated[int, Field(ge=512, le=65536)] = 8192
+    offset: Annotated[int, Field(ge=0, le=20)] = 0
+
+
 class MemoryArchiveInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -173,6 +182,9 @@ def create_app() -> FastAPI:
     token = os.environ.get("PA_SESSION_TOKEN", "")
     if not token:
         raise RuntimeError("PA_SESSION_TOKEN is required")
+    mcp_token = os.environ.get("PA_MCP_TOKEN", "").strip()
+    if mcp_token and hmac.compare_digest(mcp_token.encode(), token.encode()):
+        raise ValueError("PA_MCP_TOKEN must differ from PA_SESSION_TOKEN")
     port = int(os.environ.get("PA_PORT", "8000"))
     if not 1 <= port <= 65535:
         raise RuntimeError("PA_PORT must be between 1 and 65535")
@@ -270,6 +282,18 @@ def create_app() -> FastAPI:
         ):
             return await call_next(request)
         supplied = request.headers.get("authorization", "").encode()
+        if mcp_token and hmac.compare_digest(supplied, f"Bearer {mcp_token}".encode()):
+            path = request.url.path
+            allowed = (
+                request.method == "GET" and (
+                    path in {"/projects", "/approvals"} or re.fullmatch(r"/tasks/[0-9a-f]{32}/observe", path)
+                )
+                or request.method == "POST" and path in {"/plans/generate", "/tasks", "/tasks/observe-batch"}
+            )
+            if not allowed:
+                return JSONResponse({"detail": "MCP token is not authorized for this operation"}, status_code=403)
+            request.state.mcp = True
+            return await call_next(request)
         if not hmac.compare_digest(supplied, f"Bearer {token}".encode()):
             return JSONResponse({"detail": "Invalid session token"}, status_code=401)
         return await call_next(request)
@@ -514,12 +538,30 @@ def create_app() -> FastAPI:
     def list_tasks(limit: Annotated[int, Query(ge=1, le=500)] = 100):
         return manager.list_tasks(limit)
 
+    @app.post("/tasks/observe-batch")
+    def observe_task_batch(body: BatchObserveInput):
+        try:
+            return observe_batch(manager, body.task_ids, max_bytes=body.max_bytes, offset=body.offset)
+        except KeyError as error:
+            raise HTTPException(404, "Task not found") from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
     @app.get("/tasks/{task_id}")
     def get_task(task_id: str):
         try:
             return manager.get_task(task_id)
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
+
+    @app.get("/tasks/{task_id}/observe")
+    def observe_single_task(task_id: str, max_bytes: Annotated[int, Query(ge=512, le=65536)] = 8192):
+        try:
+            return observe_task(manager, task_id, max_bytes=max_bytes)
+        except KeyError as error:
+            raise HTTPException(404, "Task not found") from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
 
     @app.get("/tasks/{task_id}/events")
     def get_events(task_id: str, after: Annotated[int, Query(ge=0, le=2**63-1)] = 0,
@@ -566,8 +608,16 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/approvals")
-    def list_approvals(limit: Annotated[int, Query(ge=1, le=500)] = 100):
-        return manager.list_approvals(limit)
+    def list_approvals(request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 100):
+        approvals = manager.list_approvals(limit)
+        if not getattr(request.state, "mcp", False):
+            return approvals
+        return [
+            {key: item[key] for key in ("id", "task_id", "task_title", "task_status", "target", "decision", "receipt")}
+            | {"evidence": {key: item["evidence"].get(key)
+                            for key in ("coding_executor", "review_executor")}}
+            for item in approvals
+        ]
 
     @app.post("/api/memory/cloud/login")
     def cloud_memory_login():

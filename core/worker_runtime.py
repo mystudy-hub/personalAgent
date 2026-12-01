@@ -171,10 +171,15 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
         return evidence | ({"project_memories": excerpts} if excerpts else {})
 
     # Prefer a heterogeneous CLI reviewer when configured via AgentRouter.
-    selected = router.select_reviewer(task["project_id"], coding_executor=payload.get("executor")) if router else None
-    if selected is not None:
-        review_engine, reviewer_adapter = selected
-
+    plan_nodes = (task.get("plan") or {}).get("nodes") or []
+    current_node = next((n for n in plan_nodes if n.get("id") == attempt.node_id), None)
+    node_preferred = current_node.get("preferred_engine") if current_node else None
+    candidates = (
+        router.review_candidates(task["project_id"], coding_executor=payload.get("executor"),
+                               preferred_engine=node_preferred)
+        if router else []
+    )
+    for review_engine, reviewer_adapter in candidates:
         async def run_cli_review():
             await reviewer_adapter.probe()
             return await reviewer_adapter.review_candidate(evidence_for(f"cli:{review_engine}"))
@@ -184,6 +189,10 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
             while not request.done():
                 await asyncio.wait({request}, timeout=min(0.1, lease_seconds / 3))
                 if stop.is_set() or not await asyncio.to_thread(manager.advance, attempt, lease_seconds, settling=True):
+                    request.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await request
+                    await asyncio.to_thread(manager.advance, attempt, lease_seconds, release=True)
                     return
             review_out = await request
             answer = review_out.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -195,17 +204,16 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
             await asyncio.to_thread(manager.block_attempt, attempt, "Review CLI cleanup unconfirmed",
                                     cleanup_unconfirmed=True)
             return
-        except (OSError, RuntimeError, ValueError, Conflict) as error:
-            logger.warning("Cross-engine CLI review (%s) failed, checking host model fallback: %s",
+        except Conflict:
+            await asyncio.to_thread(manager.advance, attempt, lease_seconds, release=True)
+            return
+        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+            logger.warning("Cross-engine CLI review (%s) failed, checking next allowed reviewer: %s",
                            review_engine, error)
-            if model is None or grants.get(task["project_id"]) != model.endpoint:
-                await asyncio.to_thread(manager.block_attempt, attempt,
-                                        f"Cross-engine review ({review_engine}) failed and no host model fallback")
-                return
         finally:
             if not request.done():
                 request.cancel()
-            with suppress(asyncio.CancelledError, OSError, RuntimeError, ValueError):
+            with suppress(asyncio.CancelledError, OSError, RuntimeError, TimeoutError, ValueError):
                 await request
 
     if model is None or grants.get(task["project_id"]) != model.endpoint:
@@ -354,6 +362,8 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
     step_goal = task["goal"]
     if current_node and current_node.get("acceptance"):
         step_goal = f"{task['goal']}\nStep ({current_node['id']}): {current_node['acceptance']}"
+    if current_node and current_node.get("effort"):
+        step_goal = f"{step_goal}\nReasoning effort: {current_node['effort']}"
     recalled = await asyncio.to_thread(
         MemoryGateway(manager.database).recall_for_event,
         task["project_id"],
@@ -364,7 +374,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
     if recalled:
         await asyncio.to_thread(manager.record_memory_recall, task["id"], stage="coding", memories=recalled)
     require_fail = bool(plan.get("require_failing_baseline", False))
-    preferred = cfg.get("coding_engine")
+    preferred = (current_node.get("preferred_engine") if current_node else None) or cfg.get("coding_engine")
     candidates = (adapter_or_router.coding_candidates(task["project_id"], preferred_engine=preferred)
                   if isinstance(adapter_or_router, AgentRouter) else [adapter_or_router])
 

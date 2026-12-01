@@ -956,3 +956,11 @@ class TaskManager:
                 (task_id, after, limit),
             )
             return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
+
+    def recent_event_heads(self, task_id: str, limit: int) -> list[dict]:
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT sequence, kind FROM events WHERE task_id=? ORDER BY sequence DESC LIMIT ?",
+                (task_id, limit),
+            ).fetchall()
+            return [dict(row) for row in reversed(rows)]
