@@ -385,3 +385,20 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 | Hash | Message |
 |------|---------|
 | `82430e8` | feat: complete M4 memory gateway, React workbench, and M5 V1.0 acceptance |
+
+
+## Session 23: 完成 M3b 真实 Claude Code 异构审查实测验收
+<!-- trellis-session: v=3 fp=5ddf5b1deecb467b -->
+
+**Date**: 2026-12-01
+**Task**: 完成 M3b 真实 Claude Code 异构审查实测验收
+**Branch**: `main`
+
+### Summary
+
+在 core/wsl_claude_worker.py 白名单加入 ANTHROPIC_DEFAULT_OPUS_MODEL/SONNET/HAIKU 三个标准模型映射键并重装 worker.pyz；在 pa-worker 的 /etc/personal-agent/claude.json 配置 fast.nyro.lol（默认 claude-sonnet-5-5、claude-opus-5-5、claude-haiku-4.5），运行 scripts/verify_m3b_cross_review.py 实测通过双引擎 probe 与无工具隔离 Claude Code 异构审查（verdict=pass，input_tokens=352, output_tokens=723）。同时记录 claude-haiku-4.5 在上游返回 502。已同步规划书、验收报告与 CLAUDE.md。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
