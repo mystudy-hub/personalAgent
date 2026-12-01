@@ -29,11 +29,13 @@ class ControlledModelProxy:
     """Host-side model proxy that scopes requests per attempt and injects upstream credentials."""
 
     def __init__(self, upstream_base_url: str, upstream_api_key: str, *,
-                 upstream_header: str = "Authorization", upstream_prefix: str = "Bearer "):
+                 upstream_header: str = "Authorization", upstream_prefix: str = "Bearer ",
+                 bind_host: str = "127.0.0.1"):
         self.upstream_base_url = upstream_base_url.rstrip("/")
         self._upstream_api_key = upstream_api_key
         self._upstream_header = upstream_header
         self._upstream_prefix = upstream_prefix
+        self._bind_host = bind_host
         self._lock = Lock()
         self._grants: dict[str, AttemptGrant] = {}
         self._opener = build_opener(_NoRedirect())
@@ -146,7 +148,7 @@ class ControlledModelProxy:
                 self.end_headers()
                 self.wfile.write(raw)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = ThreadingHTTPServer((self._bind_host, 0), Handler)
         self.port = self._server.server_port
         self._thread = Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()

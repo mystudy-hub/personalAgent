@@ -133,3 +133,8 @@ class GeneralRepoTests(unittest.TestCase):
             self.assertTrue(tm.deliver_next())
             self.assertEqual(tm.get_task(task["id"])["status"], "SUCCEEDED")
             self.assertEqual(read_delivery_ref(repo, f"refs/heads/pa/{task['id']}"), candidate)
+            summary = tm.summary(task["id"])
+            self.assertEqual(summary["plan"], plan)
+            delivery, = summary["deliveries"]
+            self.assertEqual((delivery["id"], delivery["receipt"]), (aid, candidate))
+            self.assertEqual(delivery["evidence"]["review_executor"], "claude_code")

@@ -326,7 +326,12 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
     base_ref = cfg["base_ref"]
     allowed_paths = cfg["allowed_paths"]
     test_command = cfg["test_command"]
-    target_files = plan.get("target_files") or []
+    nodes = plan.get("nodes") or []
+    current_node = next((n for n in nodes if n.get("id") == attempt.node_id), None)
+    target_files = (current_node.get("target_files") if current_node else None) or plan.get("target_files") or []
+    step_goal = task["goal"]
+    if current_node and current_node.get("acceptance"):
+        step_goal = f"{task['goal']}\nStep ({current_node['id']}): {current_node['acceptance']}"
     require_fail = bool(plan.get("require_failing_baseline", False))
     preferred = cfg.get("coding_engine")
     candidates = (adapter_or_router.coding_candidates(task["project_id"], preferred_engine=preferred)
@@ -361,7 +366,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                 candidate = await generate_repo_candidate(
                     distro=distro, user=user, engine=engine, repo=repo, store=candidate_store,
                     base=base_commit, allowed_paths=allowed_paths, target_files=target_files,
-                    goal=task["goal"], test_command=test_command,
+                    goal=step_goal, test_command=test_command,
                 )
                 selected_engine = engine
                 store = candidate_store
@@ -432,23 +437,24 @@ async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds:
             if attempt is None:
                 await wait_for_stop(stop, 0.1)
                 continue
-            if attempt.node_id == "main":
+            role = attempt.role or attempt.node_id
+            if role == "main":
                 await finish_planning(manager, attempt, model, stop, lease_seconds)
                 continue
-            if attempt.node_id == "research" and csv_worker is not None:
+            if role == "research" and csv_worker is not None:
                 task_row = await asyncio.to_thread(manager.get_task, attempt.task_id)
                 if (task_row.get("plan") or {}).get("template") == "csv_blank_line":
                     await research_csv_project(manager, attempt, stop, lease_seconds,
                                                model, review_grants or {}, model_call_limit, csv_worker)
                     continue
-            if attempt.node_id == "coding" and csv_worker is not None:
+            if role == "coding" and csv_worker is not None:
                 task_row = await asyncio.to_thread(manager.get_task, attempt.task_id)
-                if (task_row.get("plan") or {}).get("template") == "repo_change":
+                if (task_row.get("plan") or {}).get("template") in ("repo_change", "multi_step"):
                     await finish_repo_coding(manager, attempt, stop, lease_seconds, csv_worker)
                 else:
                     await finish_csv_coding(manager, attempt, stop, lease_seconds, csv_worker)
                 continue
-            if attempt.node_id == "review":
+            if role == "review":
                 candidate = await asyncio.to_thread(manager.role_input, attempt)
                 if candidate and candidate["payload"].get("kind") == "tested_git_candidate":
                     router = csv_worker[0] if (csv_worker and isinstance(csv_worker[0], AgentRouter)) else None
@@ -461,12 +467,12 @@ async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds:
                 stopping = stop.is_set() or await wait_for_stop(stop, interval)
                 finished = not stopping and loop.time() >= end
                 result = None
-                if finished and attempt.node_id is not None:
+                if finished and role is not None:
                     previous = await asyncio.to_thread(manager.role_input, attempt)
                     try:
-                        result = simulate_role(attempt.node_id, previous).model_dump()
+                        result = simulate_role(role, previous).model_dump()
                     except (TypeError, ValueError, KeyError):
-                        logger.warning("Simulated role %s had incomplete input", attempt.node_id)
+                        logger.warning("Simulated role %s had incomplete input", role)
                 keep_running = await asyncio.to_thread(
                     manager.advance, attempt, lease_seconds, release=stopping,
                     finished=finished, result=result,

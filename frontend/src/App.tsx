@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ApiClient,
   ApprovalRecord,
+  CustomPlan,
   MemoryRecord,
+  PlanNode,
   Project,
   ProjectStructure,
   TaskEvent,
   TaskRecord,
+  TaskSummary,
 } from "./api";
 
 type TabKey = "chat" | "tasks" | "approvals";
@@ -68,11 +71,13 @@ export default function App() {
   const [cfgTestCmd, setCfgTestCmd] = useState("python3 -B -m unittest -v");
   const [cfgAllowedPaths, setCfgAllowedPaths] = useState("");
   const [projStructure, setProjStructure] = useState<ProjectStructure | null>(null);
-  const [taskTemplate, setTaskTemplate] = useState<"repo_change" | "csv_blank_line" | "none">("repo_change");
+  const [taskTemplate, setTaskTemplate] = useState<"multi_step" | "repo_change" | "csv_blank_line" | "none">("multi_step");
   const [targetFilesInput, setTargetFilesInput] = useState("");
   const [taskTitle, setTaskTitle] = useState("通用代码修改任务");
   const [taskGoal, setTaskGoal] = useState("根据目标修改授权文件并运行项目回归测试");
+  const [editablePlan, setEditablePlan] = useState<CustomPlan | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState("");
+  const [taskSummary, setTaskSummary] = useState<TaskSummary | null>(null);
   const [taskEvents, setTaskEvents] = useState<TaskEvent[]>([]);
   const [sseStatus, setSseStatus] = useState("idle");
   const sseUnsub = useRef<(() => void) | null>(null);
@@ -181,11 +186,13 @@ export default function App() {
       return;
     }
     setTaskEvents([]);
+    void client.getTaskSummary(selectedTaskId).then(setTaskSummary).catch(() => setTaskSummary(null));
     const unsub = client.subscribeTaskEvents(
       selectedTaskId,
       0,
       (ev) => {
         setTaskEvents((prev) => (prev.some((x) => x.sequence === ev.sequence) ? prev : [...prev, ev]));
+        void client.getTaskSummary(selectedTaskId).then(setTaskSummary).catch(() => {});
         void refreshAll();
       },
       setSseStatus,
@@ -310,6 +317,60 @@ export default function App() {
     }
   };
 
+  const handleGeneratePlan = async () => {
+    if (!client || !selectedProjectId || !taskTitle.trim() || !taskGoal.trim()) return;
+    try {
+      const targets = targetFilesInput.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const res = await client.generatePlan({
+        project_id: selectedProjectId,
+        title: taskTitle.trim(),
+        goal: taskGoal.trim(),
+        target_files: targets.length > 0 ? targets : null,
+      });
+      setEditablePlan(res.plan);
+      setBannerError("");
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const updatePlanNode = (index: number, patch: Partial<PlanNode>) => {
+    setEditablePlan((prev) => {
+      if (!prev) return prev;
+      const nextNodes = prev.nodes.map((node, i) => (i === index ? { ...node, ...patch } : node));
+      return { ...prev, nodes: nextNodes };
+    });
+  };
+
+  const addPlanNode = () => {
+    setEditablePlan((prev) => {
+      if (!prev) return prev;
+      const idx = prev.nodes.length + 1;
+      return {
+        ...prev,
+        nodes: [
+          ...prev.nodes,
+          {
+            id: `step_${idx}`,
+            role: "Research",
+            depends_on: prev.nodes.length > 0 ? [prev.nodes[prev.nodes.length - 1].id] : [],
+            input: "findings",
+            artifact: `artifact_${idx}`,
+            acceptance: "完成本步骤分析或验证",
+            target_files: [],
+          },
+        ],
+      };
+    });
+  };
+
+  const removePlanNode = (index: number) => {
+    setEditablePlan((prev) => {
+      if (!prev) return prev;
+      return { ...prev, nodes: prev.nodes.filter((_, i) => i !== index) };
+    });
+  };
+
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !selectedProjectId || !taskTitle.trim() || !taskGoal.trim()) return;
@@ -320,7 +381,21 @@ export default function App() {
         title: taskTitle.trim(),
         goal: taskGoal.trim(),
       };
-      if (taskTemplate === "csv_blank_line") {
+      if (taskTemplate === "multi_step") {
+        if (!editablePlan) {
+          setBannerError("请先点击“生成可编辑计划”，确认或编辑步骤后再提交");
+          return;
+        }
+        const validated = await client.validatePlan(editablePlan);
+        setEditablePlan(validated.plan);
+        body.custom_plan = {
+          project_id: validated.plan.project_id,
+          template: "multi_step",
+          target_files: validated.plan.target_files,
+          require_failing_baseline: validated.plan.require_failing_baseline,
+          nodes: validated.plan.nodes,
+        };
+      } else if (taskTemplate === "csv_blank_line") {
         body.plan_parameters = {
           project_id: selectedProjectId,
           template: "csv_blank_line",
@@ -337,6 +412,9 @@ export default function App() {
       }
       const created = await client.submitTask(body);
       setSelectedTaskId(created.id);
+      if (taskTemplate === "multi_step") {
+        setEditablePlan(null);
+      }
       await refreshAll();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -698,25 +776,94 @@ export default function App() {
                       <select
                         aria-label="任务模板"
                         value={taskTemplate}
-                        onChange={(e) => setTaskTemplate(e.target.value as "repo_change" | "csv_blank_line" | "none")}
+                        onChange={(e) => {
+                          setTaskTemplate(e.target.value as "multi_step" | "repo_change" | "csv_blank_line" | "none");
+                          setEditablePlan(null);
+                        }}
                         style={{ width: 220 }}
                       >
+                        <option value="multi_step">多步骤 DAG 计划 (V1.2)</option>
                         <option value="repo_change">通用本地仓库开发 (repo_change)</option>
                         <option value="csv_blank_line">CSV 验收模板 (csv_blank_line)</option>
                         <option value="none">轻量模拟步骤</option>
                       </select>
-                      {taskTemplate === "repo_change" && (
+                      {(taskTemplate === "repo_change" || taskTemplate === "multi_step") && (
                         <input
-                          placeholder="目标修改文件（逗号分隔，须在授权白名单内）"
+                          placeholder="目标修改文件（逗号分隔，留空则自动匹配白名单）"
                           value={targetFilesInput}
                           onChange={(e) => setTargetFilesInput(e.target.value)}
                           style={{ flex: 1 }}
                         />
                       )}
+                      {taskTemplate === "multi_step" && (
+                        <button
+                          className="btn"
+                          type="button"
+                          disabled={!selectedProjectId}
+                          onClick={() => void handleGeneratePlan()}
+                        >
+                          生成可编辑计划
+                        </button>
+                      )}
                       <button className="btn primary" type="submit" disabled={!selectedProjectId}>
-                        提交任务
+                        {taskTemplate === "multi_step" ? "确认并按依赖执行" : "提交任务"}
                       </button>
                     </div>
+                    {taskTemplate === "multi_step" && editablePlan && (
+                      <div className="card" style={{ marginTop: 10, background: "var(--panel-alt)" }}>
+                        <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                          <strong>可编辑多步骤计划（共 {editablePlan.nodes.length} 步）</strong>
+                          <button className="btn" type="button" onClick={addPlanNode}>
+                            + 添加步骤
+                          </button>
+                        </div>
+                        {editablePlan.nodes.map((node, idx) => (
+                          <div key={idx} className="list-item" style={{ cursor: "default", marginBottom: 8 }}>
+                            <div className="row" style={{ marginBottom: 6 }}>
+                              <input
+                                value={node.id}
+                                onChange={(e) => updatePlanNode(idx, { id: e.target.value })}
+                                placeholder="节点 ID"
+                                style={{ width: 150 }}
+                              />
+                              <select
+                                value={node.role}
+                                onChange={(e) =>
+                                  updatePlanNode(idx, { role: e.target.value as PlanNode["role"] })
+                                }
+                                style={{ width: 110 }}
+                              >
+                                <option value="Research">Research</option>
+                                <option value="Coding">Coding</option>
+                                <option value="Review">Review</option>
+                              </select>
+                              <input
+                                value={node.depends_on.join(", ")}
+                                onChange={(e) =>
+                                  updatePlanNode(idx, {
+                                    depends_on: e.target.value
+                                      .split(",")
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  })
+                                }
+                                placeholder="依赖节点 ID（逗号分隔）"
+                                style={{ flex: 1 }}
+                              />
+                              <button className="btn danger" type="button" onClick={() => removePlanNode(idx)}>
+                                删除
+                              </button>
+                            </div>
+                            <input
+                              value={node.acceptance}
+                              onChange={(e) => updatePlanNode(idx, { acceptance: e.target.value })}
+                              placeholder="验收标准"
+                              style={{ width: "100%" }}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </form>
                 </section>
 
@@ -785,6 +932,32 @@ export default function App() {
                         取消
                       </button>
                     </div>
+                    {taskSummary && (
+                      <div className="card" style={{ marginBottom: 12, background: "var(--panel-alt)" }}>
+                        <h3 style={{ marginTop: 0 }}>V1.2 开发报告摘要</h3>
+                        {taskSummary.plan?.nodes && (
+                          <div className="muted" style={{ marginBottom: 6 }}>
+                            执行计划（{taskSummary.plan.template || "plan"}）：
+                            {taskSummary.plan.nodes
+                              .map((n) => `${n.id}[${n.role}]${n.depends_on?.length ? `←(${n.depends_on.join(",")})` : ""}`)
+                              .join(" → ")}
+                          </div>
+                        )}
+                        <div className="muted" style={{ marginBottom: 6 }}>
+                          已完成节点产物：{taskSummary.artifacts.length} 个（
+                          {taskSummary.artifacts.map((a) => a.node_id).join(", ") || "暂无"}） · 审查退回轮数：
+                          {taskSummary.review_round}
+                        </div>
+                        {taskSummary.deliveries.map((d) => (
+                          <div key={d.id} className="muted" style={{ marginTop: 4 }}>
+                            交付记录：{d.target} · 决定={d.decision || "待审批"} · Coding=
+                            {d.evidence.coding_executor || "-"} / Review={d.evidence.review_executor || "-"} ·
+                            测试 exit={d.evidence.baseline_exit ?? "-"}→{d.evidence.candidate_exit ?? "-"}
+                            {d.receipt ? ` · 回执=${d.receipt.slice(0, 12)}` : ""}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     <div className="timeline">
                       {taskEvents.map((ev) => (
                         <div key={ev.sequence} className="timeline-row">

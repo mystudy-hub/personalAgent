@@ -23,6 +23,57 @@ export interface ProjectStructure {
   files: string[];
 }
 
+export interface PlanNode {
+  id: string;
+  role: "Research" | "Coding" | "Review";
+  depends_on: string[];
+  input: string;
+  artifact: string;
+  acceptance: string;
+  target_files?: string[];
+}
+
+export interface CustomPlan {
+  project_id: string;
+  template: "multi_step";
+  target_files: string[];
+  require_failing_baseline: boolean;
+  execution_order?: string[];
+  nodes: PlanNode[];
+}
+
+export interface TaskSummary {
+  id: string;
+  status: string;
+  checkpoint: number;
+  review_round: number;
+  blocked_reason: string | null;
+  model_calls: number;
+  plan: {
+    template?: string;
+    execution_order?: string[];
+    nodes?: PlanNode[];
+  } | null;
+  artifacts: Array<{ attempt_id: string; node_id: string; payload: Record<string, unknown> }>;
+  deliveries: Array<{
+    id: string;
+    base: string;
+    candidate: string;
+    target: string;
+    diff_digest: string;
+    decision: string | null;
+    receipt: string | null;
+    evidence: {
+      command?: string;
+      baseline_exit?: number;
+      candidate_exit?: number;
+      coding_executor?: string;
+      review_executor?: string;
+      review?: { verdict?: string; reason?: string };
+    };
+  }>;
+}
+
 export interface TaskRecord {
   id: string;
   project_id: string;
@@ -151,6 +202,37 @@ export class ApiClient {
 
   listTasks() {
     return this.request<TaskRecord[]>("/tasks?limit=100");
+  }
+
+  getTaskSummary(taskId: string) {
+    return this.request<TaskSummary>(`/tasks/${taskId}/summary`);
+  }
+
+  generatePlan(body: {
+    project_id: string;
+    title: string;
+    goal: string;
+    target_files?: string[] | null;
+    require_failing_baseline?: boolean;
+    use_model?: boolean;
+  }) {
+    return this.request<{ draft: Record<string, unknown>; plan: CustomPlan }>("/plans/generate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  validatePlan(plan: CustomPlan) {
+    return this.request<{ plan: CustomPlan }>("/plans/validate", {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: plan.project_id,
+        template: "multi_step",
+        target_files: plan.target_files,
+        require_failing_baseline: plan.require_failing_baseline,
+        nodes: plan.nodes,
+      }),
+    });
   }
 
   submitTask(body: Record<string, unknown>) {

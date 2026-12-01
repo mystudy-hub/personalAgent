@@ -21,7 +21,15 @@ from core.memory_gateway import MemoryGateway
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
-from core.orchestrator import AnyPlanParameters, PlanParameters, RepoChangeParameters, build_plan
+from core.orchestrator import (
+    AnyPlanParameters,
+    CustomPlanInput,
+    PlanParameters,
+    RepoChangeParameters,
+    build_plan,
+    generate_editable_plan,
+    validate_and_order_plan,
+)
 from core.project_inspector import inspect_project_structure, validate_repo_relative_path
 from core.task_manager import TERMINAL, Conflict, TaskManager
 from core.worker_runtime import run_worker
@@ -61,9 +69,18 @@ class DraftInput(TaskFields):
     plan_parameters: AnyPlanParameters
 
 
+class PlanGenerateInput(TaskFields):
+    model_config = ConfigDict(extra="forbid")
+
+    target_files: list[ShortText] | None = None
+    require_failing_baseline: bool = False
+    use_model: bool = False
+
+
 class TaskInput(TaskFields):
     submission_key: ShortText
     plan_parameters: AnyPlanParameters | None = None
+    custom_plan: CustomPlanInput | None = None
     model_plan: bool = False
 
 
@@ -337,6 +354,93 @@ def create_app() -> FastAPI:
             allowed_paths = cfg["allowed_paths"]
         return validated_plan(project_id, parameters, allowed_paths=allowed_paths)
 
+    def _resolve_custom_plan(project_id: str, custom_plan: CustomPlanInput) -> dict:
+        cfg = manager.get_project_config(project_id)
+        if cfg is None:
+            raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
+        try:
+            return validate_and_order_plan(project_id, custom_plan, allowed_paths=cfg["allowed_paths"])
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.post("/plans/generate")
+    async def generate_plan(body: PlanGenerateInput):
+        if not await asyncio.to_thread(manager.project_exists, body.project_id):
+            raise HTTPException(404, "Project not found")
+        cfg = await asyncio.to_thread(manager.get_project_config, body.project_id)
+        if cfg is None:
+            raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
+        model_answer = None
+        if body.use_model and model is not None:
+            project = await asyncio.to_thread(manager.get_project, body.project_id)
+            try:
+                structure = await asyncio.to_thread(inspect_project_structure, Path(project["path"]))
+                files_preview = structure["files"][:60]
+            except Exception:
+                files_preview = cfg["allowed_paths"]
+            prompt_payload = json.dumps({
+                "project_id": body.project_id,
+                "title": body.title,
+                "goal": body.goal,
+                "allowed_paths": cfg["allowed_paths"],
+                "target_files": body.target_files or [],
+                "project_files": files_preview,
+                "require_failing_baseline": body.require_failing_baseline,
+            }, ensure_ascii=False)
+            instructions = (
+                "Generate an editable multi-step DAG execution plan as strict JSON matching CustomPlanInput: "
+                "{project_id, template:'multi_step', target_files, require_failing_baseline, "
+                "nodes:[{id, role:'Research'|'Coding'|'Review', depends_on:[], input, artifact, acceptance, target_files:[]}]}. "
+                "Use only paths from allowed_paths. Every Coding node must be covered by a downstream Review node. "
+                "Return only JSON without prose."
+            )
+            try:
+                model_answer = await model.ask(instructions, prompt_payload)
+            except ModelError:
+                model_answer = None
+        try:
+            plan = generate_editable_plan(
+                body.project_id,
+                body.goal,
+                allowed_paths=cfg["allowed_paths"],
+                target_files=body.target_files,
+                require_failing_baseline=body.require_failing_baseline,
+                model_answer=model_answer,
+            )
+        except (ValueError, ValidationError) as error:
+            if model_answer is not None:
+                plan = generate_editable_plan(
+                    body.project_id,
+                    body.goal,
+                    allowed_paths=cfg["allowed_paths"],
+                    target_files=body.target_files,
+                    require_failing_baseline=body.require_failing_baseline,
+                )
+            else:
+                raise HTTPException(422, str(error)) from error
+        return {
+            "draft": {
+                "project_id": body.project_id,
+                "title": body.title,
+                "goal": body.goal,
+                "submission_key": uuid4().hex,
+                "custom_plan": {
+                    "project_id": plan["project_id"],
+                    "template": "multi_step",
+                    "target_files": plan["target_files"],
+                    "require_failing_baseline": plan["require_failing_baseline"],
+                    "nodes": plan["nodes"],
+                },
+            },
+            "plan": plan,
+        }
+
+    @app.post("/plans/validate")
+    def validate_plan_endpoint(body: CustomPlanInput):
+        if not manager.project_exists(body.project_id):
+            raise HTTPException(404, "Project not found")
+        return {"plan": _resolve_custom_plan(body.project_id, body)}
+
     @app.post("/chat/drafts")
     def create_draft(body: DraftInput):
         if not manager.project_exists(body.project_id):
@@ -346,11 +450,17 @@ def create_app() -> FastAPI:
 
     @app.post("/tasks", status_code=201)
     def submit_task(body: TaskInput, response: Response):
-        if body.model_plan and body.plan_parameters:
-            raise HTTPException(422, "Choose a submitted plan or Main planning")
-        if body.plan_parameters and not manager.project_exists(body.project_id):
+        modes = sum(bool(x) for x in (body.model_plan, body.plan_parameters is not None, body.custom_plan is not None))
+        if modes > 1:
+            raise HTTPException(422, "Choose at most one of plan_parameters, custom_plan, or model_plan")
+        if (body.plan_parameters or body.custom_plan) and not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
-        plan = _resolve_plan(body.project_id, body.plan_parameters) if body.plan_parameters else None
+        if body.custom_plan is not None:
+            plan = _resolve_custom_plan(body.project_id, body.custom_plan)
+        elif body.plan_parameters is not None:
+            plan = _resolve_plan(body.project_id, body.plan_parameters)
+        else:
+            plan = None
         try:
             task, created = manager.submit(body.project_id, body.submission_key, body.title, body.goal,
                                            plan=plan, model_plan=body.model_plan)

@@ -86,6 +86,8 @@ def main():
     parser.add_argument("--distro", default="pa-worker")
     parser.add_argument("--user", default="paworker")
     parser.add_argument("--model-source-distro", default="Ubuntu-22.04")
+    parser.add_argument("--general-repo", action="store_true",
+                        help="Verify V1.1 using Codex Coding and real Claude Code Review")
     args = parser.parse_args()
 
     model_env = load_model_env_from_wsl(args.model_source_distro)
@@ -99,8 +101,21 @@ def main():
         base_dir = Path(temp)
         repo = base_dir / "csv-repo"
         db_path = base_dir / "pa.sqlite3"
-        subprocess.run([sys.executable, "-B", str(ROOT / "scripts/init_csv_fixture.py"), str(repo)],
-                       check=True, capture_output=True, timeout=20)
+        if args.general_repo:
+            repo.mkdir()
+            git(repo, "init", "--initial-branch=main")
+            (repo / "arithmetic.py").write_bytes(b"def multiply(a, b):\n    return a + b\n")
+            (repo / "test_arithmetic.py").write_bytes(
+                b"import unittest\nfrom arithmetic import multiply\n\n"
+                b"class ArithmeticTests(unittest.TestCase):\n"
+                b"    def test_multiply(self):\n        self.assertEqual(multiply(3, 4), 12)\n"
+            )
+            git(repo, "add", ".")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--no-gpg-sign", "-m", "Arithmetic fixture")
+        else:
+            subprocess.run([sys.executable, "-B", str(ROOT / "scripts/init_csv_fixture.py"), str(repo)],
+                           check=True, capture_output=True, timeout=20)
         git(repo, "config", "core.autocrlf", "true")
         (repo / "untracked.txt").write_bytes(b"operator-local-note\n")
         base_commit = git(repo, "rev-parse", "HEAD")
@@ -112,6 +127,10 @@ def main():
         tm.migrate()
         project = tm.register_project("CSV-Fixture", repo)
         project_id = project["id"]
+        if args.general_repo:
+            tm.set_project_config(project_id, base_ref="refs/heads/main",
+                                  test_command=["python3", "-B", "-m", "unittest", "-v"],
+                                  allowed_paths=["arithmetic.py", "test_arithmetic.py"])
         responses_endpoint = model_env["PA_MODEL_BASE_URL"].rstrip("/") + "/responses"
 
         env = dict(os.environ)
@@ -128,6 +147,9 @@ def main():
             PA_CSV_WORKER_PROJECTS=json.dumps({project_id: ["refs/heads/main", base_commit]}),
             PA_REVIEW_DIFF_ENDPOINTS=json.dumps({project_id: responses_endpoint}),
         )
+        if args.general_repo:
+            env.update(PA_WSL_CLAUDE_ENABLED="1", PA_CODING_ENGINES="codex",
+                       PA_REVIEW_ENGINES="claude_code")
         server_log = base_dir / "server.log"
         log_handle = server_log.open("wb")
         server = subprocess.Popen(
@@ -141,9 +163,14 @@ def main():
             def submit_and_wait_approval(key: str):
                 params = {"project_id": project_id, "template": "csv_blank_line",
                           "source_file": "csv_import.py", "test": "unittest"}
+                goal = "Fix physically empty CSV line producing an extra empty record"
+                if args.general_repo:
+                    params = {"project_id": project_id, "template": "repo_change",
+                              "target_files": ["arithmetic.py"], "require_failing_baseline": True}
+                    goal = "Fix multiply(a, b) to return the product. Edit only arithmetic.py."
                 status, task = api_request(opener, port, token, "/tasks", {
-                    "project_id": project_id, "submission_key": key, "title": "Fix CSV blank line",
-                    "goal": "Fix physically empty CSV line producing an extra empty record",
+                    "project_id": project_id, "submission_key": key, "title": "Repair fixture",
+                    "goal": goal,
                     "plan_parameters": params,
                 }, post=True)
                 assert status == 201, f"submit failed: {status} {task}"
@@ -161,6 +188,8 @@ def main():
                 assert status == 200, f"approval fetch failed: {status} {approval}"
                 ev = approval["evidence"]
                 assert ev["baseline_exit"] == 1 and ev["candidate_exit"] == 0, f"bad evidence: {ev}"
+                if args.general_repo:
+                    assert ev["coding_executor"] == "codex" and ev["review_executor"] == "claude_code", ev
                 return tid, approval
 
             # 1. Approve path
@@ -177,6 +206,8 @@ def main():
             assert delivered_ref == approve_rec["candidate"], f"ref mismatch: {delivered_ref}"
             _, final_approval = api_request(opener, port, token, f"/tasks/{approve_tid}/approval")
             assert final_approval["receipt"] == approve_rec["candidate"]
+            status, summary = api_request(opener, port, token, f"/tasks/{approve_tid}/summary")
+            assert status == 200 and summary["deliveries"][-1]["receipt"] == approve_rec["candidate"]
             assert snapshot(repo) == before, "Approve delivery modified checkout"
             print(f"PASS approve delivery verified: {approve_rec['target']} -> {delivered_ref[:12]} (checkout untouched)", flush=True)
 

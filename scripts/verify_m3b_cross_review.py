@@ -39,7 +39,8 @@ async def verify(distro: str, user: str):
     review = await claude.review_candidate(evidence)
     cleaned = review.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     parsed = ReviewResult.model_validate_json(cleaned)
-    assert parsed.candidate_id == "m3b-synthetic-cand-1"
+    if parsed.candidate_id != evidence["candidate_id"] or parsed.verdict != "pass":
+        raise RuntimeError("Claude review did not pass the expected synthetic candidate")
     print("PASS claude_code isolated tool-free review:", parsed.model_dump(), "usage:", review.usage, flush=True)
 
 

@@ -75,6 +75,7 @@ class Attempt:
     id: str
     task_id: str
     node_id: str | None = None
+    role: str | None = None
 
 
 class Conflict(Exception):
@@ -268,7 +269,8 @@ class TaskManager:
             elif decision == "return":
                 rounds = task["review_round"] + 1
                 exhausted = rounds >= self.review_limit
-                changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=1,
+                retry_checkpoint = self._coding_checkpoint_for_review(task)
+                changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=retry_checkpoint,
                                review_round=rounds, blocked_reason="Review limit reached" if exhausted else None)
             else:
                 changes["status"] = "RUNNING" if decision == "approve" else "CANCELLED"
@@ -450,12 +452,52 @@ class TaskManager:
             raise Conflict(f"Cannot {action} task in {status}")
 
     @staticmethod
+    def _current_node(task) -> dict | None:
+        if task["status"] == "PLANNING" or not task["plan"]:
+            return None
+        nodes = task["plan"].get("nodes") or []
+        idx = task["checkpoint"]
+        return nodes[idx] if 0 <= idx < len(nodes) else None
+
+    @staticmethod
     def _node_id(task):
         if task["status"] == "PLANNING":
             return "main"
-        if task["plan"]:
-            return task["plan"]["nodes"][task["checkpoint"]]["id"]
-        return None
+        node = TaskManager._current_node(task)
+        return node["id"] if node is not None else None
+
+    @staticmethod
+    def _node_role(task) -> str | None:
+        if task["status"] == "PLANNING":
+            return "main"
+        node = TaskManager._current_node(task)
+        if node is None:
+            return None
+        role = node.get("role")
+        return role.lower() if isinstance(role, str) else node["id"]
+
+    @staticmethod
+    def _has_coding_node(task) -> bool:
+        if not task["plan"]:
+            return False
+        return any((node.get("role") or "").lower() == "coding" for node in task["plan"].get("nodes", []))
+
+    @staticmethod
+    def _coding_checkpoint_for_review(task) -> int:
+        if not task["plan"]:
+            return 1
+        nodes = task["plan"].get("nodes") or []
+        index_by_id = {node["id"]: idx for idx, node in enumerate(nodes)}
+        current = TaskManager._current_node(task)
+        if current is not None:
+            for dep in reversed(current.get("depends_on") or []):
+                dep_idx = index_by_id.get(dep)
+                if dep_idx is not None and (nodes[dep_idx].get("role") or "").lower() == "coding":
+                    return dep_idx
+        for idx in range(len(nodes) - 1, -1, -1):
+            if (nodes[idx].get("role") or "").lower() == "coding":
+                return idx
+        return 1
 
     @staticmethod
     def _artifact(db, task_id, node_id):
@@ -465,12 +507,50 @@ class TaskManager:
         ).fetchone()
         return dict(row) | {"payload": json.loads(row["payload"])} if row is not None else None
 
+    @classmethod
+    def _latest_coding_artifact(cls, db, task, current_node: dict | None = None):
+        nodes = (task.get("plan") or {}).get("nodes") or []
+        by_id = {node["id"]: node for node in nodes}
+        if current_node is not None:
+            for dep in reversed(current_node.get("depends_on") or []):
+                dep_node = by_id.get(dep)
+                if dep_node and (dep_node.get("role") or "").lower() == "coding":
+                    art = cls._artifact(db, task["id"], dep)
+                    if art is not None:
+                        return art
+        for node in reversed(nodes):
+            if (node.get("role") or "").lower() == "coding":
+                art = cls._artifact(db, task["id"], node["id"])
+                if art is not None:
+                    return art
+        return cls._artifact(db, task["id"], "coding")
+
     def role_input(self, attempt: Attempt) -> dict | None:
-        dependency = {"coding": "research", "review": "coding"}.get(attempt.node_id)
-        if dependency is None:
-            return None
         with self.connection() as db:
-            return self._artifact(db, attempt.task_id, dependency)
+            task = self._load(db, attempt.task_id)
+            nodes = (task.get("plan") or {}).get("nodes") or []
+            current = next((n for n in nodes if n["id"] == attempt.node_id), None)
+            if current is None:
+                dependency = {"coding": "research", "review": "coding"}.get(attempt.node_id)
+                return self._artifact(db, attempt.task_id, dependency) if dependency else None
+            role = (current.get("role") or "").lower()
+            if role == "review":
+                return self._latest_coding_artifact(db, task, current)
+            deps = list(current.get("depends_on") or [])
+            if not deps:
+                return None
+            upstream: dict[str, dict] = {}
+            primary = None
+            for dep in deps:
+                art = self._artifact(db, attempt.task_id, dep)
+                if art is not None:
+                    upstream[dep] = art
+                    primary = art
+            if primary is None:
+                return None
+            if len(upstream) == 1:
+                return primary
+            return primary | {"upstream": upstream}
 
     def summary(self, task_id: str) -> dict:
         with self.connection() as db:
@@ -480,8 +560,25 @@ class TaskManager:
                 (task_id,),
             )
             artifacts = [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
+            deliveries = db.execute(
+                """SELECT id, base, candidate, target, diff_digest, decision, receipt, evidence
+                   FROM delivery_approvals WHERE task_id=? ORDER BY rowid""", (task_id,),
+            ).fetchall()
+            delivery_history = []
+            for row in deliveries:
+                delivery = dict(row)
+                evidence = json.loads(delivery.pop("evidence"))
+                delivery["evidence"] = {
+                    key: evidence[key] for key in (
+                        "command", "baseline_exit", "candidate_exit", "coding_executor",
+                        "review_executor", "coding_attempt", "review_attempt", "review",
+                    ) if key in evidence
+                }
+                delivery_history.append(delivery)
             return {key: task[key] for key in ("id", "status", "checkpoint", "review_round",
-                                               "blocked_reason", "model_calls")} | {"artifacts": artifacts}
+                                               "blocked_reason", "model_calls")} | {
+                "plan": task["plan"], "artifacts": artifacts, "deliveries": delivery_history,
+            }
 
     def _close_attempt(self, db, task, attempt_id, outcome, now, *, checkpoint=None, **overrides):
         db.execute("UPDATE attempts SET outcome=?, finished_at=? WHERE id=?", (outcome, now, attempt_id))
@@ -491,7 +588,7 @@ class TaskManager:
         if pending == "cancel":
             status = "CANCELLED"
         elif task["plan"] and next_checkpoint == len(task["plan"]["nodes"]):
-            status = "WAITING_APPROVAL"
+            status = "WAITING_APPROVAL" if self._has_coding_node(task) else "SUCCEEDED"
         elif not task["plan"] and next_checkpoint == SIMULATED_STEPS:
             status = "SUCCEEDED"
         elif pending == "pause":
@@ -525,30 +622,46 @@ class TaskManager:
                                         blocked_reason="Expired Coding lease; WSL cleanup unconfirmed")
                 else:
                     self._close_attempt(db, task, row["id"], "expired", now)
-            row = db.execute(
-                "SELECT * FROM tasks WHERE status IN ('CREATED', 'READY') ORDER BY rowid LIMIT 1",
-            ).fetchone()
-            if row is None:
-                return None
-            task = self._task(row)
-            if task["status"] == "CREATED":
-                task = self._transition(db, task, "task.planning", status="PLANNING")
-                if not task["model_plan"] or task["plan"] is not None:
-                    task = self._transition(db, task, "task.ready", status="READY")
-            node_id = self._node_id(task)
-            attempt = Attempt(uuid4().hex, task["id"], node_id)
-            db.execute(
-                """INSERT INTO attempts (id, task_id, worker, checkpoint, lease_until, started_at)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (attempt.id, attempt.task_id, worker, task["checkpoint"], now + lease_seconds, now),
-            )
-            detail = {"attempt_id": attempt.id, "worker": worker}
-            if node_id:
-                detail["node_id"] = node_id
-            status = {"main": "PLANNING", "review": "REVIEWING"}.get(node_id, "RUNNING")
-            self._transition(db, task, "attempt.claimed", status=status, active_attempt_id=attempt.id,
-                             detail=detail)
-            return attempt
+            while True:
+                row = db.execute(
+                    "SELECT * FROM tasks WHERE status IN ('CREATED', 'READY') ORDER BY rowid LIMIT 1",
+                ).fetchone()
+                if row is None:
+                    return None
+                task = self._task(row)
+                if task["status"] == "CREATED":
+                    task = self._transition(db, task, "task.planning", status="PLANNING")
+                    if not task["model_plan"] or task["plan"] is not None:
+                        task = self._transition(db, task, "task.ready", status="READY")
+                current_node = self._current_node(task)
+                if current_node is not None:
+                    missing_deps = [
+                        dep for dep in (current_node.get("depends_on") or [])
+                        if self._artifact(db, task["id"], dep) is None
+                    ]
+                    if missing_deps:
+                        self._transition(
+                            db, task, "task.blocked", status="BLOCKED",
+                            blocked_reason=f"Node {current_node['id']} missing completed dependencies: {missing_deps}",
+                        )
+                        continue
+                node_id = self._node_id(task)
+                role = self._node_role(task)
+                attempt = Attempt(uuid4().hex, task["id"], node_id, role=role)
+                db.execute(
+                    """INSERT INTO attempts (id, task_id, worker, checkpoint, lease_until, started_at)
+                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    (attempt.id, attempt.task_id, worker, task["checkpoint"], now + lease_seconds, now),
+                )
+                detail = {"attempt_id": attempt.id, "worker": worker}
+                if node_id:
+                    detail["node_id"] = node_id
+                if role:
+                    detail["role"] = role
+                status = {"main": "PLANNING", "review": "REVIEWING"}.get(role, "RUNNING")
+                self._transition(db, task, "attempt.claimed", status=status, active_attempt_id=attempt.id,
+                                 detail=detail)
+                return attempt
 
     def _live_task(self, db, attempt, now):
         task = self._load(db, attempt.task_id)
@@ -569,7 +682,7 @@ class TaskManager:
     def reserve_coding_call(self, attempt: Attempt, engine: str, limit: int) -> bool:
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if not task or self._node_id(task) != "coding" or task["pending_action"]:
+            if not task or self._node_role(task) != "coding" or task["pending_action"]:
                 return False
             count, duplicate = db.execute(
                 """SELECT count(*) FILTER (WHERE json_extract(payload, '$.engine') = ?),
@@ -585,7 +698,7 @@ class TaskManager:
     def reserve_research_call(self, attempt, limit):
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if (not task or self._node_id(task) != "research" or task["pending_action"]
+            if (not task or self._node_role(task) != "research" or task["pending_action"]
                     or task["model_calls"] >= limit):
                 return False
             self._transition(db, task, "research.call_reserved", model_calls=task["model_calls"] + 1)
@@ -594,7 +707,7 @@ class TaskManager:
     def reserve_review_call(self, attempt, limit):
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if (not task or self._node_id(task) != "review" or task["pending_action"]
+            if (not task or self._node_role(task) != "review" or task["pending_action"]
                     or task["model_calls"] >= limit):
                 return False
             self._transition(db, task, "review.call_reserved", model_calls=task["model_calls"] + 1)
@@ -630,10 +743,11 @@ class TaskManager:
         with self.connection(write=True) as db:
             now = self.clock()
             task = self._live_task(db, attempt, now)
-            if task is None or self._node_id(task) != "coding" or task["pending_action"]:
+            if task is None or self._node_role(task) != "coding" or task["pending_action"]:
                 raise Conflict("Coding attempt cannot publish candidate")
-            db.execute("INSERT INTO artifacts VALUES (?, ?, 'coding', ?)",
-                       (attempt.id, task["id"], json.dumps(payload)))
+            node_id = self._node_id(task) or "coding"
+            db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
+                       (attempt.id, task["id"], node_id, json.dumps(payload)))
             self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
 
     def finish_git_review(self, attempt, review, *, ttl, review_executor: str | None = None):
@@ -644,9 +758,10 @@ class TaskManager:
         with self.connection(write=True) as db:
             now = self.clock()
             task = self._live_task(db, attempt, now)
-            if task is None or self._node_id(task) != "review" or task["pending_action"]:
+            if task is None or self._node_role(task) != "review" or task["pending_action"]:
                 raise Conflict("Review attempt cannot sign off")
-            artifact = self._artifact(db, task["id"], "coding")
+            current_node = self._current_node(task)
+            artifact = self._latest_coding_artifact(db, task, current_node)
             if (not artifact or artifact["attempt_id"] != output.candidate_id
                     or artifact["payload"].get("kind") != "tested_git_candidate"):
                 raise Conflict("Review must identify the current tested Git candidate")
@@ -654,12 +769,15 @@ class TaskManager:
             require_fail = evidence.get("require_failing_baseline", True)
             if (require_fail and evidence["baseline_exit"] == 0) or evidence["candidate_exit"] != 0:
                 output = output.model_copy(update={"verdict": "revise", "reason": "Regression evidence failed"})
-            db.execute("INSERT INTO artifacts VALUES (?, ?, 'review', ?)",
-                       (attempt.id, task["id"], output.model_dump_json()))
+            review_node_id = self._node_id(task) or "review"
+            db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
+                       (attempt.id, task["id"], review_node_id, output.model_dump_json()))
             if output.verdict == "revise":
                 rounds = task["review_round"] + 1
                 exhausted = rounds >= self.review_limit
-                self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=1, review_round=rounds,
+                retry_checkpoint = self._coding_checkpoint_for_review(task)
+                self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
+                                    review_round=rounds,
                                     status="BLOCKED" if exhausted else "READY",
                                     blocked_reason=output.reason if exhausted else None)
                 return None
@@ -685,7 +803,8 @@ class TaskManager:
 
     def _finish_role(self, db, task, attempt, result, now):
         node_id = self._node_id(task)
-        if node_id == "main":
+        role = self._node_role(task)
+        if role == "main":
             if result is None or "plan" not in result:
                 reason = result.get("error", "Main did not produce a plan") if result else "Main did not produce a plan"
                 self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
@@ -696,17 +815,17 @@ class TaskManager:
                                     status="PAUSED" if paused else "READY",
                                     resume_status="READY" if paused else None)
             return
-        if node_id is None:
+        if role is None:
             self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
             return
         try:
-            output = RESULT_TYPES[node_id].model_validate(result)
+            output = RESULT_TYPES[role].model_validate(result)
         except ValidationError:
             self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
                                 blocked_reason=f"Invalid {node_id} result", resume_status=None)
             return
-        if node_id == "review":
-            candidate = self._artifact(db, task["id"], "coding")
+        if role == "review":
+            candidate = self._latest_coding_artifact(db, task, self._current_node(task))
             if candidate is None or output.candidate_id != candidate["attempt_id"]:
                 self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
                                     blocked_reason="Review did not identify the current candidate", resume_status=None)
@@ -716,12 +835,13 @@ class TaskManager:
                 output = output.model_copy(update={"verdict": "revise", "reason": problem})
         db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
                    (attempt.id, task["id"], node_id, output.model_dump_json()))
-        if node_id == "review" and output.verdict == "revise":
+        if role == "review" and output.verdict == "revise":
             rounds = task["review_round"] + 1
             blocked = rounds >= self.review_limit
             paused = not blocked and task["pending_action"] == "pause"
+            retry_checkpoint = self._coding_checkpoint_for_review(task)
             self._close_attempt(
-                db, task, attempt.id, "returned", now, checkpoint=1, review_round=rounds,
+                db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint, review_round=rounds,
                 status="BLOCKED" if blocked else "PAUSED" if paused else "READY",
                 resume_status="READY" if paused else None,
                 blocked_reason=output.reason if blocked else None,
