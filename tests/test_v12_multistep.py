@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from core.csv_coding import CsvCandidate
 from core.git_candidate import build_candidate
-from core.git_delivery import read_delivery_ref
+from core.git_delivery import delivery_paths, read_delivery_ref
 from core.git_snapshot import SourceFile
 from core.orchestrator import CustomPlanInput, PlanNodeInput, generate_editable_plan, validate_and_order_plan
 from core.task_manager import Conflict, TaskManager
@@ -37,6 +37,108 @@ def _init_sample_repo(repo: Path) -> str:
 
 
 class V12MultiStepPlanTests(unittest.TestCase):
+    def test_parallel_coding_delivers_only_the_combined_candidate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            base = _init_sample_repo(repo)
+            manager = TaskManager(root / "pa.sqlite3")
+            manager.migrate()
+            project = manager.register_project("Calc", repo)
+            paths = ["src/calc.py", "tests/test_calc.py"]
+            manager.set_project_config(project["id"], base_ref="refs/heads/main",
+                                       test_command=["python3", "-B", "-m", "unittest", "-v"],
+                                       allowed_paths=paths)
+            details = {"input": "scope", "artifact": "candidate", "acceptance": "tests pass"}
+            plan_input = CustomPlanInput(project_id=project["id"], nodes=[
+                PlanNodeInput(id="code_impl", role="Coding", target_files=paths[:1], **details),
+                PlanNodeInput(id="code_tests", role="Coding", target_files=paths[1:], **details),
+                PlanNodeInput(id="merge_changes", role="Coding", merge_candidates=True,
+                              depends_on=["code_impl", "code_tests"], **details),
+                PlanNodeInput(id="review_final", role="Review", depends_on=["merge_changes"], **details),
+            ])
+            overlapping = plan_input.model_copy(update={"nodes": [
+                plan_input.nodes[0], plan_input.nodes[1].model_copy(update={"target_files": paths[:1]}),
+                *plan_input.nodes[2:],
+            ]})
+            with self.assertRaisesRegex(ValueError, "disjoint write scopes"):
+                validate_and_order_plan(project["id"], overlapping, allowed_paths=paths)
+            plan = validate_and_order_plan(project["id"], plan_input, allowed_paths=paths)
+            task, _ = manager.submit(project["id"], "parallel-code", "Calc", "Update both files", plan=plan)
+            first = manager.claim("w1", 30)
+            second = manager.claim("w2", 30)
+            self.assertEqual((first.node_id, second.node_id), ("code_impl", "code_tests"))
+            self.assertIsNone(manager.claim("other", 30))
+
+            async def fake_generate(*, repo, store, base, target_files, **kwargs):
+                path, = target_files
+                candidate = build_candidate(repo, store, base, {path}, [
+                    SourceFile(path, "100644", (repo / path).read_bytes() + b"# updated\n"),
+                ])
+                return CsvCandidate(candidate, {}, b"", b"")
+
+            class Adapter:
+                engine_id = "codex"
+                probe = AsyncMock()
+
+            evidence = dict(command="unittest", baseline_exit=0, candidate_exit=0,
+                            baseline_log="ok", candidate_log="ok", require_failing_baseline=False)
+
+            def fake_regression(*, store, base, candidate, **kwargs):
+                self.assertEqual(set(delivery_paths(store, base, candidate)), set(paths))
+                return evidence
+
+            async def finish(attempt):
+                await finish_repo_coding(manager, attempt, asyncio.Event(), 30,
+                                         (Adapter(), "pa-worker", "paworker", {}))
+
+            with patch("core.worker_runtime.generate_repo_candidate", side_effect=fake_generate), \
+                    patch("core.worker_runtime.collect_repo_evidence", side_effect=fake_regression) as regression:
+                asyncio.run(finish(second))
+                self.assertIsNone(manager.claim("other", 30))
+                with self.assertRaisesRegex(ValueError, "baseline changed"):
+                    manager.pin_coding_baseline(first, "refs/heads/main", "0" * len(base))
+                asyncio.run(finish(first))
+                regression.assert_not_called()
+                merge = manager.claim("other", 30)
+                self.assertEqual(merge.node_id, "merge_changes")
+                self.assertEqual(manager.summary(task["id"])["nodes"][2]["input_attempts"],
+                                 {"code_impl": first.id, "code_tests": second.id})
+                asyncio.run(finish(merge))
+                regression.assert_called_once()
+
+            review = manager.claim("reviewer", 30)
+            artifact = manager.role_input(review)
+            self.assertEqual(artifact["attempt_id"], merge.id)
+            self.assertEqual([source["attempt_id"] for source in artifact["payload"]["sources"]],
+                             [first.id, second.id])
+            approval = manager.finish_git_review(review, {"candidate_id": merge.id,
+                                                          "verdict": "pass", "reason": "Both paths tested"}, ttl=3600)
+            target = f"refs/heads/pa/{task['id']}"
+            self.assertIsNone(read_delivery_ref(repo, target))
+            manager.decide_approval(task["id"], approval, "approve", "")
+            self.assertTrue(manager.deliver_next())
+            self.assertTrue(manager.deliver_next())
+            delivered = read_delivery_ref(repo, target)
+            self.assertEqual(delivered, artifact["payload"]["candidate"])
+            self.assertEqual(set(delivery_paths(repo, base, delivered)), set(paths))
+            self.assertEqual(read_delivery_ref(repo, "refs/heads/main"), base)
+
+            now = [100.0]
+            manager = TaskManager(manager.database, clock=lambda: now[0])
+            task, _ = manager.submit(project["id"], "expired-code", "Calc", "Update both files", plan=plan)
+            expired = manager.claim("w1", 5)
+            peer = manager.claim("w2", 30)
+            self.assertTrue(manager.reserve_coding_call(expired, "codex", 3))
+            now[0] += 6
+            self.assertIsNone(manager.claim("w3", 30))
+            self.assertFalse(manager.advance(expired, 5, settling=True))
+            self.assertFalse(manager.advance(peer, 5, settling=True))
+            manager.advance(peer, 5, release=True)
+            result = manager.get_task(task["id"])
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("cleanup unconfirmed", result["blocked_reason"])
+
     def test_generate_edit_and_reject_invalid_dags(self):
         allowed = ["src/calc.py", "tests/test_calc.py"]
         generated = generate_editable_plan(
@@ -154,6 +256,13 @@ class V12MultiStepPlanTests(unittest.TestCase):
             self.assertEqual((a2.node_id, a2.role), ("research_tests", "research"))
             self.assertEqual(tm.role_input(a2)["node_id"], "research_scope")
             with tm.connection(write=True) as db:
+                db.execute("DROP TABLE project_dispatch")
+                db.execute("DROP INDEX current_node_attempt")
+                db.execute("DROP INDEX current_attempt")
+                db.execute("ALTER TABLE attempts DROP COLUMN parallel_nodes")
+                db.execute("ALTER TABLE attempts DROP COLUMN node_id")
+                db.execute("ALTER TABLE tasks DROP COLUMN parallel_nodes")
+                db.execute("CREATE UNIQUE INDEX current_attempt ON attempts(task_id) WHERE outcome IS NULL")
                 db.execute("DROP TABLE task_nodes")
                 db.execute("PRAGMA user_version = 10")
             tm = TaskManager(tm.database)
@@ -163,6 +272,9 @@ class V12MultiStepPlanTests(unittest.TestCase):
             self.assertEqual((second["status"], second["attempt_id"]), ("RUNNING", a2.id))
             self.assertEqual(second["input_attempts"], {"research_scope": a1.id})
             self.assertEqual(tm.role_input(a2)["attempt_id"], a1.id)
+            with tm.connection() as db:
+                self.assertEqual(db.execute("SELECT node_id FROM attempts WHERE id=?", (a2.id,)).fetchone()[0],
+                                 a2.node_id)
             self.assertIsNone(tm.claim("replacement", 5))
             tm.advance(a2, 5, finished=True, result=simulate_role("research", None).model_dump())
 
@@ -284,6 +396,13 @@ class V12MultiStepPlanTests(unittest.TestCase):
             )
             task, _ = tm.submit(proj["id"], "ro-1", "Inspect repo", "Analyze structure", plan=plan)
             a1 = tm.claim("w", 5)
+            with tm.connection(write=True) as db:
+                db.execute("DROP TABLE project_dispatch")
+                db.execute("ALTER TABLE tasks RENAME COLUMN parallel_nodes TO parallel_read")
+                db.execute("ALTER TABLE attempts RENAME COLUMN parallel_nodes TO parallel_read")
+                db.execute("PRAGMA user_version = 12")
+            tm.migrate()
+            self.assertEqual(tm.summary(task["id"])["nodes"][0]["attempt_id"], a1.id)
             tm.advance(a1, 5, finished=True, result=simulate_role("research", None).model_dump())
             a2 = tm.claim("w", 5)
             tm.advance(a2, 5, finished=True, result=simulate_role("research", None).model_dump())

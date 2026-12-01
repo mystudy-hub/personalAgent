@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from core.agent_router import AgentRouter, RoutePolicy
 from core.aisoulkeeper import AISoulKeeper, CloudMemoryError, CloudMemoryTimeout
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
+from core.change_signal import ChangeSignal
 from core.memory_extractor import extract_memory_drafts
 from core.memory_gateway import MemoryGateway
 from core.memory_guard import evaluate_plan_guards
@@ -36,7 +37,7 @@ from core.orchestrator import (
 from core.project_inspector import inspect_project_structure, validate_repo_relative_path
 from core.task_manager import TERMINAL, Conflict, TaskManager
 from core.task_observer import observe_batch, observe_task
-from core.worker_runtime import run_worker
+from core.worker_pool import MAX_WORKERS, ROLES, WorkerPool
 
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -51,6 +52,13 @@ class ApprovalInput(BaseModel):
 class ProjectInput(BaseModel):
     name: ShortText
     path: Annotated[str, StringConstraints(min_length=1, max_length=32767)]
+
+
+class WorkerInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    roles: list[Literal["main", "research", "coding", "review", "simulation", "delivery"]] = Field(
+        default_factory=lambda: list(ROLES), min_length=1, max_length=len(ROLES))
+    project_ids: list[ShortText] | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ProjectConfigInput(BaseModel):
@@ -189,9 +197,11 @@ def create_app() -> FastAPI:
     if not 1 <= port <= 65535:
         raise RuntimeError("PA_PORT must be between 1 and 65535")
     workers = int(os.environ.get("PA_SIM_WORKERS", "2"))
+    project_max_active = int(os.environ.get("PA_PROJECT_MAX_ACTIVE", str(MAX_WORKERS)))
     step_seconds = float(os.environ.get("PA_SIM_STEP_SECONDS", "0.75"))
     lease_seconds = float(os.environ.get("PA_SIM_LEASE_SECONDS", "5"))
-    if not (1 <= workers <= 16 and 0.05 <= step_seconds <= 60 and 0.5 <= lease_seconds <= 120):
+    if not (1 <= workers <= MAX_WORKERS and 1 <= project_max_active <= MAX_WORKERS
+            and 0.05 <= step_seconds <= 60 and 0.5 <= lease_seconds <= 120):
         raise RuntimeError("Invalid simulated worker configuration")
     review_limit = int(os.environ.get("PA_REVIEW_LIMIT", "2"))
     if not 1 <= review_limit <= 10:
@@ -199,7 +209,9 @@ def create_app() -> FastAPI:
     origin = f"http://127.0.0.1:{port}"
     hosts = {"127.0.0.1", f"127.0.0.1:{port}"}
     db_path = Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3"))
-    manager = TaskManager(db_path, review_limit=review_limit)
+    signal = ChangeSignal()
+    manager = TaskManager(db_path, review_limit=review_limit, on_change=signal.notify,
+                          project_max_active=project_max_active)
     memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
     cloud_memory = AISoulKeeper.from_environment()
@@ -248,21 +260,21 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app):
+        signal.bind()
         manager.migrate()
-        stop = asyncio.Event()
         try:
             async with asyncio.TaskGroup() as group:
+                pool = WorkerPool(group, manager, signal, step_seconds=step_seconds,
+                                  lease_seconds=lease_seconds, model=model, review_grants=review_grants,
+                                  model_call_limit=model_call_limit, memory_grants=memory_grants,
+                                  csv_worker=csv_worker)
+                _app.state.worker_pool = pool
                 for _ in range(workers):
-                    group.create_task(run_worker(
-                        manager, stop, step_seconds=step_seconds, lease_seconds=lease_seconds, model=model,
-                        review_grants=review_grants, model_call_limit=model_call_limit,
-                        memory_grants=memory_grants,
-                        csv_worker=csv_worker,
-                    ))
+                    pool.register()
                 try:
                     yield
                 finally:
-                    stop.set()
+                    pool.close()
         finally:
             await github.close()
             if model is not None:
@@ -301,6 +313,28 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health():
         return {"status": "ok"}
+
+    @app.get("/workers")
+    async def list_workers(request: Request):
+        return [slot.view() for slot in request.app.state.worker_pool.slots.values()]
+
+    @app.post("/workers", status_code=201)
+    async def register_worker(body: WorkerInput, request: Request):
+        if body.project_ids is not None:
+            known = {project["id"] for project in await asyncio.to_thread(manager.list_projects)}
+            if not set(body.project_ids) <= known:
+                raise HTTPException(422, "Worker scope contains an unknown project")
+        try:
+            return request.app.state.worker_pool.register(body.roles, body.project_ids)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.delete("/workers/{worker_id}", status_code=202)
+    async def drain_worker(worker_id: str, request: Request):
+        try:
+            return request.app.state.worker_pool.drain_worker(worker_id)
+        except KeyError as error:
+            raise HTTPException(404, "Worker is not registered") from error
 
     @app.post("/projects")
     def register_project(body: ProjectInput):
@@ -535,8 +569,10 @@ def create_app() -> FastAPI:
         return task
 
     @app.get("/tasks")
-    def list_tasks(limit: Annotated[int, Query(ge=1, le=500)] = 100):
-        return manager.list_tasks(limit)
+    def list_tasks(limit: Annotated[int, Query(ge=1, le=500)] = 100, project_id: ShortText | None = None):
+        if project_id is not None and not manager.project_exists(project_id):
+            raise HTTPException(404, "Project not found")
+        return manager.list_tasks(limit, project_id)
 
     @app.post("/tasks/observe-batch")
     def observe_task_batch(body: BatchObserveInput):
@@ -571,6 +607,38 @@ def create_app() -> FastAPI:
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
 
+    def event_stream(request, after, read_events, task_id=None):
+        last_header = request.headers.get("last-event-id", "").strip()
+        if last_header and (not re.fullmatch(r"[0-9]{1,19}", last_header) or int(last_header) > 2**63-1):
+            raise HTTPException(422, "Invalid Last-Event-ID")
+        cursor = max(after, int(last_header)) if last_header else after
+
+        async def event_generator():
+            nonlocal cursor
+            while not await request.is_disconnected():
+                changed = signal.event
+                terminal = task_id is not None and (
+                    await asyncio.to_thread(manager.get_task, task_id)
+                )["status"] in TERMINAL
+                batch = await asyncio.to_thread(read_events, cursor, 100)
+                if batch:
+                    for ev in batch:
+                        cursor = ev["sequence"]
+                        payload = json.dumps(ev, ensure_ascii=False)
+                        yield f"id: {cursor}\nevent: {ev['kind']}\ndata: {payload}\n\n"
+                    continue
+                if terminal:
+                    yield ": terminal\n\n"
+                    break
+                if not await signal.wait(changed, 1):
+                    yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/tasks/{task_id}/events/stream")
     async def stream_events(task_id: str, request: Request,
                             after: Annotated[int, Query(ge=0, le=2**63-1)] = 0):
@@ -578,34 +646,21 @@ def create_app() -> FastAPI:
             await asyncio.to_thread(manager.get_task, task_id)
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
-        last_header = request.headers.get("last-event-id", "").strip()
-        cursor = max(after, int(last_header)) if last_header.isdigit() else after
+        return event_stream(request, after, lambda cursor, limit: manager.events(task_id, cursor, limit), task_id)
 
-        async def event_generator():
-            nonlocal cursor
-            idle_ticks = 0
-            while not await request.is_disconnected():
-                batch = await asyncio.to_thread(manager.events, task_id, cursor, 100)
-                if batch:
-                    idle_ticks = 0
-                    for ev in batch:
-                        cursor = ev["sequence"]
-                        payload = json.dumps(ev, ensure_ascii=False)
-                        yield f"id: {cursor}\nevent: {ev['kind']}\ndata: {payload}\n\n"
-                current = await asyncio.to_thread(manager.get_task, task_id)
-                if current["status"] in TERMINAL and not batch:
-                    break
-                idle_ticks += 1
-                if idle_ticks >= 4:
-                    idle_ticks = 0
-                    yield ": keepalive\n\n"
-                await asyncio.sleep(0.25)
+    @app.get("/projects/{project_id}/events")
+    def list_project_events(project_id: str, after: Annotated[int, Query(ge=0, le=2**63-1)] = 0,
+                            limit: Annotated[int, Query(ge=1, le=500)] = 100, latest: bool = False):
+        if not manager.project_exists(project_id):
+            raise HTTPException(404, "Project not found")
+        return manager.project_events(project_id, after, limit, latest=latest)
 
-        return StreamingResponse(
-            event_generator(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+    @app.get("/projects/{project_id}/events/stream")
+    async def stream_project_events(project_id: str, request: Request,
+                                    after: Annotated[int, Query(ge=0, le=2**63-1)] = 0):
+        if not await asyncio.to_thread(manager.project_exists, project_id):
+            raise HTTPException(404, "Project not found")
+        return event_stream(request, after, lambda cursor, limit: manager.project_events(project_id, cursor, limit))
 
     @app.get("/approvals")
     def list_approvals(request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 100):

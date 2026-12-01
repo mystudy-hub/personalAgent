@@ -49,6 +49,9 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [taskProjectId, setTaskProjectId] = useState("");
+  const [projectTasks, setProjectTasks] = useState<TaskRecord[]>([]);
+  const visibleTasks = taskProjectId ? projectTasks : tasks;
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
 
@@ -180,6 +183,41 @@ export default function App() {
       void refreshMemories();
     }
   }, [connected, refreshMemories]);
+
+  useEffect(() => {
+    if (!connected || !client || !taskProjectId) return;
+    let disposed = false;
+    let stopStream: (() => void) | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let requestNumber = 0;
+    const refresh = async () => {
+      const current = ++requestNumber;
+      try {
+        const list = await client.listTasks(taskProjectId);
+        if (!disposed && current === requestNumber) setProjectTasks(list);
+      } catch (err) {
+        if (!disposed && current === requestNumber) setBannerError(String(err));
+      }
+    };
+    void client.latestProjectEvents(taskProjectId).then(([latest]) => {
+      if (disposed) return;
+      stopStream = client.subscribeProjectEvents(taskProjectId, latest?.sequence ?? 0, () => {
+        if (refreshTimer !== undefined) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = undefined;
+          void refresh();
+        }, 100);
+      });
+      void refresh();
+    }).catch((err) => {
+      if (!disposed) setBannerError(String(err));
+    });
+    return () => {
+      disposed = true;
+      clearTimeout(refreshTimer);
+      stopStream?.();
+    };
+  }, [client, connected, taskProjectId]);
 
   // Subscribe to SSE stream for selected task with automatic Last-Event-ID resume
   useEffect(() => {
@@ -498,7 +536,7 @@ export default function App() {
     );
   }
 
-  const selectedTask = tasks.find((t) => t.id === selectedTaskId) || null;
+  const selectedTask = visibleTasks.find((t) => t.id === selectedTaskId) || null;
   const selectedApproval = approvals.find((a) => a.id === selectedApprovalId) || null;
   const pendingApprovals = approvals.filter((a) => a.decision === null).length;
 
@@ -899,7 +937,7 @@ export default function App() {
                               <select
                                 value={node.role}
                                 onChange={(e) =>
-                                  updatePlanNode(idx, { role: e.target.value as PlanNode["role"] })
+                                  updatePlanNode(idx, { role: e.target.value as PlanNode["role"], merge_candidates: undefined })
                                 }
                                 style={{ width: 110 }}
                               >
@@ -927,6 +965,7 @@ export default function App() {
                             <div className="row" style={{ marginBottom: 6 }}>
                               <select
                                 aria-label="节点引擎"
+                                disabled={node.merge_candidates}
                                 value={node.preferred_engine || ""}
                                 onChange={(e) =>
                                   updatePlanNode(idx, {
@@ -941,7 +980,7 @@ export default function App() {
                               </select>
                               <select
                                 aria-label="推理强度提示（仅 Coding）"
-                                disabled={node.role.toLowerCase() !== "coding"}
+                                disabled={node.role !== "Coding" || node.merge_candidates}
                                 title="仅作为 Coding 提示，不改变模型的推理参数"
                                 value={node.effort || ""}
                                 onChange={(e) =>
@@ -965,6 +1004,31 @@ export default function App() {
                                 style={{ flex: 1 }}
                               />
                             </div>
+                            {node.role === "Coding" && (
+                              <div className="row">
+                                <label>
+                                  <input
+                                    type="checkbox"
+                                    checked={node.merge_candidates ?? false}
+                                    onChange={(e) => updatePlanNode(idx, e.target.checked
+                                      ? { merge_candidates: true, target_files: [], preferred_engine: undefined, effort: undefined }
+                                      : { merge_candidates: undefined })}
+                                  />
+                                  汇聚上游 Coding 候选
+                                </label>
+                                {!node.merge_candidates && (
+                                  <input
+                                    key={node.id + (node.target_files || []).join(",")}
+                                    aria-label="节点目标文件"
+                                    placeholder="节点目标文件（逗号分隔）"
+                                    defaultValue={(node.target_files || []).join(", ")}
+                                    onBlur={(e) => updatePlanNode(idx, {
+                                      target_files: e.target.value.split(",").map((path) => path.trim()).filter(Boolean),
+                                    })}
+                                  />
+                                )}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -974,10 +1038,17 @@ export default function App() {
 
                 <section className="card">
                   <h2>任务列表</h2>
-                  {tasks.length === 0 ? (
+                  <select aria-label="按项目筛选任务" value={taskProjectId} onChange={(e) => {
+                    setProjectTasks([]);
+                    setTaskProjectId(e.target.value);
+                  }}>
+                    <option value="">全部项目</option>
+                    {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                  </select>
+                  {visibleTasks.length === 0 ? (
                     <p className="muted">暂无任务。</p>
                   ) : (
-                    tasks.map((t) => (
+                    visibleTasks.map((t) => (
                       <div
                         key={t.id}
                         className={`list-item ${t.id === selectedTaskId ? "selected" : ""}`}

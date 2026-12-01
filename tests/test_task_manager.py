@@ -185,6 +185,58 @@ class TaskManagerTests(unittest.TestCase):
         ))
         self.assertEqual(self.manager.get_task(task["id"])["checkpoint"], 0)
 
+    def test_parallel_research_fences_expired_attempt_and_waits_for_dependencies(self):
+        self.manager.migrate()
+        project = self.manager.register_project("Fixture", self.path)
+        plan = {"template": "multi_step", "nodes": [
+            {"id": "left", "role": "Research", "depends_on": []},
+            {"id": "right", "role": "Research", "depends_on": []},
+            {"id": "join", "role": "Research", "depends_on": ["left", "right"]},
+        ]}
+        task, _ = self.manager.submit(project["id"], "parallel", "Inspect", "Compare", plan=plan)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            leases = list(pool.map(lambda worker: self.manager.claim(worker, 5), ["a", "b", "c"]))
+        attempts = {attempt.node_id: attempt for attempt in leases if attempt}
+        self.assertEqual(set(attempts), {"left", "right"})
+        self.assertIsNone(self.manager.claim("join-too-early", 5))
+        result = simulate_role("research", None)
+        self.manager.advance(attempts["right"], 5, finished=True, result=result)
+        self.assertIsNone(self.manager.claim("join-still-early", 5))
+        self.now += 6
+        restarted = TaskManager(self.manager.database, clock=lambda: self.now)
+        restarted.migrate()
+        replay = restarted.claim("replacement", 5)
+        self.assertEqual(replay.node_id, "left")
+        self.assertNotEqual(replay.id, attempts["left"].id)
+        self.assertFalse(restarted.advance(attempts["left"], 5, finished=True, result=result))
+        restarted.advance(replay, 5, finished=True, result=result)
+        join = restarted.claim("join", 5)
+        inputs = restarted.role_input(join)["upstream"]
+        self.assertEqual({key: item["attempt_id"] for key, item in inputs.items()},
+                         {"left": replay.id, "right": attempts["right"].id})
+        restarted.advance(join, 5, finished=True, result=result)
+        self.assertEqual(restarted.get_task(task["id"])["status"], "SUCCEEDED")
+
+        cancelled, _ = restarted.submit(project["id"], "cancel", "Inspect", "Compare", plan=plan)
+        left, right = [restarted.claim(worker, 5) for worker in ("a", "b")]
+        restarted.control(cancelled["id"], "cancel")
+        restarted.advance(left, 5, finished=True, result=result)
+        self.assertEqual(restarted.get_task(cancelled["id"])["status"], "RUNNING")
+        restarted.advance(right, 5, release=True)
+        summary = restarted.summary(cancelled["id"])
+        self.assertEqual(summary["status"], "CANCELLED")
+        self.assertEqual([node["status"] for node in summary["nodes"]], ["CANCELLED"] * 3)
+        self.assertEqual(summary["artifacts"], [])
+
+        failed, _ = restarted.submit(project["id"], "partial", "Inspect", "Compare", plan=plan)
+        left, right = [restarted.claim(worker, 5) for worker in ("a", "b")]
+        restarted.advance(left, 5, finished=True, result={})
+        self.assertIsNone(restarted.claim("join-blocked", 5))
+        restarted.advance(right, 5, finished=True, result=result)
+        summary = restarted.summary(failed["id"])
+        self.assertEqual(summary["status"], "BLOCKED")
+        self.assertEqual([node["status"] for node in summary["nodes"]], ["BLOCKED", "SUCCEEDED", "PENDING"])
+
 
 if __name__ == "__main__":
     unittest.main()

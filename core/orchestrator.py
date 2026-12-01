@@ -51,6 +51,7 @@ class PlanNodeInput(BaseModel):
     target_files: list[str] = Field(default_factory=list, max_length=20)
     preferred_engine: str | None = None
     effort: Literal["low", "medium", "high"] | None = None
+    merge_candidates: bool = False
 
     @field_validator("preferred_engine")
     @classmethod
@@ -207,10 +208,30 @@ def validate_and_order_plan(
     if unreviewed:
         raise ValueError(f"Coding nodes missing downstream Review coverage: {unreviewed}")
 
+    integrations = [node for node in plan.nodes if node.merge_candidates]
+    if integrations:
+        merge = integrations[0]
+        sources = set(coding_ids) - {merge.id}
+        if (len(integrations) != 1 or merge.role != "Coding" or len(sources) < 2
+                or set(merge.depends_on) != sources or len(review_ids) != 1
+                or ordered_ids[-2:] != [merge.id, review_ids[0]] or deps_map[review_ids[0]] != [merge.id]):
+            raise ValueError("Integration requires independent Coding sources and one final Review")
+        if merge.target_files or merge.preferred_engine or merge.effort:
+            raise ValueError("Integration is performed by the host and takes no Coding options")
+        seen_paths = set()
+        for source in sources:
+            paths = {path.casefold() for path in nodes_by_id[source].target_files}
+            if (_ancestors(source, deps_map) & sources or not paths
+                    or len(paths) != len(nodes_by_id[source].target_files) or seen_paths & paths):
+                raise ValueError("Each Coding source requires independent, disjoint write scopes")
+            seen_paths.update(paths)
+
     ordered_nodes = []
     for nid in ordered_ids:
         node = nodes_by_id[nid]
-        node_targets = list(node.target_files) or (list(effective_targets) if node.role == "Coding" else [])
+        node_targets = list(node.target_files) or (
+            list(effective_targets) if node.role == "Coding" and not node.merge_candidates else []
+        )
         entry = {
             "id": node.id,
             "role": node.role,
@@ -224,6 +245,8 @@ def validate_and_order_plan(
             entry["preferred_engine"] = node.preferred_engine
         if node.effort is not None:
             entry["effort"] = node.effort
+        if node.merge_candidates:
+            entry["merge_candidates"] = True
         ordered_nodes.append(entry)
 
     return {

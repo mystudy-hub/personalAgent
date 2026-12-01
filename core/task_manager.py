@@ -83,11 +83,18 @@ class Conflict(Exception):
     """The request conflicts with the current task state."""
 
 
+class _Connection(sqlite3.Connection):
+    events_written = False
+
+
 class TaskManager:
-    def __init__(self, database: Path, *, clock=time.time, review_limit=2):
+    def __init__(self, database: Path, *, clock=time.time, review_limit=2, on_change=None,
+                 project_max_active=16):
         self.database = database
         self.clock = clock
         self.review_limit = review_limit
+        self.on_change = on_change
+        self.project_max_active = project_max_active
 
     @contextmanager
     def connection(self, *, write=False):
@@ -95,7 +102,7 @@ class TaskManager:
             database = self.database
         else:
             database = f"{self.database.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(database, uri=not write, timeout=5)
+        connection = sqlite3.connect(database, uri=not write, timeout=5, factory=_Connection)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys = ON")
@@ -103,6 +110,8 @@ class TaskManager:
                 connection.execute("BEGIN IMMEDIATE")
             with connection:
                 yield connection
+            if connection.events_written and self.on_change is not None:
+                self.on_change()
         finally:
             connection.close()
 
@@ -189,21 +198,56 @@ class TaskManager:
                 for row in tasks:
                     self._sync_task_nodes(db, self._task(row))
                 db.execute("PRAGMA user_version = 11")
-            elif version != 11:
+                version = 11
+            if version == 11:
+                db.execute("ALTER TABLE tasks ADD COLUMN parallel_read INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE attempts ADD COLUMN node_id TEXT")
+                db.execute("ALTER TABLE attempts ADD COLUMN parallel_read INTEGER NOT NULL DEFAULT 0")
+                db.execute("""WITH claimed AS (
+                        SELECT json_extract(payload, '$.attempt_id') AS attempt_id,
+                               json_extract(payload, '$.node_id') AS node_id
+                        FROM events WHERE kind='attempt.claimed'
+                    )
+                    UPDATE attempts SET node_id=claimed.node_id
+                    FROM claimed WHERE attempts.id=claimed.attempt_id""")
+                db.execute("DROP INDEX current_attempt")
+                db.execute("""CREATE UNIQUE INDEX current_attempt ON attempts(task_id)
+                              WHERE outcome IS NULL AND parallel_read=0""")
+                db.execute("""CREATE UNIQUE INDEX current_node_attempt ON attempts(task_id, node_id)
+                              WHERE outcome IS NULL AND parallel_read=1""")
+                db.execute("PRAGMA user_version = 12")
+                version = 12
+            if version == 12:
+                db.execute("ALTER TABLE tasks RENAME COLUMN parallel_read TO parallel_nodes")
+                db.execute("ALTER TABLE attempts RENAME COLUMN parallel_read TO parallel_nodes")
+                db.execute("PRAGMA user_version = 13")
+                version = 13
+            if version == 13:
+                db.execute("""CREATE TABLE project_dispatch (
+                    project_id TEXT PRIMARY KEY REFERENCES projects(id),
+                    last_claim INTEGER NOT NULL
+                )""")
+                db.execute("""INSERT INTO project_dispatch
+                    SELECT t.project_id, max(a.rowid) FROM attempts a JOIN tasks t ON t.id=a.task_id
+                    GROUP BY t.project_id""")
+                db.execute("PRAGMA user_version = 14")
+            elif version != 14:
                 raise RuntimeError(f"Unsupported database schema version: {version}")
 
-    def deliver_next(self):
+    def deliver_next(self, project_ids=None):
         query = """SELECT a.*, p.path FROM delivery_approvals a
                    JOIN tasks t ON a.task_id=t.id AND a.project_id=t.project_id
                    JOIN projects p ON p.id=t.project_id
                    WHERE a.decision='approve' AND a.receipt IS NULL AND t.status='RUNNING'
+                   AND (? IS NULL OR t.project_id IN (SELECT value FROM json_each(?)))
                    ORDER BY a.rowid LIMIT 1"""
+        scope = json.dumps(sorted(project_ids)) if project_ids is not None else None
         with self.connection() as db:
-            pending = db.execute(query).fetchone()
+            pending = db.execute(query, (scope, scope)).fetchone()
         if pending is None:
             return False
         with self.connection(write=True) as db:
-            approval = db.execute(query).fetchone()
+            approval = db.execute(query, (scope, scope)).fetchone()
             if approval is None:
                 return False
             repo = Path(approval["path"])
@@ -296,6 +340,8 @@ class TaskManager:
                 retry_checkpoint = (source["checkpoint"] if source else
                                     max(0, task["checkpoint"] - 1) if exhausted else
                                     self._coding_checkpoint_for_review(task))
+                if not exhausted:
+                    retry_checkpoint = self._candidate_retry_checkpoint(task, retry_checkpoint)
                 changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=retry_checkpoint,
                                review_round=rounds, blocked_reason="Review limit reached" if exhausted else None)
             else:
@@ -321,6 +367,7 @@ class TaskManager:
         payload = {key: task[key] for key in ("status", "version", "checkpoint", "pending_action")}
         db.execute("INSERT INTO events (task_id, kind, payload) VALUES (?, ?, ?)",
                    (task["id"], kind, json.dumps(payload | details)))
+        db.events_written = True
 
     @staticmethod
     def _sync_task_nodes(db, task):
@@ -401,7 +448,7 @@ class TaskManager:
             review_round=:review_round, blocked_reason=:blocked_reason WHERE id=:id""",
             task | {"stored_plan": json.dumps(task["plan"]) if task["plan"] is not None else None},
         )
-        if {"plan", "checkpoint", "status", "active_attempt_id"} & updates.keys():
+        if not task.get("parallel_nodes") and {"plan", "checkpoint", "status", "active_attempt_id"} & updates.keys():
             self._sync_task_nodes(db, task)
         self._event(db, task, kind, **(detail or {}))
         return task
@@ -495,15 +542,20 @@ class TaskManager:
                 ):
                     raise Conflict("Submission key already binds a different task")
                 return task, False
+            nodes = (plan or {}).get("nodes") or []
+            parallel_nodes = ((plan or {}).get("template") == "multi_step" and bool(nodes)
+                              and (all(node["role"].lower() == "research" for node in nodes)
+                                   or any(node.get("merge_candidates") for node in nodes)))
             task = {
                 "id": uuid4().hex, "project_id": project_id, "submission_key": key,
                 "title": title, "goal": goal, "status": "CREATED", "version": 1,
                 "plan": json.dumps(plan) if plan is not None else None,
                 "model_plan": model_plan,
+                "parallel_nodes": parallel_nodes,
             }
             db.execute(
-                """INSERT INTO tasks (id, project_id, submission_key, title, goal, status, version, plan, model_plan)
-                VALUES (:id, :project_id, :submission_key, :title, :goal, :status, :version, :plan, :model_plan)""",
+                """INSERT INTO tasks (id, project_id, submission_key, title, goal, status, version, plan, model_plan, parallel_nodes)
+                VALUES (:id, :project_id, :submission_key, :title, :goal, :status, :version, :plan, :model_plan, :parallel_nodes)""",
                 task,
             )
             task = self._load(db, task["id"])
@@ -515,9 +567,11 @@ class TaskManager:
         with self.connection() as db:
             return self._load(db, task_id)
 
-    def list_tasks(self, limit: int) -> list[dict]:
+    def list_tasks(self, limit: int, project_id=None) -> list[dict]:
         with self.connection() as db:
-            return [self._task(row) for row in db.execute("SELECT * FROM tasks ORDER BY rowid DESC LIMIT ?", (limit,))]
+            rows = db.execute("""SELECT * FROM tasks WHERE (? IS NULL OR project_id=?)
+                                 ORDER BY rowid DESC LIMIT ?""", (project_id, project_id, limit))
+            return [self._task(row) for row in rows]
 
     def control(self, task_id: str, action: str) -> dict:
         with self.connection(write=True) as db:
@@ -530,6 +584,8 @@ class TaskManager:
                     if pending == "cancel":
                         return task
                     return self._transition(db, task, "task.cancel_requested", pending_action="cancel")
+                if task["parallel_nodes"]:
+                    self._cancel_parallel_nodes(db, task["id"])
                 db.execute(
                     """UPDATE delivery_approvals SET decision='revoked', decided_at=?,
                        decided_by='local_operator' WHERE task_id=? AND decision IS NULL""",
@@ -640,6 +696,14 @@ class TaskManager:
         return next(position for position, node in enumerate(task["plan"]["nodes"])
                     if node["id"] == candidate["node_id"])
 
+    @staticmethod
+    def _candidate_retry_checkpoint(task, checkpoint):
+        nodes = (task.get("plan") or {}).get("nodes", [])
+        if 0 <= checkpoint < len(nodes) and nodes[checkpoint].get("merge_candidates"):
+            sources = set(nodes[checkpoint]["depends_on"])
+            return next(index for index, node in enumerate(nodes) if node["id"] in sources)
+        return checkpoint
+
     def role_input(self, attempt: Attempt) -> dict | None:
         with self.connection() as db:
             task = self._load(db, attempt.task_id)
@@ -705,7 +769,7 @@ class TaskManager:
                 delivery["evidence"] = {
                     key: evidence[key] for key in (
                         "command", "baseline_exit", "candidate_exit", "coding_executor",
-                        "review_executor", "coding_attempt", "review_attempt", "review",
+                        "review_executor", "coding_attempt", "review_attempt", "review", "sources",
                     ) if key in evidence
                 }
                 delivery_history.append(delivery)
@@ -759,11 +823,115 @@ class TaskManager:
             db, task, f"attempt.{outcome}", detail=detail, **(updates | overrides),
         )
 
-    def claim(self, worker: str, lease_seconds: float) -> Attempt | None:
+    @staticmethod
+    def _cancel_parallel_nodes(db, task_id):
+        db.execute("""UPDATE task_nodes SET status='CANCELLED' WHERE task_id=?
+                      AND status IN ('PENDING', 'READY')""", (task_id,))
+
+    @staticmethod
+    def _record_project_claim(db, task, sequence):
+        db.execute("""INSERT INTO project_dispatch VALUES (?, ?)
+                      ON CONFLICT(project_id) DO UPDATE SET last_claim=excluded.last_claim""",
+                   (task["project_id"], sequence))
+
+    def _claim_parallel(self, db, task, worker, now, lease_seconds, roles):
+        node_rows = {item["node_id"]: item for item in db.execute(
+                "SELECT * FROM task_nodes WHERE task_id=? ORDER BY position", (task["id"],),
+        )}
+        if task["blocked_reason"]:
+            return None
+        for node in task["plan"]["nodes"]:
+            role = node["role"].lower()
+            if node.get("merge_candidates") or role == "review" or (roles is not None and role not in roles):
+                continue
+            node_id = node["id"]
+            node_row = node_rows[node_id]
+            if node_row["status"] not in {"PENDING", "READY"}:
+                continue
+            inputs = {
+                dep: node_rows[dep]["artifact_attempt_id"] for dep in node.get("depends_on", [])
+                if node_rows[dep]["status"] == "SUCCEEDED" and node_rows[dep]["artifact_attempt_id"]
+            }
+            if len(inputs) != len(node.get("depends_on", [])):
+                continue
+            attempt = Attempt(uuid4().hex, task["id"], node_id, role=role)
+            claim = db.execute("""INSERT INTO attempts (id, task_id, worker, checkpoint, lease_until, started_at,
+                              node_id, parallel_nodes) VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                           (attempt.id, task["id"], worker, node_row["position"], now + lease_seconds, now, node_id))
+            self._record_project_claim(db, task, claim.lastrowid)
+            db.execute("""UPDATE task_nodes SET status='RUNNING', attempt_id=?, input_attempts=?
+                              WHERE task_id=? AND node_id=?""",
+                           (attempt.id, json.dumps(inputs), task["id"], node_id))
+            self._transition(db, task, "attempt.claimed", status="RUNNING",
+                                 detail={"attempt_id": attempt.id, "worker": worker,
+                                         "node_id": node_id, "role": attempt.role})
+            return attempt
+        return None
+
+    def _close_parallel(self, db, task, attempt_id, node_id, now, *, outcome, result=None,
+                        candidate=None, blocked_reason=None, cleanup_unconfirmed=False):
+        pending = task["pending_action"]
+        node_status = "PENDING"
+        reason = task["blocked_reason"]
+        artifact = None
+        if cleanup_unconfirmed or (outcome == "blocked" and not pending):
+            outcome, node_status, reason = "blocked", "BLOCKED", blocked_reason
+        elif pending == "cancel":
+            outcome, node_status = "cancelled", "CANCELLED"
+            self._cancel_parallel_nodes(db, task["id"])
+        elif outcome == "completed" and not pending:
+            role = db.execute("SELECT role FROM task_nodes WHERE task_id=? AND node_id=?",
+                              (task["id"], node_id)).fetchone()["role"].lower()
+            try:
+                if role == "coding" and candidate is None:
+                    raise ValueError("Coding requires a host candidate")
+                payload = json.dumps(candidate) if role == "coding" else (
+                    RESULT_TYPES["research"].model_validate(result).model_dump_json()
+                )
+            except ValueError:
+                outcome, node_status = "blocked", "BLOCKED"
+                reason = f"Invalid {node_id} result"
+            else:
+                db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
+                           (attempt_id, task["id"], node_id, payload))
+                artifact, node_status = attempt_id, "SUCCEEDED"
+        elif outcome == "completed":
+            outcome = "released"
+        db.execute("UPDATE attempts SET outcome=?, finished_at=? WHERE id=?", (outcome, now, attempt_id))
+        db.execute("""UPDATE task_nodes SET status=?, attempt_id=NULL, artifact_attempt_id=?,
+                      input_attempts=CASE WHEN ?='SUCCEEDED' THEN input_attempts ELSE '{}' END
+                      WHERE task_id=? AND node_id=? AND attempt_id=?""",
+                   (node_status, artifact, node_status, task["id"], node_id, attempt_id))
+        states = [row["status"] for row in db.execute(
+            "SELECT status FROM task_nodes WHERE task_id=?", (task["id"],),
+        )]
+        complete = states.count("SUCCEEDED")
+        nodes = task["plan"]["nodes"]
+        merge_position = next((i for i, node in enumerate(nodes) if node.get("merge_candidates")), None)
+        resume = None
+        if "RUNNING" in states:
+            status = "RUNNING"
+        elif pending == "cancel" and "BLOCKED" not in states:
+            status, pending = "CANCELLED", None
+        elif "BLOCKED" in states:
+            status, pending = "BLOCKED", None
+        elif pending == "pause":
+            status, pending, resume = "PAUSED", None, "READY"
+        else:
+            status = "SUCCEEDED" if complete == len(states) else "READY"
+        if status == "READY" and complete == merge_position:
+            db.execute("UPDATE tasks SET parallel_nodes=0 WHERE id=?", (task["id"],))
+            task = task | {"parallel_nodes": 0}
+        self._transition(db, task, f"attempt.{outcome}", status=status, pending_action=pending,
+                         resume_status=resume, checkpoint=complete, blocked_reason=reason,
+                         detail={"attempt_id": attempt_id, "node_id": node_id})
+
+    def claim(self, worker: str, lease_seconds: float, *, roles=None, project_ids=None) -> Attempt | None:
         with self.connection(write=True) as db:
             now = self.clock()
             expired = db.execute(
-                "SELECT id, task_id FROM attempts WHERE outcome IS NULL AND lease_until <= ?", (now,),
+                """SELECT id, task_id, node_id, parallel_nodes FROM attempts
+                   WHERE outcome IS NULL AND lease_until <= ?""", (now,),
             ).fetchall()
             for row in expired:
                 task = self._load(db, row["task_id"])
@@ -772,18 +940,45 @@ class TaskManager:
                        AND json_extract(payload, '$.attempt_id')=?""",
                     (row["task_id"], row["id"]),
                 ).fetchone()
+                if row["parallel_nodes"]:
+                    self._close_parallel(db, task, row["id"], row["node_id"], now, outcome="expired",
+                                         blocked_reason="Expired Coding lease; WSL cleanup unconfirmed",
+                                         cleanup_unconfirmed=bool(external))
+                    continue
                 if external:
                     self._close_attempt(db, task, row["id"], "expired", now, status="BLOCKED",
                                         blocked_reason="Expired Coding lease; WSL cleanup unconfirmed")
                 else:
                     self._close_attempt(db, task, row["id"], "expired", now)
-            while True:
-                row = db.execute(
-                    "SELECT * FROM tasks WHERE status IN ('CREATED', 'READY') ORDER BY rowid LIMIT 1",
-                ).fetchone()
-                if row is None:
-                    return None
+            scope = json.dumps(sorted(project_ids)) if project_ids is not None else None
+            rows = db.execute(
+                """WITH queued AS (
+                       SELECT rowid, * FROM tasks WHERE pending_action IS NULL
+                       AND (status IN ('CREATED', 'READY') OR (parallel_nodes=1 AND status='RUNNING'))
+                       AND (? IS NULL OR project_id IN (SELECT value FROM json_each(?)))
+                   ), load AS (
+                       SELECT t.project_id, count(*) AS active
+                       FROM attempts a JOIN tasks t ON t.id=a.task_id
+                       WHERE a.outcome IS NULL AND t.project_id IN (SELECT project_id FROM queued)
+                       GROUP BY t.project_id
+                   )
+                   SELECT queued.* FROM queued LEFT JOIN load USING(project_id)
+                   LEFT JOIN project_dispatch USING(project_id)
+                   WHERE coalesce(load.active, 0) < ?
+                   ORDER BY coalesce(load.active, 0), coalesce(project_dispatch.last_claim, 0), queued.rowid""",
+                (scope, scope, self.project_max_active),
+            ).fetchall()
+            for row in rows:
                 task = self._task(row)
+                if task["parallel_nodes"]:
+                    attempt = self._claim_parallel(db, task, worker, now, lease_seconds, roles)
+                    if attempt is not None:
+                        return attempt
+                    continue
+                first_plan = task["status"] == "CREATED" and task["model_plan"] and task["plan"] is None
+                role = "main" if first_plan else self._node_role(task)
+                if roles is not None and (role or "simulation") not in roles:
+                    continue
                 if task["status"] == "CREATED":
                     task = self._transition(db, task, "task.planning", status="PLANNING")
                     if not task["model_plan"] or task["plan"] is not None:
@@ -805,11 +1000,12 @@ class TaskManager:
                 node_id = self._node_id(task)
                 role = self._node_role(task)
                 attempt = Attempt(uuid4().hex, task["id"], node_id, role=role)
-                db.execute(
-                    """INSERT INTO attempts (id, task_id, worker, checkpoint, lease_until, started_at)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    (attempt.id, attempt.task_id, worker, task["checkpoint"], now + lease_seconds, now),
+                claim = db.execute(
+                    """INSERT INTO attempts (id, task_id, worker, checkpoint, lease_until, started_at, node_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (attempt.id, attempt.task_id, worker, task["checkpoint"], now + lease_seconds, now, node_id),
                 )
+                self._record_project_claim(db, task, claim.lastrowid)
                 detail = {"attempt_id": attempt.id, "worker": worker}
                 if node_id:
                     detail["node_id"] = node_id
@@ -819,9 +1015,16 @@ class TaskManager:
                 self._transition(db, task, "attempt.claimed", status=status, active_attempt_id=attempt.id,
                                  detail=detail)
                 return attempt
+        return None
 
     def _live_task(self, db, attempt, now):
         task = self._load(db, attempt.task_id)
+        if task["parallel_nodes"]:
+            live = db.execute("""SELECT 1 FROM task_nodes n JOIN attempts a ON a.id=n.attempt_id
+                                 WHERE n.task_id=? AND n.node_id=? AND n.attempt_id=? AND n.status='RUNNING'
+                                 AND a.outcome IS NULL AND a.lease_until>?""",
+                              (attempt.task_id, attempt.node_id, attempt.id, now)).fetchone()
+            return task if live else None
         if task["status"] not in ACTIVE or task["active_attempt_id"] != attempt.id:
             return None
         lease = db.execute("SELECT lease_until FROM attempts WHERE id = ?", (attempt.id,)).fetchone()
@@ -836,21 +1039,46 @@ class TaskManager:
             self._transition(db, task, "main.call_reserved", model_calls=task["model_calls"] + 1)
             return True
 
-    def reserve_coding_call(self, attempt: Attempt, engine: str, limit: int) -> bool:
+    def reserve_coding_call(self, attempt: Attempt, engine: str, limit: int, *, fallback=False) -> bool:
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if not task or self._node_role(task) != "coding" or task["pending_action"]:
+            if not task or task["pending_action"] or task["blocked_reason"]:
                 return False
+            role = attempt.role if task["parallel_nodes"] else self._node_role(task)
+            if role != "coding":
+                return False
+            scoped_node = attempt.node_id if any(
+                node.get("merge_candidates") for node in (task.get("plan") or {}).get("nodes", ())
+            ) else None
             count, duplicate = db.execute(
                 """SELECT count(*) FILTER (WHERE json_extract(payload, '$.engine') = ?),
-                          coalesce(max(json_extract(payload, '$.attempt_id') = ?), 0)
-                   FROM events WHERE task_id=? AND kind='coding.call_reserved'""",
-                (engine, attempt.id, attempt.task_id),
+                          coalesce(max(json_extract(payload, '$.attempt_id') = ?
+                                       AND (NOT ? OR json_extract(payload, '$.engine') = ?)), 0)
+                   FROM events WHERE task_id=? AND kind='coding.call_reserved'
+                   AND (? IS NULL OR json_extract(payload, '$.node_id')=?)""",
+                (engine, attempt.id, fallback, engine, attempt.task_id, scoped_node, scoped_node),
             ).fetchone()
             if duplicate or count >= limit:
                 return False
-            self._event(db, task, "coding.call_reserved", attempt_id=attempt.id, engine=engine)
+            self._event(db, task, "coding.call_reserved", attempt_id=attempt.id, engine=engine,
+                        node_id=attempt.node_id)
             return True
+
+    def pin_coding_baseline(self, attempt, base_ref, base):
+        with self.connection(write=True) as db:
+            task = self._live_task(db, attempt, self.clock())
+            if not task or task["pending_action"] or task["blocked_reason"]:
+                raise Conflict("Coding attempt cannot pin baseline")
+            row = db.execute(
+                "SELECT payload FROM events WHERE task_id=? AND kind='coding.baseline_pinned' LIMIT 1",
+                (attempt.task_id,),
+            ).fetchone()
+            if row:
+                pinned = json.loads(row["payload"])
+                if (pinned["base_ref"], pinned["base"]) != (base_ref, base):
+                    raise ValueError("Registered baseline changed after Coding began")
+            else:
+                self._event(db, task, "coding.baseline_pinned", base_ref=base_ref, base=base)
 
     def reserve_research_call(self, attempt, limit):
         with self.connection(write=True) as db:
@@ -876,7 +1104,10 @@ class TaskManager:
             task = self._live_task(db, attempt, now)
             if task is None:
                 return
-            if task["pending_action"] and not cleanup_unconfirmed:
+            if task["parallel_nodes"]:
+                self._close_parallel(db, task, attempt.id, attempt.node_id, now, outcome="blocked",
+                                     blocked_reason=reason, cleanup_unconfirmed=cleanup_unconfirmed)
+            elif task["pending_action"] and not cleanup_unconfirmed:
                 self._close_attempt(db, task, attempt.id, "released", now)
             else:
                 self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
@@ -885,7 +1116,7 @@ class TaskManager:
     def record_tested_candidate(self, attempt, *, store, base_ref, base, candidate, target,
                                 executor, baseline_log, candidate_log, baseline_exit, candidate_exit,
                                 usage=None, command: str = "python -B -m unittest -v",
-                                require_failing_baseline: bool = True):
+                                require_failing_baseline: bool = True, sources=None):
         """Called by the host after isolated regressions; no public candidate submission API."""
         diff = delivery_diff(store, base, candidate)
         payload = {
@@ -897,10 +1128,30 @@ class TaskManager:
             "candidate_exit": candidate_exit, "baseline_log": baseline_log, "candidate_log": candidate_log,
             "usage": usage, "require_failing_baseline": require_failing_baseline,
         }
+        if sources is not None:
+            payload["sources"] = sources
+        self._record_coding_artifact(attempt, payload)
+
+    def record_partial_candidate(self, attempt, *, store, base_ref, base, candidate, executor, usage):
+        payload = {
+            "kind": "partial_git_candidate", "candidate_store": str(store.resolve(strict=True)),
+            "base_ref": base_ref, "base": base, "candidate": candidate, "executor": executor,
+            "diff_digest": hashlib.sha256(delivery_diff(store, base, candidate)).hexdigest(),
+            "usage": usage,
+        }
+        self._record_coding_artifact(attempt, payload)
+
+    def _record_coding_artifact(self, attempt, payload):
         with self.connection(write=True) as db:
             now = self.clock()
             task = self._live_task(db, attempt, now)
-            if task is None or self._node_role(task) != "coding" or task["pending_action"]:
+            if task is None or task["pending_action"] or task["blocked_reason"]:
+                raise Conflict("Coding attempt cannot publish candidate")
+            if task["parallel_nodes"] and attempt.role == "coding" and payload["kind"] == "partial_git_candidate":
+                self._close_parallel(db, task, attempt.id, attempt.node_id, now, outcome="completed",
+                                     candidate=payload)
+                return
+            if self._node_role(task) != "coding" or task["parallel_nodes"]:
                 raise Conflict("Coding attempt cannot publish candidate")
             node_id = self._node_id(task) or "coding"
             db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
@@ -968,7 +1219,8 @@ class TaskManager:
             if output.verdict == "revise":
                 rounds = task["review_round"] + 1
                 exhausted = rounds >= self.review_limit
-                retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_position(task, artifact)
+                retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_retry_checkpoint(
+                    task, self._candidate_position(task, artifact))
                 self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
                                     review_round=rounds,
                                     status="BLOCKED" if exhausted else "READY",
@@ -983,6 +1235,8 @@ class TaskManager:
                 "usage": evidence.get("usage"),
                 "review": output.model_dump(),
             }
+            if evidence.get("sources"):
+                evidence_doc["sources"] = evidence["sources"]
             if review_executor is not None:
                 evidence_doc["review_executor"] = review_executor
             binding = dict(evidence, id=approval_id, task_id=task["id"], project_id=task["project_id"],
@@ -1032,7 +1286,8 @@ class TaskManager:
             rounds = task["review_round"] + 1
             blocked = rounds >= self.review_limit
             paused = not blocked and task["pending_action"] == "pause"
-            retry_checkpoint = task["checkpoint"] if blocked else self._candidate_position(task, candidate)
+            retry_checkpoint = task["checkpoint"] if blocked else self._candidate_retry_checkpoint(
+                task, self._candidate_position(task, candidate))
             self._close_attempt(
                 db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint, review_round=rounds,
                 status="BLOCKED" if blocked else "PAUSED" if paused else "READY",
@@ -1053,7 +1308,11 @@ class TaskManager:
             if cleaning:
                 db.execute("UPDATE attempts SET lease_until=? WHERE id=?", (now + lease_seconds, attempt.id))
                 return True
-            if settling and task["pending_action"]:
+            if settling and (task["pending_action"] or (task["parallel_nodes"] and task["blocked_reason"])):
+                return False
+            if task["parallel_nodes"] and (finished or release or task["pending_action"]):
+                self._close_parallel(db, task, attempt.id, attempt.node_id, now,
+                                     outcome="completed" if finished else "released", result=result)
                 return False
             if task["pending_action"] == "cancel":
                 self._close_attempt(db, task, attempt.id, "cancelled", now)
@@ -1073,6 +1332,16 @@ class TaskManager:
             rows = db.execute(
                 "SELECT * FROM events WHERE task_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
                 (task_id, after, limit),
+            )
+            return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
+
+    def project_events(self, project_id: str, after: int, limit: int, *, latest=False) -> list[dict]:
+        direction = "DESC" if latest else "ASC"
+        with self.connection() as db:
+            rows = db.execute(
+                f"""SELECT e.* FROM events e JOIN tasks t ON t.id=e.task_id
+                    WHERE t.project_id=? AND e.sequence>? ORDER BY e.sequence {direction} LIMIT ?""",
+                (project_id, after, limit),
             )
             return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
 

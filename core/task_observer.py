@@ -129,6 +129,8 @@ def observe_task(manager: TaskManager, task_id: str, *, max_bytes: int = DEFAULT
     total_nodes = len(nodes) if isinstance(nodes, list) else 0
     idx = task["checkpoint"]
     current_node = nodes[idx]["id"] if isinstance(nodes, list) and 0 <= idx < len(nodes) else None
+    if task.get("parallel_nodes"):
+        current_node = next((node["node_id"] for node in summary["nodes"] if node["status"] == "RUNNING"), None)
 
     deliveries = summary.get("deliveries") or []
     latest_delivery = None

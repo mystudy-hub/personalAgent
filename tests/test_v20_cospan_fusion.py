@@ -205,7 +205,7 @@ class V20CospanFusionTests(unittest.TestCase):
             db = root / "obs.sqlite3"
             env_patch = {"PA_SESSION_TOKEN": "obs-token", "PA_PORT": "18101", "PA_DB_PATH": str(db)}
             with patch("os.environ", dict(os.environ) | env_patch), \
-                 patch("core.api.run_worker", side_effect=idle_worker):
+                 patch("core.worker_pool.run_worker", side_effect=idle_worker):
                 app = create_app()
                 with TestClient(app, base_url="http://127.0.0.1:18101") as client:
                     hdr = {"Authorization": "Bearer obs-token", "Origin": "http://127.0.0.1:18101"}

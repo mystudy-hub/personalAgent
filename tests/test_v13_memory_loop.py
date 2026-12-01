@@ -424,13 +424,20 @@ class V13MemoryLoopTests(unittest.TestCase):
                     SELECT id, memory_key, category, project_id, title, content, tags, source, credibility, version, status, task_id, evidence_ref, created_at, updated_at
                     FROM memories_v10""")
                 conn.execute("DROP TABLE memories_v10")
+                conn.execute("DROP TABLE project_dispatch")
                 conn.execute("DROP TABLE task_nodes")
+                conn.execute("DROP INDEX current_node_attempt")
+                conn.execute("DROP INDEX current_attempt")
+                conn.execute("ALTER TABLE attempts DROP COLUMN parallel_nodes")
+                conn.execute("ALTER TABLE attempts DROP COLUMN node_id")
+                conn.execute("ALTER TABLE tasks DROP COLUMN parallel_nodes")
+                conn.execute("CREATE UNIQUE INDEX current_attempt ON attempts(task_id) WHERE outcome IS NULL")
                 conn.execute("PRAGMA user_version = 9")
 
             # Migrate v9 through the current schema.
             tm.migrate()
             with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 14)
 
             mem = MemoryGateway(db)
             legacy = mem.get("legacy1")

@@ -33,6 +33,7 @@ export interface PlanNode {
   target_files?: string[];
   preferred_engine?: string | null;
   effort?: "low" | "medium" | "high" | null;
+  merge_candidates?: boolean;
 }
 
 export interface CustomPlan {
@@ -245,8 +246,10 @@ export class ApiClient {
     return this.request<ProjectStructure>(`/projects/${projectId}/structure`);
   }
 
-  listTasks() {
-    return this.request<TaskRecord[]>("/tasks?limit=100");
+  listTasks(projectId = "") {
+    const query = new URLSearchParams({ limit: "100" });
+    if (projectId) query.set("project_id", projectId);
+    return this.request<TaskRecord[]>(`/tasks?${query}`);
   }
 
   getTaskSummary(taskId: string) {
@@ -366,6 +369,21 @@ export class ApiClient {
     onEvent: (ev: TaskEvent) => void,
     onStatus: (state: string) => void,
   ): () => void {
+    return this.subscribeEvents(`/tasks/${taskId}/events/stream`, lastSeq, onEvent, onStatus);
+  }
+
+  latestProjectEvents(projectId: string) {
+    return this.request<TaskEvent[]>(`/projects/${projectId}/events?limit=1&latest=true`);
+  }
+
+  subscribeProjectEvents(projectId: string, lastSeq: number, onEvent: (ev: TaskEvent) => void) {
+    return this.subscribeEvents(`/projects/${projectId}/events/stream`, lastSeq, onEvent, () => {});
+  }
+
+  private subscribeEvents(
+    path: string, lastSeq: number, onEvent: (ev: TaskEvent) => void,
+    onStatus: (state: string) => void,
+  ): () => void {
     const controller = new AbortController();
     let cursor = lastSeq;
 
@@ -373,7 +391,7 @@ export class ApiClient {
       while (!controller.signal.aborted) {
         try {
           onStatus("connecting");
-          const resp = await fetch(`/tasks/${taskId}/events/stream?after=${cursor}`, {
+          const resp = await fetch(`${path}?after=${cursor}`, {
             headers: {
               Authorization: `Bearer ${this.token}`,
               "Last-Event-ID": String(cursor),
@@ -381,6 +399,10 @@ export class ApiClient {
             signal: controller.signal,
           });
           if (!resp.ok || !resp.body) {
+            if (resp.status >= 500 || resp.status === 429) {
+              await resp.body?.cancel();
+              throw new Error(`SSE HTTP ${resp.status}`);
+            }
             onStatus(`error:${resp.status}`);
             return;
           }
@@ -388,6 +410,7 @@ export class ApiClient {
           const reader = resp.body.getReader();
           const decoder = new TextDecoder();
           let buffer = "";
+          let terminal = false;
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
@@ -395,6 +418,7 @@ export class ApiClient {
             const blocks = buffer.split("\n\n");
             buffer = blocks.pop() || "";
             for (const block of blocks) {
+              if (block === ": terminal") terminal = true;
               const dataLines = block
                 .split("\n")
                 .filter((line) => line.startsWith("data:"))
@@ -409,7 +433,8 @@ export class ApiClient {
             }
           }
           onStatus("closed");
-          return;
+          if (terminal) return;
+          await new Promise((r) => setTimeout(r, 1200));
         } catch {
           if (controller.signal.aborted) return;
           onStatus("reconnecting");

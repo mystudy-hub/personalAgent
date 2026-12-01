@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryFile
 
 from core.git_snapshot import SourceFile, read_source_files
-from core.git_delivery import DeliveryConflict, check_delivery_digest
+from core.git_delivery import DeliveryConflict, check_delivery_digest, delivery_paths
 
 
 def _git(repo, *args, data=None):
@@ -67,3 +67,19 @@ def import_reviewed_candidate(storage: Path, repo: Path, base: str, candidate: s
     if parents != [candidate, base]:
         raise DeliveryConflict("stored candidate ancestry differs from approval")
     _transfer_pack(storage, repo, f"{candidate}\n^{base}\n")
+
+
+def combine_candidates(repo: Path, storage: Path, base: str,
+                       sources: list[tuple[Path, str, str, set[str]]]) -> str:
+    """Build one delivery candidate from disjoint edits against the same parent."""
+    changes = {}
+    for source, candidate, digest, authorized_paths in sources:
+        check_delivery_digest(source, base, candidate, digest)
+        parents = _git(source, "rev-list", "--parents", "-n", "1", candidate).decode().split()
+        if parents != [candidate, base]:
+            raise DeliveryConflict("candidate ancestry differs from the integration baseline")
+        paths = set(delivery_paths(source, base, candidate))
+        if not paths or not paths <= authorized_paths or paths.intersection(changes):
+            raise DeliveryConflict("candidate paths overlap or exceed the node's write scope")
+        changes.update((item.path, item) for item in read_source_files(source, candidate, paths))
+    return build_candidate(repo, storage, base, set(changes), list(changes.values()))

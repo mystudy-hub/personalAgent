@@ -32,6 +32,19 @@ def _make_adapter(engine_id: str, *, probe_error=None, review_text: str | None =
 
 
 class AgentRouterTests(unittest.TestCase):
+    def test_route_prefers_available_engines_without_relaxing_policy(self):
+        now = [100.0]
+        codex = _make_adapter("codex")
+        claude = _make_adapter("claude_code", review_text="review")
+        router = AgentRouter([codex, claude], clock=lambda: now[0],
+                             policy=RoutePolicy(project_coding_overrides={"restricted": ("codex",)}))
+        router.report("coding", "codex", available=False)
+        self.assertEqual(router.coding_candidates("open", preferred_engine="codex"), [claude, codex])
+        self.assertEqual(router.coding_candidates("restricted"), [codex])
+        self.assertIsNone(router.select_reviewer("open", coding_executor="claude_code"))
+        now[0] += 31
+        self.assertEqual(router.coding_candidates("open"), [codex, claude])
+
     def _init_repo(self, root: Path):
         repo = root / "repo"
         repo.mkdir()
@@ -60,8 +73,8 @@ class AgentRouterTests(unittest.TestCase):
                                     source_file="csv_import.py", test="unittest")
             evidence = dict(baseline_log="fail", candidate_log="ok", baseline_exit=1, candidate_exit=0)
 
-            # 1. Primary (codex) fails probe -> automatically falls back to claude_code.
-            primary = _make_adapter("codex", probe_error=RuntimeError("codex down"))
+            # Failure after reserving the primary request still allows an eligible fallback.
+            primary = _make_adapter("codex")
             backup = _make_adapter("claude_code", review_text='{"candidate_id":"x","verdict":"pass","reason":"ok"}')
             router = AgentRouter([primary, backup], policy=RoutePolicy(
                 coding_order=("codex", "claude_code"),
@@ -74,6 +87,8 @@ class AgentRouterTests(unittest.TestCase):
             coding = manager.claim("worker", 5)
 
             async def fake_generate(adapter, _repo, target_store, _base):
+                if adapter is primary:
+                    raise RuntimeError("codex down")
                 copytree(store, target_store)
                 return CsvCandidate(candidate, {"input_tokens": 11}, b"", b"")
 
