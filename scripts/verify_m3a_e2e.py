@@ -56,10 +56,10 @@ def load_model_env_from_wsl(source_distro: str) -> dict[str, str]:
     }
 
 
-def api_request(opener, port: int, token: str, route: str, body=None, *, post: bool = False):
+def api_request(opener, port: int, token: str, route: str, body=None, *, post: bool = False, method=None):
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = Request(f"http://127.0.0.1:{port}{route}", data, headers, method="POST" if post else None)
+    req = Request(f"http://127.0.0.1:{port}{route}", data, headers, method=method or ("POST" if post else None))
     try:
         with opener.open(req, timeout=10) as resp:
             return resp.status, json.load(resp)
@@ -88,7 +88,10 @@ def main():
     parser.add_argument("--model-source-distro", default="Ubuntu-22.04")
     parser.add_argument("--general-repo", action="store_true",
                         help="Verify V1.1 using Codex Coding and real Claude Code Review")
+    parser.add_argument("--memory-loop", action="store_true",
+                        help="Verify V1.3 memory guards with the general repository fixture")
     args = parser.parse_args()
+    args.general_repo = args.general_repo or args.memory_loop
 
     model_env = load_model_env_from_wsl(args.model_source_distro)
     opener = build_opener(ProxyHandler({}))
@@ -129,7 +132,7 @@ def main():
         project_id = project["id"]
         if args.general_repo:
             tm.set_project_config(project_id, base_ref="refs/heads/main",
-                                  test_command=["python3", "-B", "-m", "unittest", "-v"],
+                                  test_command=["python3", "-B", "-m", "unittest", "-q" if args.memory_loop else "-v"],
                                   allowed_paths=["arithmetic.py", "test_arithmetic.py"])
         responses_endpoint = model_env["PA_MODEL_BASE_URL"].rstrip("/") + "/responses"
 
@@ -150,6 +153,8 @@ def main():
         if args.general_repo:
             env.update(PA_WSL_CLAUDE_ENABLED="1", PA_CODING_ENGINES="codex",
                        PA_REVIEW_ENGINES="claude_code")
+        if args.memory_loop:
+            env.update(PA_REVIEW_LIMIT="1", PA_MEMORY_EXPORT_GRANTS="{}")
         server_log = base_dir / "server.log"
         log_handle = server_log.open("wb")
         server = subprocess.Popen(
@@ -160,14 +165,18 @@ def main():
             wait_for(lambda: api_request(opener, port, token, "/health")[0] == 200, 15, "service health")
             print(f"PASS service started on 127.0.0.1:{port} (distro={args.distro}, user={args.user})", flush=True)
 
-            def submit_and_wait_approval(key: str):
+            def submit_and_wait_approval(key: str, expected="WAITING_APPROVAL"):
                 params = {"project_id": project_id, "template": "csv_blank_line",
                           "source_file": "csv_import.py", "test": "unittest"}
                 goal = "Fix physically empty CSV line producing an extra empty record"
                 if args.general_repo:
                     params = {"project_id": project_id, "template": "repo_change",
                               "target_files": ["arithmetic.py"], "require_failing_baseline": True}
-                    goal = "Fix multiply(a, b) to return the product. Edit only arithmetic.py."
+                    goal = (
+                        f"Verification case {key}. The pinned baseline implementation returns a + b. "
+                        "Replace that incorrect expression with a * b in arithmetic.py and save it. "
+                        "This is a fresh workspace. Edit only arithmetic.py."
+                    )
                 status, task = api_request(opener, port, token, "/tasks", {
                     "project_id": project_id, "submission_key": key, "title": "Repair fixture",
                     "goal": goal,
@@ -178,13 +187,18 @@ def main():
 
                 def check_done():
                     _, current = api_request(opener, port, token, f"/tasks/{tid}")
+                    if current["status"] == expected:
+                        return True
                     if current["status"] in ("BLOCKED", "FAILED", "CANCELLED"):
                         raise RuntimeError(f"Task {tid} stopped unexpectedly: {current}")
-                    return current["status"] == "WAITING_APPROVAL"
+                    return False
 
-                wait_for(check_done, 180, f"task {tid} WAITING_APPROVAL")
+                wait_for(check_done, 180, f"task {tid} {expected}")
                 assert snapshot(repo) == before, "Repository changed before approval"
                 status, approval = api_request(opener, port, token, f"/tasks/{tid}/approval")
+                if expected == "BLOCKED":
+                    assert status == 404, approval
+                    return tid, None
                 assert status == 200, f"approval fetch failed: {status} {approval}"
                 ev = approval["evidence"]
                 assert ev["baseline_exit"] == 1 and ev["candidate_exit"] == 0, f"bad evidence: {ev}"
@@ -211,8 +225,46 @@ def main():
             assert snapshot(repo) == before, "Approve delivery modified checkout"
             print(f"PASS approve delivery verified: {approve_rec['target']} -> {delivered_ref[:12]} (checkout untouched)", flush=True)
 
+            if args.memory_loop:
+                def request(route, body=None, expected=200):
+                    status, result = api_request(opener, port, token, route, body, post=body is not None)
+                    assert status == expected, (route, status, result)
+                    return result
+
+                drafts = request(f"/tasks/{approve_tid}/memory-drafts", {})["drafts"]
+                guard = next(draft for draft in drafts if draft["guard_spec"])
+                guard["guard_spec"]["require_test_log_contains"] = ["test_multiply"]
+                memory = request("/api/memory/write", guard, expected=201)
+                recall = request("/api/memory/recall", {
+                    "project_id": project_id, "event": "plan", "paths": ["arithmetic.py"],
+                })
+                assert memory["id"] in {item["id"] for item in recall["memories"]}
+                blocked, _ = submit_and_wait_approval("v13-guard-blocked", "BLOCKED")
+                events = request(f"/tasks/{blocked}/events")
+                assert any(event["kind"] == "memory.guard_blocked" for event in events), events
+                blocked_summary = request(f"/tasks/{blocked}/summary")
+                assert {"coding", "review"} <= {row["stage"] for row in blocked_summary["recalled_memories"]}
+                assert read_delivery_ref(repo, f"refs/heads/pa/{blocked}") is None
+                print("PASS memory recalled in Coding and Review; guard prevented approval", flush=True)
+
+                status, config = api_request(opener, port, token, f"/projects/{project_id}/config", {
+                    "base_ref": "refs/heads/main", "allowed_paths": ["arithmetic.py", "test_arithmetic.py"],
+                    "test_command": ["python3", "-B", "-m", "unittest", "-v"],
+                }, method="PUT")
+                assert status == 200, config
+                allowed, approval = submit_and_wait_approval("v13-guard-evidence")
+                request(f"/tasks/{allowed}/approvals/{approval['id']}", {"decision": "approve"})
+                wait_for(lambda: request(f"/tasks/{allowed}")["status"] == "SUCCEEDED", 30, "guarded delivery")
+                assert read_delivery_ref(repo, approval["target"]) == approval["candidate"]
+                assert request(f"/tasks/{allowed}/approval")["receipt"] == approval["candidate"]
+                print("PASS matching test evidence allowed approved delivery", flush=True)
+                request("/api/memory/archive", {"id": memory["id"]})
+
             # 2. Reject path
             reject_tid, reject_rec = submit_and_wait_approval("m3a-reject")
+            if args.memory_loop:
+                assert request(f"/tasks/{reject_tid}/summary")["recalled_memories"] == []
+                print("PASS archived memory was not recalled by the next task", flush=True)
             status, task = api_request(
                 opener, port, token, f"/tasks/{reject_tid}/approvals/{reject_rec['id']}",
                 {"decision": "reject", "comment": "M3a e2e reject"}, post=True,

@@ -144,7 +144,7 @@ def main():
     npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
     report["frontend_build"] = run_step("frontend_build", [npm_cmd, "run", "build"], cwd=ROOT / "frontend")
     report["performance_and_backup"] = measure_api_and_backup()
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print(json.dumps(report, indent=2))
     if (report["unit_and_lifecycle_suite"]["returncode"] != 0
             or report["wsl_roundtrip"]["returncode"] != 0
             or report["frontend_build"]["returncode"] != 0

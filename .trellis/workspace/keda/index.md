@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 24
+- **Total Sessions**: 27
 - **Last Active**: 2026-12-01
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~421 | Active |
+| `journal-1.md` | ~472 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,9 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 27 | 2026-12-01 | 验证 AISoulKeeper 合成记忆往返 | - | `main` |
+| 26 | 2026-12-01 | 确认云端记忆首轮验收范围 | - | `main` |
+| 25 | 2026-12-01 | 保留 Windows 原生 Worker | - | `main` |
 | 24 | 2026-12-01 | 保留可选云端记忆 | - | `main` |
 | 23 | 2026-12-01 | 完成 M3b 真实 Claude Code 异构审查实测验收 | - | `main` |
 | 22 | 2026-11-30 | 完成 V1.1 通用本地 Git 仓库泛化与项目管理增强 | `82430e8` | `main` |

@@ -419,3 +419,54 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 25: 保留 Windows 原生 Worker
+<!-- trellis-session: v=3 fp=b390decf676899b2 -->
+
+**Date**: 2026-12-01
+**Task**: 保留 Windows 原生 Worker
+**Branch**: `main`
+
+### Summary
+
+用户确认保留 Windows 原生 Worker 实现方向，当前沿用专用 WSL2 验证。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 26: 确认云端记忆首轮验收范围
+<!-- trellis-session: v=3 fp=248803bd4fdd7d74 -->
+
+**Date**: 2026-12-01
+**Task**: 确认云端记忆首轮验收范围
+**Branch**: `main`
+
+### Summary
+
+用户确认 AISoulKeeper 首轮只用合成记忆验证双向同步。当前没有独立 Windows 主机或干净虚拟机用于全新部署复演。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 27: 验证 AISoulKeeper 合成记忆往返
+<!-- trellis-session: v=3 fp=9b00773aa4cd4a70 -->
+
+**Date**: 2026-12-01
+**Task**: 验证 AISoulKeeper 合成记忆往返
+**Branch**: `main`
+
+### Summary
+
+验证官方 CLI 认证读取、合成记忆双向往返及清理，新增可选宿主连接器。自动同步和冲突处理待实现。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)

@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from core.agent_router import AgentRouter, RoutePolicy
+from core.aisoulkeeper import AISoulKeeper, CloudMemoryError
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
 from core.memory_extractor import extract_memory_drafts
 from core.memory_gateway import MemoryGateway
@@ -189,6 +190,7 @@ def create_app() -> FastAPI:
     manager = TaskManager(db_path, review_limit=review_limit)
     memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
+    cloud_memory = AISoulKeeper.from_environment()
     review_grants = json.loads(os.environ.get("PA_REVIEW_DIFF_ENDPOINTS", "{}"))
     memory_grants = json.loads(os.environ.get("PA_MEMORY_EXPORT_GRANTS", "{}"))
     if not isinstance(memory_grants, dict) or not all(
@@ -566,6 +568,15 @@ def create_app() -> FastAPI:
     @app.get("/approvals")
     def list_approvals(limit: Annotated[int, Query(ge=1, le=500)] = 100):
         return manager.list_approvals(limit)
+
+    @app.post("/api/memory/cloud/login")
+    def cloud_memory_login():
+        if cloud_memory is None:
+            raise HTTPException(503, "AISoulKeeper is not configured")
+        try:
+            return {"output": cloud_memory.login()}
+        except CloudMemoryError as error:
+            raise HTTPException(502, str(error)) from error
 
     @app.post("/api/memory/write", status_code=201)
     def memory_write(body: MemoryWriteInput):
