@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryFile
+from threading import Event
 
 from core.claude_adapter import ClaudeCodeAdapter
 from core.codex_adapter import CleanupUnconfirmed, CodexAdapter
@@ -107,9 +108,28 @@ def run_repo_test_revision(repo: Path, commit: str, allowed_paths: list[str],
 
 def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
                           allowed_paths: list[str], test_command: list[str],
-                          distro: str, user: str, require_failing_baseline: bool = False) -> dict:
-    baseline_exit, baseline = run_repo_test_revision(repo, base, allowed_paths, test_command, distro, user)
-    candidate_exit, regression = run_repo_test_revision(store, candidate, allowed_paths, test_command, distro, user)
+                          distro: str | None = None, user: str | None = None,
+                          windows_python: Path | None = None, cancel: Event | None = None,
+                          require_failing_baseline: bool = False) -> dict:
+    if windows_python is None:
+        if not distro or not user:
+            raise ValueError("WSL regression requires a distro and user")
+        baseline_exit, baseline = run_repo_test_revision(repo, base, allowed_paths, test_command, distro, user)
+        candidate_exit, regression = run_repo_test_revision(store, candidate, allowed_paths, test_command, distro, user)
+    else:
+        if distro or user:
+            raise ValueError("Select one regression backend")
+        from tempfile import TemporaryDirectory
+        from core.windows_regression import run_windows_test_revision, stage_python_runtime
+
+        with TemporaryDirectory(prefix="pa-win-runtime-") as runtime_temp:
+            staged_python = stage_python_runtime(windows_python, Path(runtime_temp) / "python")
+            baseline_exit, baseline = run_windows_test_revision(
+                repo, base, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
+            )
+            candidate_exit, regression = run_windows_test_revision(
+                store, candidate, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
+            )
     if require_failing_baseline and baseline_exit == 0:
         raise ValueError("Baseline unexpectedly passed when require_failing_baseline=True")
 
