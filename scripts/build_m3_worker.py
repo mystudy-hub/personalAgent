@@ -7,7 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("__init__.py", "csv_scope.py", "wsl_artifacts.py",
-           "wsl_codex_worker.py", "wsl_claude_worker.py", "wsl_repo_worker.py", "wsl_supervisor.py")
+           "wsl_codex_worker.py", "wsl_claude_worker.py", "wsl_repo_worker.py",
+           "wsl_external_review.py", "wsl_supervisor.py")
 
 ENTRYPOINT = """import sys
 if len(sys.argv) >= 3 and sys.argv[1] == "--engine":
@@ -16,6 +17,9 @@ if len(sys.argv) >= 3 and sys.argv[1] == "--engine":
     if engine == "claude_code":
         from core.wsl_claude_worker import main
         raise SystemExit(main(rest))
+    if engine in ("agy", "pi"):
+        from core.wsl_external_review import main
+        raise SystemExit(main(engine, rest))
     if engine == "repo":
         from core.wsl_repo_worker import main
         raise SystemExit(main(rest))

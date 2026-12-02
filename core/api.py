@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -25,7 +26,8 @@ from core.memory_extractor import extract_memory_drafts
 from core.memory_gateway import MemoryGateway
 from core.memory_guard import evaluate_plan_guards
 from core.model_adapter import ModelError, ResponsesModel
-from core.codex_adapter import DEFAULT_CODEX_VERSION, CodexAdapter
+from core.codex_adapter import DEFAULT_CODEX_VERSION, CleanupUnconfirmed, CodexAdapter
+from core.external_review_adapter import ExternalReviewAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
 from core.orchestrator import (
     AnyPlanParameters,
@@ -48,6 +50,7 @@ from core.worker_pool import MAX_WORKERS, ROLES, WorkerPool
 
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+logger = logging.getLogger(__name__)
 
 
 class ApprovalInput(BaseModel):
@@ -224,6 +227,15 @@ def create_app() -> FastAPI:
     github = GitHubMetadata(object_setting("PA_GITHUB_REPOSITORIES"),
                             os.environ.get("PA_GITHUB_METADATA_TOKEN", ""))
     csv_worker = None
+    extra_reviewers: list[ExternalReviewAdapter] = []
+    review_cli_projects = object_setting("PA_REVIEW_CLI_PROJECTS")
+    if (review_cli_projects.keys() - {"agy", "pi"} or not all(
+        isinstance(projects, list) and all(isinstance(item, str) and bool(item.strip()) for item in projects)
+        for projects in review_cli_projects.values()
+    )):
+        raise ValueError("PA_REVIEW_CLI_PROJECTS must map agy or pi to lists of authorized project IDs")
+    review_project_grants = {engine: frozenset(item.strip() for item in ids) for engine, ids in review_cli_projects.items()}
+    review_probe_timeout = integer_setting("PA_REVIEW_PROBE_TIMEOUT_SECONDS", 20, 2)
     coding_engines, review_engines = [], []
     cross_engine_review = True
     worker_distro = os.environ.get("PA_WSL_WORKER_DISTRO")
@@ -239,14 +251,24 @@ def create_app() -> FastAPI:
             raise ValueError("Configure PA_WSL_WORKER_DISTRO, PA_WSL_WORKER_USER, and PA_CSV_WORKER_PROJECTS (project to [full branch ref, full commit ID])")
         version = os.environ.get("PA_WSL_CODEX_VERSION", DEFAULT_CODEX_VERSION)
         codex_adapter = CodexAdapter(worker_distro, worker_user, expected_version=version)
+        adapters = [codex_adapter]
+        for engine in ("agy", "pi"):
+            review_version = os.environ.get(f"PA_WSL_{engine.upper()}_VERSION", "").strip()
+            if review_version and review_project_grants.get(engine):
+                extra_reviewers.append(ExternalReviewAdapter(
+                    engine, worker_distro, worker_user, expected_version=review_version,
+                ))
         if os.environ.get("PA_WSL_CLAUDE_ENABLED") == "1":
             claude_version = os.environ.get("PA_WSL_CLAUDE_VERSION", DEFAULT_CLAUDE_VERSION)
-            claude_adapter = ClaudeCodeAdapter(worker_distro, worker_user, expected_version=claude_version)
-            coding_order = tuple(e.strip() for e in os.environ.get("PA_CODING_ENGINES", "codex,claude_code").split(",") if e.strip())
-            review_order = tuple(e.strip() for e in os.environ.get("PA_REVIEW_ENGINES", "claude_code,codex").split(",") if e.strip())
+            adapters.append(ClaudeCodeAdapter(worker_distro, worker_user, expected_version=claude_version))
+        default_review_order = ",".join(["claude_code", "codex", *(item.engine_id for item in extra_reviewers)])
+        coding_order = tuple(e.strip() for e in os.environ.get("PA_CODING_ENGINES", "codex,claude_code").split(",") if e.strip())
+        review_order = tuple(e.strip() for e in os.environ.get("PA_REVIEW_ENGINES", default_review_order).split(",") if e.strip())
+        extra_reviewers = [item for item in extra_reviewers if item.engine_id in review_order]
+        policy = RoutePolicy(coding_order=coding_order, review_order=review_order)
+        if len(adapters) > 1:
             router = AgentRouter(
-                [codex_adapter, claude_adapter],
-                policy=RoutePolicy(coding_order=coding_order, review_order=review_order),
+                adapters, policy=policy,
             )
             csv_worker = (router, worker_distro, worker_user, worker_projects)
             coding_engines, review_engines = router.configured_role_engines()
@@ -254,12 +276,43 @@ def create_app() -> FastAPI:
         else:
             csv_worker = (codex_adapter, worker_distro, worker_user, worker_projects)
             coding_engines = ["codex"]
+    default_worker = csv_worker
+    default_role_engines = coding_engines, review_engines
+
+    async def verify_reviewer(adapter):
+        await adapter.probe()
+        await adapter.verify_synthetic_review()
 
     @asynccontextmanager
     async def lifespan(_app):
+        nonlocal csv_worker, coding_engines, review_engines
         signal.bind()
         manager.migrate()
         try:
+            if extra_reviewers:
+                csv_worker = default_worker
+                coding_engines, review_engines = default_role_engines
+                probes = await asyncio.gather(
+                    *(asyncio.wait_for(verify_reviewer(item), timeout=review_probe_timeout) for item in extra_reviewers),
+                    return_exceptions=True,
+                )
+                verified = {}
+                for item, result in zip(extra_reviewers, probes, strict=True):
+                    if isinstance(result, CleanupUnconfirmed):
+                        logger.error("Review CLI %s startup verification left unconfirmed cleanup", item.engine_id)
+                        raise result
+                    if isinstance(result, (OSError, RuntimeError, TimeoutError, ValueError)):
+                        logger.warning("Review CLI %s did not pass startup verification (%s)",
+                                       item.engine_id, type(result).__name__)
+                        continue
+                    if isinstance(result, BaseException):
+                        raise result
+                    verified[item.engine_id] = item
+                if verified:
+                    router = AgentRouter(adapters, policy=policy, review_adapters=verified,
+                                         review_project_grants=review_project_grants)
+                    csv_worker = (router, worker_distro, worker_user, worker_projects)
+                    coding_engines, review_engines = router.configured_role_engines()
             async with asyncio.TaskGroup() as group:
                 pool = WorkerPool(group, manager, signal, step_seconds=step_seconds,
                                   lease_seconds=lease_seconds, model=model, review_grants=review_grants,
@@ -320,6 +373,8 @@ def create_app() -> FastAPI:
             "available_engines": list(dict.fromkeys(coding_engines + review_engines)),
             "coding_engines": coding_engines,
             "review_engines": review_engines,
+            "review_cli_projects": {engine: sorted(review_project_grants[engine]) for engine in review_engines
+                                    if engine in review_project_grants},
             "default_coding_order": coding_engines,
             "default_review_order": review_engines,
             "require_cross_engine_review": cross_engine_review,
@@ -383,6 +438,8 @@ def create_app() -> FastAPI:
 
     @app.put("/projects/{project_id}/config")
     def set_project_config(project_id: str, body: ProjectConfigInput):
+        if body.review_engine in {"agy", "pi"} and project_id not in review_project_grants.get(body.review_engine, frozenset()):
+            raise HTTPException(422, f"Review CLI {body.review_engine!r} is not authorized for project {project_id!r}")
         try:
             clean_paths = [validate_repo_relative_path(p) for p in body.allowed_paths]
             return manager.set_project_config(

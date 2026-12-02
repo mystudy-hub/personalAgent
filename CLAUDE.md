@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Personal Agent (PA) is a local-first, single-user multi-CLI agent workbench for Windows 11: a chat front door, a task manager that survives restarts, role-based workers (Research, Coding, Review) decoupled from underlying CLI engines through a unified CLI Adapter Layer and Agent Router (Codex and Claude Code validated on the dedicated WSL2 worker; Pi, DSH, and Qoder remain behind the 6.6 isolation gate), human approval, and delivery of an approved change as a new local Git branch.
+Personal Agent (PA) is a local-first, single-user multi-CLI agent workbench for Windows 11: a chat front door, a task manager that survives restarts, role-based workers (Research, Coding, Review) decoupled from underlying CLI engines through a unified CLI Adapter Layer and Agent Router (Codex and Claude Code validated on the dedicated WSL2 worker; Pi and agy available as opt-in, project-authorized tool-free WSL2 review adapters gated by startup synthetic probes; DSH and Qoder remain behind the 6.6 isolation gate), human approval, and delivery of an approved change as a new local Git branch.
 
 `docs/01-项目建设规划书.md` (the plan, in Chinese) contains the architecture contracts, milestones and acceptance records. Read the relevant part before changing behaviour:
 
@@ -73,10 +73,12 @@ One process (`python -m core.api`) hosts the HTTP API and the worker loops, with
 | `worker_protocol.py` | Typed role results, the evidence check, and the M2 simulated roles |
 | `model_adapter.py` | Small streaming client for an OpenAI-style Responses API, shared by Chat, Main, Research, and Review |
 | `cli_adapter.py` | Minimal `CLIAdapter` protocol and `AdapterCapabilities` shared by M3a Codex and M3b engines |
+| `wsl_framed_adapter.py` | Shared host transport for WSL framed control-pipe CLI workers (`probe`, `_run_framed`, `terminate_attempt`) |
 | `codex_adapter.py` | Host client for the framed CSV stdio protocol, deployment `probe()`, control-pipe cancellation, and usage extraction |
+| `claude_adapter.py` / `external_review_adapter.py` | Host clients for WSL Claude Code (Coding + Review) and opt-in project-scoped tool-free `agy`/`pi` Review |
 | `git_snapshot.py` / `git_candidate.py` / `git_delivery.py` | Host-side pinned Git blob export, isolated bare candidate store, and atomic `update-ref` local branch delivery |
 | `csv_coding.py` / `csv_regression.py` / `csv_scope.py` | Fixed CSV candidate generation and isolated WSL2 baseline/candidate regression evidence collection |
-| `wsl_codex_worker.py` / `wsl_supervisor.py` / `wsl_artifacts.py` / `wsl_csv_tests.py` | Linux-side zipapp worker (`scripts/build_m3_worker.py`), `unshare` PID supervisor, `dir_fd` output verification, and `bwrap` test runner |
+| `wsl_codex_worker.py` / `wsl_claude_worker.py` / `wsl_external_review.py` / `wsl_supervisor.py` / `wsl_artifacts.py` / `wsl_csv_tests.py` | Linux-side zipapp worker (`scripts/build_m3_worker.py`), `unshare` PID supervisor, `dir_fd` output verification, `bwrap` tool-free review, and test runner |
 | `github_metadata.py` | Read-only GitHub API metadata client for administrator-registered repositories |
 
 `TaskManager` is synchronous. The worker loops call it through `asyncio.to_thread`, and the endpoints are plain `def` handlers.

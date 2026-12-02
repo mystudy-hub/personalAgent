@@ -1,16 +1,14 @@
 """Host client for the dedicated WSL2 Claude Code worker (Coding and tool-free Review)."""
 
-import asyncio
 import base64
 from dataclasses import dataclass
 import json
-import os
-from tempfile import TemporaryFile
 
 from core.cli_adapter import AdapterCapabilities
-from core.codex_adapter import CleanupUnconfirmed, CodexOutput
+from core.codex_adapter import CodexOutput
 from core.csv_scope import CSV_INPUTS, CSV_SOURCE
 from core.git_snapshot import SourceFile
+from core.wsl_framed_adapter import WslFramedAdapter
 
 DEFAULT_CLAUDE_VERSION = "2.1.227 (Claude Code)"
 
@@ -22,16 +20,9 @@ class ReviewOutput:
     usage: dict[str, int]
 
 
-class ClaudeCodeAdapter:
+class ClaudeCodeAdapter(WslFramedAdapter):
     engine_id = "claude_code"
-
-    def __init__(self, distro: str, user: str, *, expected_version: str | None = None):
-        self.expected_version = expected_version
-        self.command = (
-            "wsl.exe", "-d", distro, "-u", user, "--cd", "/tmp", "--exec",
-            "/usr/bin/python3.11", "-I", "/opt/personal-agent/worker.pyz",
-            "--engine", "claude_code",
-        )
+    worker_protocol = "pa-claude-v1"
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -41,10 +32,6 @@ class ClaudeCodeAdapter:
             usage_reporting=True,
             builtin_subprocess_network_isolation=False,
         )
-
-    @staticmethod
-    def _environment():
-        return {key: value for key, value in os.environ.items() if key.upper() != "WSLENV"}
 
     @staticmethod
     def extract_usage(events: bytes) -> dict[str, int]:
@@ -69,61 +56,6 @@ class ClaudeCodeAdapter:
                     counters[dst] = counters.get(dst, 0) + val
         return counters
 
-    async def probe(self):
-        process = await asyncio.create_subprocess_exec(
-            *self.command, "--probe", stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env=self._environment(),
-        )
-        try:
-            output, diagnostics = await asyncio.wait_for(process.communicate(), 25)
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        if process.returncode:
-            raise RuntimeError(f"Claude Worker deployment probe failed (exit {process.returncode}): "
-                               f"{diagnostics.decode('utf-8', errors='replace')[:200]}")
-        report = json.loads(output)
-        if (not isinstance(report, dict) or report.get("protocol") != "pa-claude-v1"
-                or type(report.get("uid")) is not int or report["uid"] <= 0
-                or not isinstance(report.get("version"), str) or not report["version"]):
-            raise ValueError("Invalid Claude Worker deployment report")
-        if self.expected_version is not None and report["version"] != self.expected_version:
-            raise ValueError("Worker Claude version does not match the configured version")
-        return report
-
-    async def _run_framed(self, extra_args: tuple[str, ...], frame: bytes, timeout: float = 120.0):
-        if len(frame) > 4 << 20:
-            raise ValueError("Claude input exceeds worker frame size")
-        with TemporaryFile() as stdout, TemporaryFile() as stderr:
-            starting = asyncio.create_task(asyncio.create_subprocess_exec(
-                *self.command, *extra_args, stdin=asyncio.subprocess.PIPE,
-                stdout=stdout, stderr=stderr, env=self._environment(),
-            ))
-            try:
-                process = await asyncio.shield(starting)
-            except asyncio.CancelledError:
-                process = await starting
-                await self.terminate_attempt(process)
-                raise
-            try:
-                async with asyncio.timeout(timeout):
-                    process.stdin.write(len(frame).to_bytes(8, "big") + frame)
-                    await process.stdin.drain()
-                    code = await process.wait()
-            finally:
-                await self.terminate_attempt(process)
-            if code:
-                raise RuntimeError(f"Claude worker exited with status {code}")
-            stdout.seek(0)
-            stderr.seek(0)
-            raw = stdout.read((13 << 20) + 1)
-            diagnostics = stderr.read((4 << 20) + 1)
-            if len(raw) > 13 << 20 or len(diagnostics) > 4 << 20:
-                raise ValueError("Claude worker response too large")
-            return json.loads(raw), diagnostics
-
     async def execute_attempt(self, files: list[SourceFile]) -> CodexOutput:
         modes = {item.path: item.mode for item in files}
         if len(files) != len(CSV_INPUTS) or set(modes) != CSV_INPUTS:
@@ -142,15 +74,3 @@ class ClaudeCodeAdapter:
         report, _ = await self._run_framed(("--review",), frame, timeout=90.0)
         events = base64.b64decode(report["events"], validate=True)
         return ReviewOutput(text=report["text"], events=events, usage=self.extract_usage(events))
-
-    @staticmethod
-    async def terminate_attempt(process):
-        process.stdin.close()
-        if process.returncode is not None:
-            return
-        try:
-            code = await asyncio.wait_for(process.wait(), 10)
-        except TimeoutError as error:
-            raise CleanupUnconfirmed("WSL Claude worker did not acknowledge control pipe closure") from error
-        if code not in (0, 125):
-            raise CleanupUnconfirmed(f"Unexpected WSL Claude cleanup exit status {code}")

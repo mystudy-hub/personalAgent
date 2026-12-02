@@ -33,7 +33,7 @@ def read_exact(stream, size):
     return data
 
 
-def deployment_config() -> dict:
+def require_wsl_isolation():
     if os.getuid() == 0:
         raise ValueError("non-root worker required")
     wsl_config = configparser.ConfigParser()
@@ -45,6 +45,10 @@ def deployment_config() -> dict:
         fields = line.split()
         if "drvfs" in fields[fields.index("-") + 1:][0:3] or "aname=drvfs" in line:
             raise ValueError("dedicated WSL worker cannot run with host drives mounted")
+
+
+def deployment_config() -> dict:
+    require_wsl_isolation()
     raw = CLAUDE_CONFIG_PATH.read_bytes()
     settings = json.loads(raw.decode("utf-8"))
     if not isinstance(settings, dict) or set(settings) - {"env", "model"}:

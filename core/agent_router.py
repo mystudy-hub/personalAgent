@@ -29,13 +29,15 @@ class AgentRouter:
     """Resolve ordered Coding fallbacks and heterogeneous Review engines."""
 
     def __init__(self, adapters: list[CLIAdapter], *, policy: RoutePolicy | None = None,
-                 review_adapters: dict[str, Any] | None = None, clock=time.monotonic):
+                 review_adapters: dict[str, Any] | None = None,
+                 review_project_grants: dict[str, frozenset[str]] | None = None, clock=time.monotonic):
         self._adapters: dict[str, CLIAdapter] = {adapter.engine_id: adapter for adapter in adapters}
         self._review_adapters: dict[str, Any] = dict(review_adapters or {})
         for adapter in adapters:
             if hasattr(adapter, "review_candidate"):
                 self._review_adapters.setdefault(adapter.engine_id, adapter)
         self.policy = policy or RoutePolicy()
+        self._review_project_grants = review_project_grants or {}
         self.clock = clock
         self._cooldown: dict[tuple[str, str], float] = {}
 
@@ -67,7 +69,9 @@ class AgentRouter:
     def effective_review_order(self, project_id: str) -> list[str]:
         """Return project-scoped allowed review engine order."""
         order = self.policy.project_review_overrides.get(project_id, self.policy.review_order)
-        return [engine for engine in dict.fromkeys(order) if engine in self._review_adapters]
+        return [engine for engine in dict.fromkeys(order)
+                if engine in self._review_adapters and (engine not in self._review_project_grants
+                                                       or project_id in self._review_project_grants[engine])]
 
     def is_cooling_down(self, role: str, engine_id: str) -> bool:
         return self._cooldown.get((role, engine_id), 0) > self.clock()
@@ -122,7 +126,7 @@ class AgentRouter:
         engine_mode: str = "prefer",
     ) -> list[tuple[str, Any]]:
         """Order eligible reviewers, with heterogeneous reviewers first."""
-        order = list(self.policy.project_review_overrides.get(project_id, self.policy.review_order))
+        order = self.effective_review_order(project_id)
         authors = set(coding_executors)
         if coding_executor:
             authors.add(coding_executor)

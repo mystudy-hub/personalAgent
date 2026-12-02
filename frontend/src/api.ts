@@ -192,6 +192,7 @@ export interface SystemCapabilities {
   available_engines: string[];
   coding_engines: string[];
   review_engines: string[];
+  review_cli_projects?: Record<string, string[]>;
   default_coding_order: string[];
   default_review_order: string[];
   require_cross_engine_review: boolean;

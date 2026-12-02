@@ -180,7 +180,10 @@ export default function App() {
   const client = useMemo(() => (token ? new ApiClient(token) : null), [token]);
   const configReady = configScope !== null && configScope === projectScope.current;
   const codingEngines = capabilities?.coding_engines ?? [];
-  const reviewEngines = capabilities?.review_engines ?? [];
+  const reviewEngines = (capabilities?.review_engines ?? []).filter((engine) => {
+    const authorized = capabilities?.review_cli_projects?.[engine];
+    return !authorized || authorized.includes(selectedProjectId);
+  });
 
   const selectProject = useCallback((id: string) => {
     if (projectScope.current.id === id) return;

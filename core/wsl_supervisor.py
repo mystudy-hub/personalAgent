@@ -7,7 +7,8 @@ import sys
 import time
 
 
-def supervise(command: list[str], timeout: float, *, stdout=None, stderr=None, env=None) -> int:
+def supervise(command: list[str], timeout: float, *, stdin=subprocess.DEVNULL,
+              stdout=None, stderr=None, env=None) -> int:
     if os.getuid() == 0:
         raise ValueError("the worker must run as a non-root user")
     if not 0 < timeout <= 86400 or not command:
@@ -19,7 +20,7 @@ def supervise(command: list[str], timeout: float, *, stdout=None, stderr=None, e
         with subprocess.Popen(
             ["unshare", "--user", "--map-root-user", "--pid", "--fork",
              "--mount-proc", "--kill-child=SIGKILL", "--", *command],
-            stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
+            stdin=stdin, stdout=stdout, stderr=stderr, env=env,
         ) as process:
             try:
                 while process.poll() is None:
