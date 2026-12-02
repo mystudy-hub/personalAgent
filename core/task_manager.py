@@ -193,16 +193,23 @@ class TaskManager:
                 retry_checkpoint = (source["checkpoint"] if source else
                                     max(0, task["checkpoint"] - 1) if exhausted else
                                     self._coding_checkpoint_for_review(task))
+                rerun_nodes = None
                 if not exhausted:
                     retry_checkpoint = self._candidate_retry_checkpoint(task, retry_checkpoint)
+                    task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
                 changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=retry_checkpoint,
                                review_round=rounds, blocked_reason="Review limit reached" if exhausted else None)
             else:
+                rerun_nodes = None
                 changes["status"] = "RUNNING" if decision == "approve" else "CANCELLED"
+            if row["expires_at"] <= now:
+                rerun_nodes = None
             db.execute("""UPDATE delivery_approvals SET decision=?, decided_at=?, decided_by=?,
                           comment=? WHERE id=?""", (decision, now, "local_operator", comment, approval_id))
-            return self._transition(db, task, "delivery_decision",
-                                    detail={"approval_id": approval_id, "decision": decision}, **changes)
+            detail = {"approval_id": approval_id, "decision": decision}
+            if rerun_nodes:
+                detail["rerun_nodes"] = rerun_nodes
+            return self._transition(db, task, "delivery_decision", detail=detail, **changes)
 
     @staticmethod
     def _task(row):
@@ -420,11 +427,144 @@ class TaskManager:
         with self.connection() as db:
             return self._load(db, task_id)
 
+    @staticmethod
+    def _derive_task_stage_and_wait(task: dict, node_rows: list[dict]) -> tuple[str, str | None]:
+        status = task["status"]
+        if status == "SUCCEEDED":
+            return "已完成", None
+        if status == "CANCELLED":
+            return "已取消", None
+        if status == "FAILED":
+            return "已失败", task.get("blocked_reason") or "执行失败"
+        if status == "BLOCKED":
+            return "已阻塞", task.get("blocked_reason") or "任务被阻塞"
+        if status == "WAITING_APPROVAL":
+            return "待人工审批", "待人工审批"
+        if status == "PAUSED":
+            return "已暂停", "已暂停"
+        if status == "PLANNING":
+            return "生成计划中", None
+
+        plan_nodes = (task.get("plan") or {}).get("nodes") or []
+        plan_by_id = {n["id"]: n for n in plan_nodes}
+        running = [n for n in node_rows if n["status"] == "RUNNING"]
+        if task.get("parallel_nodes"):
+            if running:
+                names = ", ".join(n["node_id"] for n in running)
+                return f"并行执行 · {names}", f"等待 {names} 完成"
+            pending = [
+                n for n in node_rows
+                if n["status"] in ("PENDING", "READY")
+                and not plan_by_id.get(n["node_id"], {}).get("merge_candidates")
+                and n["role"].lower() != "review"
+            ]
+            if pending:
+                return f"等待并行领取 · {pending[0]['node_id']}", f"等待 {pending[0]['role']} 领取 ({pending[0]['node_id']})"
+
+        idx = task["checkpoint"]
+        if 0 <= idx < len(plan_nodes):
+            cur = plan_nodes[idx]
+            if cur.get("merge_candidates"):
+                stage = "宿主汇聚回归"
+            else:
+                stage = {
+                    "research": "调研中",
+                    "coding": "编码中",
+                    "review": "独立审查中",
+                }.get((cur.get("role") or "").lower(), cur.get("role") or "执行中")
+            if status in ("CREATED", "READY"):
+                return stage, f"等待 {cur.get('role')} 领取 ({cur['id']})"
+            return f"{stage} · {cur['id']}", f"执行中: {cur['id']}"
+        if status in ("CREATED", "READY"):
+            return "队列等待", "等待 Worker 领取"
+        return status, None
+
     def list_tasks(self, limit: int, project_id=None) -> list[dict]:
         with self.connection() as db:
-            rows = db.execute("""SELECT * FROM tasks WHERE (? IS NULL OR project_id=?)
-                                 ORDER BY rowid DESC LIMIT ?""", (project_id, project_id, limit))
-            return [self._task(row) for row in rows]
+            rows = db.execute(
+                """SELECT * FROM tasks WHERE (? IS NULL OR project_id=?)
+                   ORDER BY rowid DESC LIMIT ?""",
+                (project_id, project_id, limit),
+            ).fetchall()
+            tasks = [self._task(row) for row in rows]
+            if not tasks:
+                return []
+
+            placeholders = ",".join("?" * len(tasks))
+            task_ids = [t["id"] for t in tasks]
+
+            event_times = {
+                row["task_id"]: (row["created_at"], row["updated_at"])
+                for row in db.execute(
+                    f"""SELECT task_id, min(created_at) AS created_at, max(created_at) AS updated_at
+                        FROM events WHERE task_id IN ({placeholders}) GROUP BY task_id""",
+                    task_ids,
+                )
+            }
+            attempt_times = {
+                row["task_id"]: dict(row)
+                for row in db.execute(
+                    f"""SELECT task_id, min(started_at) AS first_started,
+                               max(finished_at) AS last_finished,
+                               max(CASE WHEN outcome IS NULL THEN 1 ELSE 0 END) AS has_active
+                        FROM attempts WHERE task_id IN ({placeholders}) GROUP BY task_id""",
+                    task_ids,
+                )
+            }
+            nodes_by_task: dict[str, list[dict]] = {tid: [] for tid in task_ids}
+            for row in db.execute(
+                f"""SELECT task_id, node_id, position, role, status, attempt_id
+                    FROM task_nodes WHERE task_id IN ({placeholders}) ORDER BY position""",
+                task_ids,
+            ):
+                nodes_by_task[row["task_id"]].append(dict(row))
+
+            pending_approvals = {
+                row["task_id"]: row["id"]
+                for row in db.execute(
+                    f"""SELECT task_id, id FROM delivery_approvals
+                        WHERE decision IS NULL AND task_id IN ({placeholders})""",
+                    task_ids,
+                )
+            }
+            engines_by_task: dict[str, list[str]] = {tid: [] for tid in task_ids}
+            for row in db.execute(
+                f"""SELECT task_id, actual_engine FROM attempt_executions
+                    WHERE actual_engine IS NOT NULL AND task_id IN ({placeholders})
+                    ORDER BY rowid""",
+                task_ids,
+            ):
+                eng = row["actual_engine"]
+                if eng and eng not in engines_by_task[row["task_id"]]:
+                    engines_by_task[row["task_id"]].append(eng)
+
+            now = self.clock()
+            enriched: list[dict] = []
+            for task in tasks:
+                tid = task["id"]
+                created_at, updated_at = event_times.get(tid, (None, None))
+                att = attempt_times.get(tid)
+                elapsed_seconds: float | None = None
+                if att and att["first_started"] is not None:
+                    if att["has_active"] or task["status"] in ACTIVE:
+                        elapsed_seconds = max(0.0, round(now - att["first_started"], 1))
+                    elif att["last_finished"] is not None:
+                        elapsed_seconds = max(0.0, round(att["last_finished"] - att["first_started"], 1))
+                stage, waiting_reason = self._derive_task_stage_and_wait(task, nodes_by_task.get(tid, []))
+                enriched.append(
+                    task
+                    | {
+                        "created_at": created_at,
+                        "updated_at": updated_at,
+                        "elapsed_seconds": elapsed_seconds,
+                        "current_stage": stage,
+                        "waiting_reason": waiting_reason,
+                        "needs_attention": task["status"] in {"WAITING_APPROVAL", "BLOCKED", "FAILED"},
+                        "pending_approval_id": pending_approvals.get(tid),
+                        "engines_used": engines_by_task.get(tid, []),
+                    }
+                )
+            return enriched
 
     def control(self, task_id: str, action: str) -> dict:
         with self.connection(write=True) as db:
@@ -557,6 +697,33 @@ class TaskManager:
             return next(index for index, node in enumerate(nodes) if node["id"] in sources)
         return checkpoint
 
+    @staticmethod
+    def _reset_parallel_for_retry(db, task, retry_checkpoint):
+        nodes = (task.get("plan") or {}).get("nodes", [])
+        merge_idx = next((idx for idx, node in enumerate(nodes) if node.get("merge_candidates")), None)
+        if merge_idx is None:
+            return task, None
+        merge_node = nodes[merge_idx]
+        sources = set(merge_node.get("depends_on") or [])
+        if retry_checkpoint > merge_idx and nodes[retry_checkpoint]["id"] not in sources:
+            return task, None
+        rerun_ids = [
+            node["id"]
+            for node in nodes
+            if node["id"] in sources or node.get("merge_candidates") or (node.get("role") or "").lower() == "review"
+        ]
+        if not rerun_ids:
+            return task, None
+        db.execute("UPDATE tasks SET parallel_nodes=1 WHERE id=?", (task["id"],))
+        for nid in rerun_ids:
+            db.execute(
+                """UPDATE task_nodes SET status='PENDING', attempt_id=NULL,
+                   artifact_attempt_id=NULL, input_attempts='{}'
+                   WHERE task_id=? AND node_id=?""",
+                (task["id"], nid),
+            )
+        return task | {"parallel_nodes": 1}, rerun_ids
+
     def role_input(self, attempt: Attempt) -> dict | None:
         with self.connection() as db:
             task = self._load(db, attempt.task_id)
@@ -587,6 +754,247 @@ class TaskManager:
                 return primary
             return primary | {"upstream": upstream}
 
+    @staticmethod
+    def _summarize_handoff_payload(payload: dict) -> str:
+        kind = payload.get("kind") or "artifact"
+        if kind == "tested_git_candidate":
+            commit = str(payload.get("candidate") or "")[:12]
+            executor = payload.get("executor") or "-"
+            b_exit = payload.get("baseline_exit")
+            c_exit = payload.get("candidate_exit")
+            diff_bytes = len((payload.get("diff") or "").encode("utf-8", errors="replace"))
+            return (
+                f"commit={commit}, executor={executor}, "
+                f"baseline_exit={b_exit} -> candidate_exit={c_exit}, diff={diff_bytes}B"
+            )
+        if kind == "partial_git_candidate":
+            commit = str(payload.get("candidate") or "")[:12]
+            executor = payload.get("executor") or "-"
+            return f"partial commit={commit}, executor={executor}"
+        text = payload.get("finding") or payload.get("reason") or payload.get("change") or ""
+        text = str(text).strip()
+        if len(text) > 320:
+            text = text[:317] + "..."
+        if "verdict" in payload:
+            return f"verdict={payload['verdict']}: {text}" if text else f"verdict={payload['verdict']}"
+        return text or kind
+
+    def completed_coding_executors(self, task_id: str, *, exclude_node: str | None = None) -> tuple[str, ...]:
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT json_extract(a.payload, '$.executor') AS executor
+                   FROM task_nodes n
+                   JOIN artifacts a ON a.attempt_id = n.artifact_attempt_id
+                   WHERE n.task_id=? AND lower(n.role)='coding' AND n.status='SUCCEEDED'
+                     AND (? IS NULL OR n.node_id != ?)
+                   ORDER BY n.position""",
+                (task_id, exclude_node, exclude_node),
+            ).fetchall()
+            seen: list[str] = []
+            for row in rows:
+                executor = row["executor"]
+                if isinstance(executor, str) and executor and executor != "host_merge" and executor not in seen:
+                    seen.append(executor)
+            return tuple(seen)
+
+    def build_node_handoff(self, attempt: Attempt) -> dict:
+        with self.connection() as db:
+            task = self._load(db, attempt.task_id)
+            plan = task.get("plan") or {}
+            nodes = plan.get("nodes") or []
+            current = next((n for n in nodes if n["id"] == attempt.node_id), None)
+            node_id = attempt.node_id or self._node_id(task) or "unknown"
+            role = (current.get("role") if current else None) or attempt.role or "coding"
+            acceptance = current.get("acceptance") if current else task["goal"]
+            write_scope = (
+                list(current.get("target_files") or [])
+                if current and not current.get("merge_candidates")
+                else []
+            )
+            if not write_scope and str(role).lower() == "coding" and not (current and current.get("merge_candidates")):
+                write_scope = list(plan.get("target_files") or [])
+
+            inputs = self._bound_inputs(db, attempt) or {}
+            if not inputs and current is not None:
+                deps = list(current.get("depends_on") or [])
+                if deps:
+                    for dep in deps:
+                        row = db.execute(
+                            "SELECT artifact_attempt_id FROM task_nodes WHERE task_id=? AND node_id=?",
+                            (attempt.task_id, dep),
+                        ).fetchone()
+                        if row and row["artifact_attempt_id"]:
+                            inputs[dep] = row["artifact_attempt_id"]
+
+            upstream_artifacts: list[dict] = []
+            dep_order = list(current.get("depends_on") or []) if current else list(inputs.keys())
+            for dep in dep_order:
+                dep_attempt_id = inputs.get(dep)
+                if not dep_attempt_id:
+                    continue
+                art = self._bound_artifact(db, attempt.task_id, dep, dep_attempt_id)
+                if art is None:
+                    continue
+                payload = art["payload"]
+                upstream_artifacts.append({
+                    "node_id": dep,
+                    "attempt_id": dep_attempt_id,
+                    "kind": payload.get("kind") or "artifact",
+                    "executor": payload.get("executor"),
+                    "summary": self._summarize_handoff_payload(payload),
+                })
+
+            prior_revision = self._latest_revision_context(db, task["id"])
+            return {
+                "node_id": node_id,
+                "role": str(role),
+                "acceptance": acceptance,
+                "authorized_write_scope": write_scope,
+                "upstream_artifacts": upstream_artifacts,
+                "prior_revision": prior_revision,
+            }
+
+    @staticmethod
+    def _latest_revision_context(db, task_id: str) -> dict | None:
+        rev_row = db.execute(
+            """SELECT a.rowid AS seq, a.attempt_id, a.node_id, a.payload
+               FROM artifacts a
+               WHERE a.task_id=? AND json_extract(a.payload, '$.verdict') = 'revise'
+               ORDER BY a.rowid DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        ret_row = db.execute(
+            """SELECT rowid AS seq, id, comment, evidence
+               FROM delivery_approvals
+               WHERE task_id=? AND decision='return'
+               ORDER BY rowid DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        guard_row = db.execute(
+            """SELECT sequence, payload FROM events
+               WHERE task_id=? AND kind='memory.guard_blocked'
+                 AND (json_extract(payload, '$.attempt_id') IS NULL
+                      OR json_extract(payload, '$.attempt_id')=?)
+               ORDER BY sequence DESC LIMIT 1""",
+            (task_id, rev_row["attempt_id"] if rev_row is not None else None),
+        ).fetchone()
+        rerun_row = db.execute(
+            """SELECT sequence, kind, payload FROM events
+               WHERE task_id=? AND (kind='attempt.returned' OR (kind='delivery_decision' AND json_extract(payload, '$.decision')='return'))
+               ORDER BY sequence DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+
+        if rev_row is None and ret_row is None and guard_row is None:
+            return None
+
+        missing_evidence: list[str] = []
+        if guard_row is not None:
+            g_payload = json.loads(guard_row["payload"])
+            for v in g_payload.get("violations") or []:
+                for item in v.get("missing") or []:
+                    text = str(item).strip()
+                    if text and text not in missing_evidence:
+                        missing_evidence.append(text)
+                if not v.get("missing") and v.get("message"):
+                    missing_evidence.append(str(v["message"])[:200])
+
+        rerun_nodes: list[str] = []
+        latest_kind = None
+        if rerun_row is not None:
+            latest_kind = rerun_row["kind"]
+            r_payload = json.loads(rerun_row["payload"])
+            for nid in r_payload.get("rerun_nodes") or []:
+                if isinstance(nid, str) and nid not in rerun_nodes:
+                    rerun_nodes.append(nid)
+
+        prefer_human = (
+            ret_row is not None
+            and (latest_kind == "delivery_decision" or rev_row is None)
+            and bool((ret_row["comment"] or "").strip())
+        )
+        if prefer_human:
+            ev = json.loads(ret_row["evidence"])
+            reason = (ret_row["comment"] or "").strip()
+            source = "human_return"
+            prev_attempt = ev.get("review_attempt") or ev.get("coding_attempt")
+            missing_evidence = []
+        elif rev_row is not None:
+            rev_payload = json.loads(rev_row["payload"])
+            source = "guard_blocked" if guard_row is not None else "review_revise"
+            reason = str(rev_payload.get("reason") or "")
+            prev_attempt = rev_row["attempt_id"]
+        elif ret_row is not None:
+            ev = json.loads(ret_row["evidence"])
+            reason = (ret_row["comment"] or "").strip()
+            source = "human_return"
+            prev_attempt = ev.get("review_attempt") or ev.get("coding_attempt")
+        else:
+            source = "guard_blocked"
+            reason = "; ".join(missing_evidence)
+            prev_attempt = None
+
+        return {
+            "source": source,
+            "reason": reason[:500] if reason else "",
+            "missing_evidence": missing_evidence[:8],
+            "previous_attempt_id": prev_attempt,
+            "rerun_nodes": rerun_nodes,
+        }
+
+    def record_attempt_execution(
+        self,
+        attempt: Attempt,
+        *,
+        role: str,
+        engine_mode: str | None,
+        planned_engine: str | None,
+        actual_engine: str | None,
+        model_label: str | None,
+        effort_hint: str | None = None,
+        fallback_reason: str | None = None,
+        handoff: dict | None = None,
+    ) -> None:
+        now = self.clock()
+        with self.connection(write=True) as db:
+            task = self._load(db, attempt.task_id)
+            if db.execute("SELECT 1 FROM attempts WHERE id=? AND task_id=?", (attempt.id, attempt.task_id)).fetchone() is None:
+                raise KeyError(attempt.id)
+            node_id = attempt.node_id or self._node_id(task) or role
+            handoff_json = json.dumps(handoff, ensure_ascii=False) if handoff is not None else None
+            db.execute(
+                """INSERT INTO attempt_executions
+                   (attempt_id, task_id, node_id, role, engine_mode, planned_engine,
+                    actual_engine, model_label, effort_hint, fallback_reason, handoff_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(attempt_id) DO UPDATE SET
+                     engine_mode=excluded.engine_mode,
+                     planned_engine=excluded.planned_engine,
+                     actual_engine=excluded.actual_engine,
+                     model_label=excluded.model_label,
+                     effort_hint=excluded.effort_hint,
+                     fallback_reason=excluded.fallback_reason,
+                     handoff_json=excluded.handoff_json,
+                     updated_at=excluded.updated_at""",
+                (
+                    attempt.id, attempt.task_id, node_id, role, engine_mode,
+                    planned_engine, actual_engine, model_label, effort_hint,
+                    fallback_reason, handoff_json, now,
+                ),
+            )
+            self._event(
+                db,
+                task,
+                "attempt.execution_recorded",
+                attempt_id=attempt.id,
+                node_id=node_id,
+                role=role,
+                engine_mode=engine_mode,
+                planned_engine=planned_engine,
+                actual_engine=actual_engine,
+                fallback_reason=fallback_reason,
+            )
+
     def record_memory_recall(self, task_id: str, *, stage: str, memories: list[dict]) -> None:
         if not memories:
             return
@@ -603,11 +1011,23 @@ class TaskManager:
             task = self._load(db, task_id)
             self._event(db, task, "memory.recalled", stage=stage, memories=compact)
 
-    def summary(self, task_id: str) -> dict:
+    def task_artifact(self, task_id: str, attempt_id: str) -> dict:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT attempt_id, node_id, payload FROM artifacts WHERE task_id=? AND attempt_id=?",
+                (task_id, attempt_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(attempt_id)
+            return dict(row) | {"payload": json.loads(row["payload"])}
+
+    def summary(self, task_id: str, *, include_evidence: bool = True) -> dict:
         with self.connection() as db:
             task = self._load(db, task_id)
+            payload = ("payload" if include_evidence else
+                       "json_remove(payload, '$.diff', '$.baseline_log', '$.candidate_log')")
             rows = db.execute(
-                "SELECT attempt_id, node_id, payload FROM artifacts WHERE task_id=? ORDER BY rowid",
+                f"SELECT attempt_id, node_id, {payload} AS payload FROM artifacts WHERE task_id=? ORDER BY rowid",
                 (task_id,),
             )
             artifacts = [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
@@ -639,20 +1059,128 @@ class TaskManager:
                     "memories": payload.get("memories") or [],
                     "created_at": row["created_at"],
                 })
-            return {key: task[key] for key in ("id", "status", "checkpoint", "review_round",
-                                               "blocked_reason", "model_calls")} | {
-                "plan": task["plan"], "artifacts": artifacts, "deliveries": delivery_history,
+
+            raw_node_rows = [
+                dict(row) | {"input_attempts": json.loads(row["input_attempts"])}
+                for row in db.execute(
+                    """SELECT node_id, position, role, status, attempt_id, artifact_attempt_id, input_attempts
+                       FROM task_nodes WHERE task_id=? ORDER BY position""",
+                    (task_id,),
+                )
+            ]
+            exec_rows = {
+                row["attempt_id"]: {
+                    "attempt_id": row["attempt_id"],
+                    "node_id": row["node_id"],
+                    "role": row["role"],
+                    "engine_mode": row["engine_mode"],
+                    "planned_engine": row["planned_engine"],
+                    "actual_engine": row["actual_engine"],
+                    "model_label": row["model_label"],
+                    "effort_hint": row["effort_hint"],
+                    "fallback_reason": row["fallback_reason"],
+                    "handoff": json.loads(row["handoff_json"]) if row["handoff_json"] else None,
+                    "updated_at": row["updated_at"],
+                }
+                for row in db.execute(
+                    "SELECT * FROM attempt_executions WHERE task_id=? ORDER BY rowid",
+                    (task_id,),
+                )
+            }
+            now = self.clock()
+            attempts_by_node: dict[str, list[dict]] = {}
+            first_started: float | None = None
+            last_finished: float | None = None
+            has_active = False
+            for a_row in db.execute(
+                """SELECT id, worker, checkpoint, started_at, finished_at, outcome, node_id
+                   FROM attempts WHERE task_id=? ORDER BY started_at ASC, rowid ASC""",
+                (task_id,),
+            ):
+                if first_started is None or a_row["started_at"] < first_started:
+                    first_started = a_row["started_at"]
+                if a_row["finished_at"] is not None and (last_finished is None or a_row["finished_at"] > last_finished):
+                    last_finished = a_row["finished_at"]
+                if a_row["outcome"] is None:
+                    has_active = True
+                nid = a_row["node_id"] or ""
+                end_t = a_row["finished_at"] if a_row["finished_at"] is not None else now
+                attempts_by_node.setdefault(nid, []).append({
+                    "attempt_id": a_row["id"],
+                    "worker": a_row["worker"],
+                    "started_at": a_row["started_at"],
+                    "finished_at": a_row["finished_at"],
+                    "elapsed_seconds": max(0.0, round(end_t - a_row["started_at"], 1)),
+                    "outcome": a_row["outcome"],
+                    "execution": exec_rows.get(a_row["id"]),
+                })
+
+            plan_nodes = (task["plan"] or {}).get("nodes") or []
+            plan_by_id = {n["id"]: n for n in plan_nodes}
+            node_status_map = {n["node_id"]: n["status"] for n in raw_node_rows}
+            enriched_nodes: list[dict] = []
+            for n_row in raw_node_rows:
+                nid = n_row["node_id"]
+                p_node = plan_by_id.get(nid, {})
+                deps = list(p_node.get("depends_on") or [])
+                node_attempts = attempts_by_node.get(nid, [])
+                latest_exec = (
+                    exec_rows.get(n_row["attempt_id"])
+                    or exec_rows.get(n_row["artifact_attempt_id"])
+                    or (node_attempts[-1]["execution"] if node_attempts else None)
+                )
+                n_wait: str | None = None
+                if n_row["status"] in ("PENDING", "READY"):
+                    unfinished = [d for d in deps if node_status_map.get(d) != "SUCCEEDED"]
+                    if unfinished:
+                        n_wait = f"等待 {', '.join(unfinished)} 完成"
+                    elif n_row["status"] == "READY" or task["status"] in ("CREATED", "READY"):
+                        n_wait = f"等待 {n_row['role']} Worker 领取"
+                elif n_row["status"] == "RUNNING":
+                    n_wait = "执行中"
+                elif n_row["status"] == "BLOCKED":
+                    n_wait = task["blocked_reason"]
+
+                enriched_nodes.append(
+                    n_row
+                    | {
+                        "depends_on": deps,
+                        "target_files": list(p_node.get("target_files") or []),
+                        "acceptance": p_node.get("acceptance"),
+                        "merge_candidates": bool(p_node.get("merge_candidates")),
+                        "engine_mode": p_node.get("engine_mode"),
+                        "preferred_engine": p_node.get("preferred_engine"),
+                        "effort": p_node.get("effort"),
+                        "waiting_reason": n_wait,
+                        "execution": latest_exec,
+                        "attempts": node_attempts,
+                    }
+                )
+
+            elapsed_seconds: float | None = None
+            if first_started is not None:
+                if has_active or task["status"] in ACTIVE:
+                    elapsed_seconds = max(0.0, round(now - first_started, 1))
+                elif last_finished is not None:
+                    elapsed_seconds = max(0.0, round(last_finished - first_started, 1))
+            stage, waiting_reason = self._derive_task_stage_and_wait(task, raw_node_rows)
+            return {
+                key: task[key]
+                for key in ("id", "status", "checkpoint", "review_round", "blocked_reason", "model_calls")
+            } | {
+                "plan": task["plan"],
+                "artifacts": artifacts,
+                "deliveries": delivery_history,
                 "recalled_memories": recalled_memories,
-                "nodes": [
-                    dict(row) | {"input_attempts": json.loads(row["input_attempts"])}
-                    for row in db.execute(
-                        """SELECT node_id, position, role, status, attempt_id, artifact_attempt_id, input_attempts
-                           FROM task_nodes WHERE task_id=? ORDER BY position""", (task_id,),
-                    )
-                ],
+                "nodes": enriched_nodes,
+                "latest_revision": self._latest_revision_context(db, task_id),
+                "final_approval_id": delivery_history[-1]["id"] if delivery_history else None,
+                "elapsed_seconds": elapsed_seconds,
+                "current_stage": stage,
+                "waiting_reason": waiting_reason,
             }
 
-    def _close_attempt(self, db, task, attempt_id, outcome, now, *, checkpoint=None, **overrides):
+    def _close_attempt(self, db, task, attempt_id, outcome, now, *, checkpoint=None, detail_extra=None, **overrides):
         db.execute("UPDATE attempts SET outcome=?, finished_at=? WHERE id=?", (outcome, now, attempt_id))
         pending = task["pending_action"]
         next_checkpoint = task["checkpoint"] if checkpoint is None else checkpoint
@@ -670,6 +1198,8 @@ class TaskManager:
         node_id = self._node_id(task)
         if node_id:
             detail["node_id"] = node_id
+        if detail_extra:
+            detail.update(detail_extra)
         updates = {"status": status, "checkpoint": next_checkpoint, "pending_action": None,
                    "active_attempt_id": None, "resume_status": None}
         return self._transition(
@@ -1064,7 +1594,8 @@ class TaskManager:
                             for v in violations
                         ]
                         guard_reason = "; ".join(parts)[:1000]
-                        self._event(db, task, "memory.guard_blocked", violations=violations)
+                        self._event(db, task, "memory.guard_blocked", violations=violations,
+                                    attempt_id=attempt.id)
                         output = output.model_copy(update={"verdict": "revise", "reason": guard_reason})
             review_node_id = self._node_id(task) or "review"
             db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
@@ -1074,10 +1605,14 @@ class TaskManager:
                 exhausted = rounds >= self.review_limit
                 retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_retry_checkpoint(
                     task, self._candidate_position(task, artifact))
+                rerun_nodes = None
+                if not exhausted:
+                    task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
                 self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
                                     review_round=rounds,
                                     status="BLOCKED" if exhausted else "READY",
-                                    blocked_reason=output.reason if exhausted else None)
+                                    blocked_reason=output.reason if exhausted else None,
+                                    detail_extra={"rerun_nodes": rerun_nodes} if rerun_nodes else None)
                 return None
             approval_id = uuid4().hex
             evidence_doc = {
@@ -1141,11 +1676,15 @@ class TaskManager:
             paused = not blocked and task["pending_action"] == "pause"
             retry_checkpoint = task["checkpoint"] if blocked else self._candidate_retry_checkpoint(
                 task, self._candidate_position(task, candidate))
+            rerun_nodes = None
+            if not blocked:
+                task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
             self._close_attempt(
                 db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint, review_round=rounds,
                 status="BLOCKED" if blocked else "PAUSED" if paused else "READY",
                 resume_status="READY" if paused else None,
                 blocked_reason=output.reason if blocked else None,
+                detail_extra={"rerun_nodes": rerun_nodes} if rerun_nodes else None,
             )
         else:
             self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)

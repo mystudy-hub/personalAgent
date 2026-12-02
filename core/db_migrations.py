@@ -162,5 +162,23 @@ def migrate_database(db, backfill_task_nodes):
             SELECT t.project_id, max(a.rowid) FROM attempts a JOIN tasks t ON t.id=a.task_id
             GROUP BY t.project_id""")
         db.execute("PRAGMA user_version = 14")
-    elif version != 14:
+        version = 14
+    if version == 14:
+        db.execute("""CREATE TABLE IF NOT EXISTS attempt_executions (
+            attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+            task_id TEXT NOT NULL REFERENCES tasks(id),
+            node_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            engine_mode TEXT,
+            planned_engine TEXT,
+            actual_engine TEXT,
+            model_label TEXT,
+            effort_hint TEXT,
+            fallback_reason TEXT,
+            handoff_json TEXT,
+            updated_at REAL NOT NULL
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS attempt_executions_by_task ON attempt_executions(task_id, node_id)")
+        db.execute("PRAGMA user_version = 15")
+    elif version != 15:
         raise RuntimeError(f"Unsupported database schema version: {version}")

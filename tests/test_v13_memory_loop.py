@@ -437,7 +437,7 @@ class V13MemoryLoopTests(unittest.TestCase):
             # Migrate v9 through the current schema.
             tm.migrate()
             with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 14)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
 
             mem = MemoryGateway(db)
             legacy = mem.get("legacy1")

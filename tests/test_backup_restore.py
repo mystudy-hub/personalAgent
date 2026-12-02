@@ -24,8 +24,8 @@ class BackupRestoreTests(unittest.TestCase):
             pref = mem.write(category="user", memory_key="lang", title="语言", content="中文", source="chat")
 
             info = backup_database(db, bak)
-            self.assertEqual(info["schema_version"], 14)
-            self.assertEqual(verify_sqlite(bak), 14)
+            self.assertEqual(info["schema_version"], 15)
+            self.assertEqual(verify_sqlite(bak), 15)
 
             # Mutate/corrupt original DB after backup
             tm.submit(proj["id"], "post-backup", "Lost Task", "After backup")
@@ -37,7 +37,7 @@ class BackupRestoreTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 restore_database(bak, db, force=False)
             res = restore_database(bak, db, force=True)
-            self.assertEqual(res["schema_version"], 14)
+            self.assertEqual(res["schema_version"], 15)
 
             restored_tm = TaskManager(db)
             self.assertEqual(restored_tm.get_task(task["id"])["title"], "Backup Task")

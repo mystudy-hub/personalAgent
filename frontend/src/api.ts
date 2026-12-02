@@ -32,8 +32,47 @@ export interface PlanNode {
   acceptance: string;
   target_files?: string[];
   preferred_engine?: string | null;
+  engine_mode?: "auto" | "prefer" | "lock" | null;
   effort?: "low" | "medium" | "high" | null;
   merge_candidates?: boolean;
+}
+
+export interface PreflightIssue {
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+  node_ids: string[];
+  edges: Array<{ from: string; to: string }>;
+}
+
+export interface PreflightNodeRoute {
+  node_id: string;
+  role: string;
+  merge_candidates: boolean;
+  engine_mode: "auto" | "prefer" | "lock";
+  planned_engine: string | null;
+  candidate_engines: string[];
+  model_label: string;
+  effort_hint: string | null;
+  target_files: string[];
+  notes: string[];
+}
+
+export interface PreflightReport {
+  valid: boolean;
+  blocking: boolean;
+  issues: PreflightIssue[];
+  warnings: PreflightIssue[];
+  plan: CustomPlan | null;
+  node_routes: PreflightNodeRoute[];
+  delivery_preview: {
+    final_candidate_node: string | null;
+    final_review_node: string | null;
+    write_scope: string[];
+    base_ref: string | null;
+    base_commit: string | null;
+    review_limit: number;
+  } | null;
 }
 
 export interface CustomPlan {
@@ -79,6 +118,55 @@ export interface MemoryDraft {
   guard_spec: GuardSpec | null;
 }
 
+export interface NodeHandoffArtifact {
+  node_id: string;
+  attempt_id: string;
+  kind: string;
+  executor?: string | null;
+  summary: string;
+}
+
+export interface NodeRevisionContext {
+  source: string;
+  reason: string;
+  missing_evidence: string[];
+  previous_attempt_id?: string | null;
+  rerun_nodes: string[];
+}
+
+export interface NodeHandoff {
+  node_id: string;
+  role: string;
+  acceptance: string;
+  authorized_write_scope: string[];
+  upstream_artifacts: NodeHandoffArtifact[];
+  prior_revision: NodeRevisionContext | null;
+}
+
+export interface TaskNodeExecution {
+  attempt_id: string;
+  node_id: string;
+  role: string;
+  engine_mode: "auto" | "prefer" | "lock" | null;
+  planned_engine: string | null;
+  actual_engine: string | null;
+  model_label: string | null;
+  effort_hint: string | null;
+  fallback_reason: string | null;
+  handoff: NodeHandoff | null;
+  updated_at: number;
+}
+
+export interface TaskNodeAttempt {
+  attempt_id: string;
+  worker: string;
+  started_at: number;
+  finished_at: number | null;
+  elapsed_seconds: number;
+  outcome: string | null;
+  execution: TaskNodeExecution | null;
+}
+
 export interface TaskNodeState {
   node_id: string;
   position: number;
@@ -87,6 +175,16 @@ export interface TaskNodeState {
   attempt_id: string | null;
   artifact_attempt_id: string | null;
   input_attempts: Record<string, string>;
+  depends_on?: string[];
+  target_files?: string[];
+  acceptance?: string;
+  merge_candidates?: boolean;
+  engine_mode?: "auto" | "prefer" | "lock" | null;
+  preferred_engine?: string | null;
+  effort?: "low" | "medium" | "high" | null;
+  waiting_reason?: string | null;
+  execution?: TaskNodeExecution | null;
+  attempts?: TaskNodeAttempt[];
 }
 
 export interface SystemCapabilities {
@@ -183,6 +281,7 @@ export interface TaskSummary {
   model_calls: number;
   plan: {
     template?: string;
+    target_files?: string[];
     execution_order?: string[];
     nodes?: PlanNode[];
   } | null;
@@ -201,6 +300,9 @@ export interface TaskSummary {
       candidate_exit?: number;
       coding_executor?: string;
       review_executor?: string;
+      coding_attempt?: string;
+      review_attempt?: string;
+      sources?: Array<{ node_id: string; attempt_id: string; executor: string; candidate: string }>;
       review?: { verdict?: string; reason?: string };
     };
   }>;
@@ -211,6 +313,11 @@ export interface TaskSummary {
     created_at: string;
   }>;
   nodes?: TaskNodeState[];
+  latest_revision?: NodeRevisionContext | null;
+  final_approval_id?: string | null;
+  elapsed_seconds?: number | null;
+  current_stage?: string;
+  waiting_reason?: string | null;
 }
 
 export interface TaskRecord {
@@ -226,6 +333,14 @@ export interface TaskRecord {
   blocked_reason: string | null;
   review_round: number;
   model_calls: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  elapsed_seconds?: number | null;
+  current_stage?: string;
+  waiting_reason?: string | null;
+  needs_attention?: boolean;
+  pending_approval_id?: string | null;
+  engines_used?: string[];
 }
 
 export interface TaskEvent {
@@ -304,7 +419,15 @@ export class ApiClient {
     const text = await resp.text();
     const data = text ? JSON.parse(text) : null;
     if (!resp.ok) {
-      throw new Error(data?.detail || `HTTP ${resp.status}`);
+      const detail = data?.detail;
+      const msg = typeof detail === "string"
+        ? detail
+        : Array.isArray(detail)
+          ? detail.map((item) => item?.msg || JSON.stringify(item)).join("; ")
+          : detail
+            ? JSON.stringify(detail)
+            : `HTTP ${resp.status}`;
+      throw new Error(msg);
     }
     return data as T;
   }
@@ -380,7 +503,11 @@ export class ApiClient {
   }
 
   getTaskSummary(taskId: string, signal?: AbortSignal) {
-    return this.request<TaskSummary>(`/tasks/${taskId}/summary`, { signal });
+    return this.request<TaskSummary>(`/tasks/${taskId}/summary?include_evidence=false`, { signal });
+  }
+
+  getTaskArtifact(taskId: string, attemptId: string, signal?: AbortSignal) {
+    return this.request<TaskSummary["artifacts"][number]>(`/tasks/${taskId}/artifacts/${attemptId}`, { signal });
   }
 
   observeTask(taskId: string, maxBytes = 8192, signal?: AbortSignal) {
@@ -401,15 +528,35 @@ export class ApiClient {
     target_files?: string[] | null;
     require_failing_baseline?: boolean;
     use_model?: boolean;
+    preset?: "standard" | "parallel" | "research_standard";
+    parallel_groups?: string[][] | null;
+    coding_engine?: string | null;
+    coding_engine_mode?: "auto" | "prefer" | "lock" | null;
+    review_engine?: string | null;
+    review_engine_mode?: "auto" | "prefer" | "lock" | null;
   }) {
     return this.request<{
       draft: Record<string, unknown>;
       plan: CustomPlan;
+      preflight?: PreflightReport;
       recalled_memories?: MemoryRecord[];
       guard_hints?: GuardHint[];
     }>("/plans/generate", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  }
+
+  preflightPlan(plan: CustomPlan) {
+    return this.request<PreflightReport>("/plans/preflight", {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: plan.project_id,
+        template: "multi_step",
+        target_files: plan.target_files,
+        require_failing_baseline: plan.require_failing_baseline,
+        nodes: plan.nodes,
+      }),
     });
   }
 
@@ -420,7 +567,7 @@ export class ApiClient {
   }
 
   validatePlan(plan: CustomPlan) {
-    return this.request<{ plan: CustomPlan }>("/plans/validate", {
+    return this.request<{ plan: CustomPlan; preflight?: PreflightReport }>("/plans/validate", {
       method: "POST",
       body: JSON.stringify({
         project_id: plan.project_id,

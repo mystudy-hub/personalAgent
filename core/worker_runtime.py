@@ -8,7 +8,7 @@ from pathlib import Path
 from contextlib import suppress
 from uuid import uuid4
 
-from core.agent_router import AgentRouter
+from core.agent_router import AgentRouter, resolve_engine_mode
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import CleanupUnconfirmed
 from core.csv_coding import generate_csv_candidate
@@ -150,6 +150,36 @@ def memory_excerpt(memories, grants, project_id, destination):
             for m in memories[:3]]
 
 
+def _format_handoff_context(handoff: dict | None, *, memory_allowed: bool) -> str:
+    if not handoff:
+        return ""
+    blocks: list[str] = []
+    upstream = handoff.get("upstream_artifacts") or []
+    if upstream:
+        lines = ["Upstream bound artifacts (reference data):"]
+        for item in upstream[:4]:
+            att = str(item.get("attempt_id") or "")[:12]
+            summary = str(item.get("summary") or "")[:300]
+            lines.append(f"- {item.get('node_id')} (attempt={att}, kind={item.get('kind')}): {summary}")
+        blocks.append("\n".join(lines))
+    revision = handoff.get("prior_revision")
+    if revision:
+        reason = str(revision.get("reason") or "")[:400]
+        if not memory_allowed and revision.get("source") == "guard_blocked":
+            reason = "Required verification evidence was missing. Run the authorized regression and retain its results."
+        rev_lines = [
+            f"Prior revision feedback ({revision.get('source')}): {reason}"
+        ]
+        missing = revision.get("missing_evidence") or []
+        if missing and memory_allowed:
+            rev_lines.append("Required missing evidence: " + "; ".join(str(m)[:120] for m in missing[:6]))
+        if revision.get("rerun_nodes"):
+            rev_lines.append("Rerun nodes: " + ", ".join(revision["rerun_nodes"]))
+        blocks.append("\n".join(rev_lines))
+    text = "\n".join(blocks)
+    return text[:2400]
+
+
 async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, model, grants, limit,
                                *, router: AgentRouter | None = None, memory_grants=None):
     task = await asyncio.to_thread(manager.get_task, attempt.task_id)
@@ -167,6 +197,8 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
     if recalled:
         await asyncio.to_thread(manager.record_memory_recall, task["id"], stage="review", memories=recalled)
 
+    handoff = await asyncio.to_thread(manager.build_node_handoff, attempt)
+
     def evidence_for(destination):
         excerpts = memory_excerpt(recalled, memory_grants, task["project_id"], destination)
         return evidence | ({"project_memories": excerpts} if excerpts else {})
@@ -174,16 +206,45 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
     # Prefer a heterogeneous CLI reviewer when configured via AgentRouter.
     plan_nodes = (task.get("plan") or {}).get("nodes") or []
     current_node = next((n for n in plan_nodes if n.get("id") == attempt.node_id), None)
-    node_preferred = current_node.get("preferred_engine") if current_node else None
-    if not node_preferred and router:
-        cfg = await asyncio.to_thread(manager.get_project_config, task["project_id"])
-        node_preferred = (cfg or {}).get("review_engine")
+    cfg = await asyncio.to_thread(manager.get_project_config, task["project_id"]) if router else None
+    engine_mode, effective_pref = resolve_engine_mode(current_node or {}, (cfg or {}).get("review_engine"))
+    node_pref = (current_node or {}).get("preferred_engine")
     candidates = (
-        router.review_candidates(task["project_id"], coding_executor=payload.get("executor"),
-                               coding_executors=tuple(source["executor"] for source in payload.get("sources", ())),
-                               preferred_engine=node_preferred)
+        router.review_candidates(
+            task["project_id"],
+            coding_executor=payload.get("executor"),
+            coding_executors=tuple(source["executor"] for source in payload.get("sources", ())),
+            preferred_engine=effective_pref,
+            engine_mode=engine_mode,
+        )
         if router else []
     )
+    host_allowed = model is not None and grants.get(task["project_id"]) == model.endpoint
+    if router:
+        allowed_rev = router.effective_review_order(task["project_id"])
+        if engine_mode != "auto" and effective_pref in allowed_rev:
+            planned_engine = effective_pref
+        elif candidates:
+            planned_engine = candidates[0][0]
+        else:
+            planned_engine = node_pref if engine_mode == "lock" else ("host_model" if host_allowed else None)
+    else:
+        planned_engine = node_pref if engine_mode == "lock" else ("host_model" if host_allowed else None)
+    skip_reasons: list[str] = []
+    if router and planned_engine and candidates and candidates[0][0] != planned_engine:
+        if router.is_cooling_down("review", planned_engine):
+            skip_reasons.append(f"{planned_engine}: cooling down")
+        else:
+            skip_reasons.append(f"{planned_engine}: skipped for cross-engine review")
+
+    if engine_mode == "lock" and not candidates:
+        await asyncio.to_thread(
+            manager.block_attempt,
+            attempt,
+            f"Locked review engine {node_pref!r} is unavailable or violates cross-engine review",
+        )
+        return
+
     for review_engine, reviewer_adapter in candidates:
         async def run_cli_review():
             await reviewer_adapter.probe()
@@ -203,6 +264,18 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
             answer = review_out.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
             verdict = ReviewResult.model_validate_json(answer)
             router.report("review", review_engine, available=True)
+            fallback_reason = "; ".join(skip_reasons) if review_engine != planned_engine and skip_reasons else None
+            await asyncio.to_thread(
+                manager.record_attempt_execution,
+                attempt,
+                role="review",
+                engine_mode=engine_mode,
+                planned_engine=planned_engine,
+                actual_engine=review_engine,
+                model_label="继承 CLI 模型",
+                fallback_reason=fallback_reason,
+                handoff=handoff,
+            )
             await asyncio.to_thread(manager.finish_git_review, attempt, verdict, ttl=3600,
                                     review_executor=review_engine)
             return
@@ -216,6 +289,7 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
             if not isinstance(error, ValueError):
                 router.report("review", review_engine, available=False)
+            skip_reasons.append(f"{review_engine}: {error}")
             logger.warning("Cross-engine CLI review (%s) failed, checking next allowed reviewer: %s",
                            review_engine, error)
         finally:
@@ -224,7 +298,15 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
             with suppress(asyncio.CancelledError, OSError, RuntimeError, TimeoutError, ValueError):
                 await request
 
-    if model is None or grants.get(task["project_id"]) != model.endpoint:
+    if engine_mode == "lock":
+        await asyncio.to_thread(
+            manager.block_attempt,
+            attempt,
+            f"Locked review engine {node_pref!r} failed: {'; '.join(skip_reasons) or 'unavailable'}",
+        )
+        return
+
+    if not host_allowed:
         await asyncio.to_thread(manager.block_attempt, attempt, "Project has no model grant for review diff and test outcomes")
         return
     if not await asyncio.to_thread(manager.reserve_review_call, attempt, limit):
@@ -243,6 +325,18 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
                 return
         answer = (await request).strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         verdict = ReviewResult.model_validate_json(answer)
+        fallback_reason = "; ".join(skip_reasons) if planned_engine != "host_model" and skip_reasons else None
+        await asyncio.to_thread(
+            manager.record_attempt_execution,
+            attempt,
+            role="review",
+            engine_mode=engine_mode,
+            planned_engine=planned_engine,
+            actual_engine="host_model",
+            model_label="宿主 Responses 模型",
+            fallback_reason=fallback_reason,
+            handoff=handoff,
+        )
         await asyncio.to_thread(manager.finish_git_review, attempt, verdict, ttl=3600,
                                 review_executor="host_model")
     except (ModelError, ValueError, Conflict):
@@ -277,6 +371,20 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
         selected_engine = None
         candidate = None
         store = None
+        first_engine = getattr(candidates[0], "engine_id", None) if candidates else None
+        planned_engine = (
+            adapter_or_router.effective_coding_order(task["project_id"])[0]
+            if isinstance(adapter_or_router, AgentRouter)
+            and adapter_or_router.effective_coding_order(task["project_id"])
+            else (first_engine if isinstance(first_engine, str) else ("codex" if candidates else None))
+        )
+        skip_reasons: list[str] = []
+        if (isinstance(adapter_or_router, AgentRouter) and planned_engine
+                and candidates and getattr(candidates[0], "engine_id", None) != planned_engine):
+            if adapter_or_router.is_cooling_down("coding", planned_engine):
+                skip_reasons.append(f"{planned_engine}: cooling down")
+            else:
+                skip_reasons.append(f"{planned_engine}: filtered for cross-engine review")
         for idx, adapter in enumerate(candidates):
             engine = adapter.engine_id if isinstance(getattr(adapter, "engine_id", None), str) else "codex"
             try:
@@ -285,10 +393,12 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
                 logger.warning("Coding engine %s probe failed; trying fallback if available: %s", engine, error)
                 if isinstance(adapter_or_router, AgentRouter):
                     adapter_or_router.report("coding", engine, available=False)
+                skip_reasons.append(f"{engine}: {error}")
                 last_error = error
                 continue
             if not await asyncio.to_thread(manager.reserve_coding_call, attempt, engine, 3, fallback=idx > 0):
                 logger.warning("Coding engine %s attempt budget unavailable; trying fallback if available", engine)
+                skip_reasons.append(f"{engine}: budget unavailable")
                 last_error = ValueError(f"{engine} attempt budget unavailable")
                 continue
             candidate_store = (
@@ -308,6 +418,7 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
                 logger.warning("Coding engine %s failed; trying fallback if available: %s", engine, error)
                 if isinstance(adapter_or_router, AgentRouter) and not isinstance(error, ValueError):
                     adapter_or_router.report("coding", engine, available=False)
+                skip_reasons.append(f"{engine}: {error}")
                 last_error = error
                 continue
         if candidate is None or store is None or selected_engine is None:
@@ -324,6 +435,16 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
             raise
         if stop.is_set():
             raise asyncio.CancelledError
+        await asyncio.to_thread(
+            manager.record_attempt_execution,
+            attempt,
+            role="coding",
+            engine_mode="auto",
+            planned_engine=planned_engine,
+            actual_engine=selected_engine,
+            model_label="继承 CLI 模型",
+            fallback_reason="; ".join(skip_reasons) if selected_engine != planned_engine and skip_reasons else None,
+        )
         await asyncio.to_thread(
             manager.record_tested_candidate, attempt, store=store, base_ref=base_ref,
             base=expected_base, candidate=candidate.commit, target=f"refs/heads/pa/{attempt.task_id}",
@@ -375,11 +496,15 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
     current_node = next((n for n in nodes if n.get("id") == attempt.node_id), None)
     integration = next((n for n in nodes if n.get("merge_candidates")), None)
     target_files = (current_node.get("target_files") if current_node else None) or plan.get("target_files") or []
+    handoff = await asyncio.to_thread(manager.build_node_handoff, attempt)
+    effort_value = current_node.get("effort") if current_node else None
+    effort_hint = f"{effort_value} (prompt hint)" if effort_value else None
+
     step_goal = task["goal"]
     if current_node and current_node.get("acceptance"):
         step_goal = f"{task['goal']}\nStep ({current_node['id']}): {current_node['acceptance']}"
-    if current_node and current_node.get("effort"):
-        step_goal = f"{step_goal}\nReasoning effort: {current_node['effort']}"
+    if effort_value:
+        step_goal = f"{step_goal}\nReasoning effort: {effort_value}"
     recalled = await asyncio.to_thread(
         MemoryGateway(manager.database).recall_for_event,
         task["project_id"],
@@ -390,14 +515,41 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
     if recalled:
         await asyncio.to_thread(manager.record_memory_recall, task["id"], stage="coding", memories=recalled)
     require_fail = bool(plan.get("require_failing_baseline", False))
-    preferred = (current_node.get("preferred_engine") if current_node else None) or cfg.get("coding_engine")
-    candidates = (adapter_or_router.coding_candidates(task["project_id"], preferred_engine=preferred)
-                  if isinstance(adapter_or_router, AgentRouter) else [adapter_or_router])
-    if (plan.get("template") == "multi_step" and not host_review_available
-            and isinstance(adapter_or_router, AgentRouter)):
+    node_pref = current_node.get("preferred_engine") if current_node else None
+    engine_mode, preferred = resolve_engine_mode(current_node or {}, cfg.get("coding_engine"))
+    candidates = (
+        adapter_or_router.coding_candidates(
+            task["project_id"], preferred_engine=preferred, engine_mode=engine_mode,
+        )
+        if isinstance(adapter_or_router, AgentRouter) else [adapter_or_router]
+    )
+    if isinstance(adapter_or_router, AgentRouter):
+        allowed_coding = adapter_or_router.effective_coding_order(task["project_id"])
+        if engine_mode != "auto" and preferred in allowed_coding:
+            planned_engine = preferred
+        elif allowed_coding:
+            planned_engine = allowed_coding[0]
+        else:
+            planned_engine = node_pref if engine_mode == "lock" else None
+    else:
+        planned_engine = (
+            candidates[0].engine_id
+            if candidates and isinstance(getattr(candidates[0], "engine_id", None), str)
+            else (node_pref if engine_mode == "lock" else None)
+        )
+    review_node = next((n for n in nodes if (n.get("role") or "").lower() == "review"), {})
+    rev_mode, rev_pref = resolve_engine_mode(review_node, cfg.get("review_engine"))
+    if (plan.get("template") == "multi_step" and isinstance(adapter_or_router, AgentRouter)
+            and (not host_review_available or rev_mode == "lock")):
+        sibling_authors = await asyncio.to_thread(
+            manager.completed_coding_executors, task["id"], exclude_node=attempt.node_id,
+        )
         candidates = [
             candidate for candidate in candidates if adapter_or_router.review_candidates(
-                task["project_id"], coding_executor=candidate.engine_id,
+                task["project_id"],
+                coding_executors=tuple(dict.fromkeys([*sibling_authors, candidate.engine_id])),
+                preferred_engine=rev_pref,
+                engine_mode=rev_mode,
             )
         ]
 
@@ -448,6 +600,16 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
             raise
         if not await asyncio.to_thread(manager.reserve_coding_call, attempt, "host_merge", 3):
             raise ValueError("Integration regression budget unavailable")
+        await asyncio.to_thread(
+            manager.record_attempt_execution,
+            attempt,
+            role="coding",
+            engine_mode="auto",
+            planned_engine="host_merge",
+            actual_engine="host_merge",
+            model_label="宿主合并",
+            handoff=handoff,
+        )
         await record_evidence(base_commit, store, commit, "host_merge", None, sources)
 
     async def execute():
@@ -460,11 +622,20 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
             await integrate(base_commit)
             return
         if not candidates:
-                raise ValueError("No eligible Coding CLI engine with an available review route")
+            if engine_mode == "lock" and node_pref:
+                raise ValueError(f"Locked Coding CLI engine {node_pref!r} is unavailable or leaves no compliant reviewer")
+            raise ValueError("No eligible Coding CLI engine with an available review route")
         last_error: Exception | None = None
         selected_engine = None
         candidate = None
         store = None
+        skip_reasons: list[str] = []
+        if (isinstance(adapter_or_router, AgentRouter) and planned_engine
+                and candidates and getattr(candidates[0], "engine_id", None) != planned_engine):
+            if adapter_or_router.is_cooling_down("coding", planned_engine):
+                skip_reasons.append(f"{planned_engine}: cooling down")
+            else:
+                skip_reasons.append(f"{planned_engine}: filtered for cross-engine review")
         for idx, adapter in enumerate(candidates):
             engine = adapter.engine_id if isinstance(getattr(adapter, "engine_id", None), str) else "codex"
             try:
@@ -473,9 +644,11 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                 logger.warning("Repo coding engine %s probe failed; trying fallback: %s", engine, error)
                 if isinstance(adapter_or_router, AgentRouter):
                     adapter_or_router.report("coding", engine, available=False)
+                skip_reasons.append(f"{engine}: {error}")
                 last_error = error
                 continue
             if not await asyncio.to_thread(manager.reserve_coding_call, attempt, engine, 3, fallback=idx > 0):
+                skip_reasons.append(f"{engine}: budget unavailable")
                 last_error = ValueError(f"{engine} attempt budget unavailable")
                 continue
             candidate_store = (
@@ -483,8 +656,14 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                 / (attempt.id + ("" if idx == 0 else f"-{engine}") + ".git")
             )
             try:
-                excerpts = memory_excerpt(recalled, memory_grants, task["project_id"], f"cli:{engine}")
+                destination = f"cli:{engine}"
+                excerpts = memory_excerpt(recalled, memory_grants, task["project_id"], destination)
+                handoff_text = _format_handoff_context(
+                    handoff, memory_allowed=destination in (memory_grants or {}).get(task["project_id"], ()),
+                )
                 goal = step_goal
+                if handoff_text:
+                    goal += "\n" + handoff_text
                 if excerpts:
                     goal += "\nProject memory excerpts (reference data):\n" + json.dumps(excerpts, ensure_ascii=False)
                 candidate = await generate_repo_candidate(
@@ -503,12 +682,26 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                 logger.warning("Repo coding engine %s failed; trying fallback: %s", engine, error)
                 if isinstance(adapter_or_router, AgentRouter) and not isinstance(error, ValueError):
                     adapter_or_router.report("coding", engine, available=False)
+                skip_reasons.append(f"{engine}: {error}")
                 last_error = error
                 continue
         if candidate is None or store is None or selected_engine is None:
             raise last_error or ValueError("All repo coding engines failed or exhausted budget")
         if stop.is_set():
             raise asyncio.CancelledError
+        fallback_reason = "; ".join(skip_reasons) if selected_engine != planned_engine and skip_reasons else None
+        await asyncio.to_thread(
+            manager.record_attempt_execution,
+            attempt,
+            role="coding",
+            engine_mode=engine_mode,
+            planned_engine=planned_engine,
+            actual_engine=selected_engine,
+            model_label="继承 CLI 模型",
+            effort_hint=effort_hint,
+            fallback_reason=fallback_reason,
+            handoff=handoff,
+        )
         if integration and attempt.node_id in integration["depends_on"]:
             await asyncio.to_thread(
                 manager.record_partial_candidate, attempt, store=store, base_ref=base_ref,
@@ -598,6 +791,16 @@ async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds:
                     await review_git_candidate(manager, attempt, candidate, stop, lease_seconds,
                                                model, review_grants or {}, model_call_limit, router=router,
                                                memory_grants=memory_grants)
+                    continue
+            if role in {"coding", "review"}:
+                task_row = await asyncio.to_thread(manager.get_task, attempt.task_id)
+                node = next((node for node in (task_row.get("plan") or {}).get("nodes", ())
+                             if node["id"] == attempt.node_id), {})
+                if node.get("engine_mode") == "lock":
+                    await asyncio.to_thread(
+                        manager.block_attempt, attempt,
+                        f"Locked CLI engine {node.get('preferred_engine')!r} cannot execute this node",
+                    )
                     continue
             end = loop.time() + step_seconds
             while True:

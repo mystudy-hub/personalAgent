@@ -31,11 +31,13 @@ from core.orchestrator import (
     AnyPlanParameters,
     CustomPlanInput,
     PlanParameters,
+    PlanValidationError,
     RepoChangeParameters,
     build_plan,
     generate_editable_plan,
     validate_and_order_plan,
 )
+from core.plan_preflight import preflight_plan
 from core.project_inspector import inspect_project_structure, validate_repo_relative_path
 from core.service_config import decimal_setting, integer_setting, object_setting, service_port
 from core.task_manager import TERMINAL, Conflict, TaskManager
@@ -92,6 +94,12 @@ class PlanGenerateInput(TaskFields):
     target_files: list[ShortText] | None = None
     require_failing_baseline: bool = False
     use_model: bool = False
+    preset: Literal["standard", "parallel", "research_standard"] = "standard"
+    parallel_groups: list[list[ShortText]] | None = None
+    coding_engine: ShortText | None = None
+    coding_engine_mode: Literal["auto", "prefer", "lock"] | None = None
+    review_engine: ShortText | None = None
+    review_engine_mode: Literal["auto", "prefer", "lock"] | None = None
 
 
 class TaskInput(TaskFields):
@@ -420,17 +428,43 @@ def create_app() -> FastAPI:
             allowed_paths = cfg["allowed_paths"]
         return validated_plan(project_id, parameters, allowed_paths=allowed_paths)
 
-    def _resolve_custom_plan(project_id: str, custom_plan: CustomPlanInput) -> dict:
+    def _run_preflight(request: Request, project_id: str, custom_plan: CustomPlanInput) -> dict:
+        project = manager.get_project(project_id)
+        cfg = manager.get_project_config(project_id)
+        pool = getattr(request.app.state, "worker_pool", None)
+        worker_slots = [slot.view() for slot in pool.slots.values()] if pool is not None else []
+        router_or_adapter = csv_worker[0] if csv_worker is not None else None
+        host_review_available = model is not None and review_grants.get(project_id) == model.endpoint
+        return preflight_plan(
+            project_id,
+            custom_plan,
+            project_path=Path(project["path"]),
+            project_config=cfg,
+            router_or_adapter=router_or_adapter,
+            worker_configured=csv_worker is not None,
+            host_review_available=host_review_available,
+            worker_slots=worker_slots,
+            review_limit=review_limit,
+        )
+
+    def _resolve_custom_plan(request: Request, project_id: str, custom_plan: CustomPlanInput) -> tuple[dict, dict]:
         cfg = manager.get_project_config(project_id)
         if cfg is None:
             raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
-        try:
-            return validate_and_order_plan(project_id, custom_plan, allowed_paths=cfg["allowed_paths"])
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
+        report = _run_preflight(request, project_id, custom_plan)
+        if report["blocking"] or report["plan"] is None:
+            detail = "; ".join(item["message"] for item in report["issues"]) or "Plan preflight failed"
+            raise HTTPException(422, detail)
+        return report["plan"], report
+
+    @app.post("/plans/preflight")
+    def preflight_plan_endpoint(body: CustomPlanInput, request: Request):
+        if not manager.project_exists(body.project_id):
+            raise HTTPException(404, "Project not found")
+        return _run_preflight(request, body.project_id, body)
 
     @app.post("/plans/generate")
-    async def generate_plan(body: PlanGenerateInput):
+    async def generate_plan(body: PlanGenerateInput, request: Request):
         if not await asyncio.to_thread(manager.project_exists, body.project_id):
             raise HTTPException(404, "Project not found")
         cfg = await asyncio.to_thread(manager.get_project_config, body.project_id)
@@ -457,7 +491,7 @@ def create_app() -> FastAPI:
                 "Generate an editable multi-step DAG execution plan as strict JSON matching CustomPlanInput: "
                 "{project_id, template:'multi_step', target_files, require_failing_baseline, "
                 "nodes:[{id, role:'Research'|'Coding'|'Review', depends_on:[], input, artifact, acceptance, target_files:[]}]}. "
-                "Use only paths from allowed_paths. Every Coding node must be covered by a downstream Review node. "
+                "Use only paths from allowed_paths. Allow at most one final Review node, and converge multiple Coding nodes through one merge_candidates=true node. "
                 "Return only JSON without prose."
             )
             try:
@@ -472,18 +506,41 @@ def create_app() -> FastAPI:
                 target_files=body.target_files,
                 require_failing_baseline=body.require_failing_baseline,
                 model_answer=model_answer,
+                preset=body.preset,
+                parallel_groups=body.parallel_groups,
+                coding_engine=body.coding_engine,
+                coding_engine_mode=body.coding_engine_mode,
+                review_engine=body.review_engine,
+                review_engine_mode=body.review_engine_mode,
             )
-        except (ValueError, ValidationError) as error:
+        except (ValueError, ValidationError, PlanValidationError) as error:
             if model_answer is not None:
-                plan = generate_editable_plan(
-                    body.project_id,
-                    body.goal,
-                    allowed_paths=cfg["allowed_paths"],
-                    target_files=body.target_files,
-                    require_failing_baseline=body.require_failing_baseline,
-                )
+                try:
+                    plan = generate_editable_plan(
+                        body.project_id,
+                        body.goal,
+                        allowed_paths=cfg["allowed_paths"],
+                        target_files=body.target_files,
+                        require_failing_baseline=body.require_failing_baseline,
+                        preset=body.preset,
+                        parallel_groups=body.parallel_groups,
+                        coding_engine=body.coding_engine,
+                        coding_engine_mode=body.coding_engine_mode,
+                        review_engine=body.review_engine,
+                        review_engine_mode=body.review_engine_mode,
+                    )
+                except (ValueError, ValidationError) as fallback_error:
+                    raise HTTPException(422, str(fallback_error)) from fallback_error
             else:
                 raise HTTPException(422, str(error)) from error
+        custom_plan_obj = CustomPlanInput.model_validate({
+            "project_id": plan["project_id"],
+            "template": "multi_step",
+            "target_files": plan["target_files"],
+            "require_failing_baseline": plan["require_failing_baseline"],
+            "nodes": plan["nodes"],
+        })
+        preflight = await asyncio.to_thread(_run_preflight, request, body.project_id, custom_plan_obj)
         recalled = await asyncio.to_thread(
             memory.recall_for_event,
             body.project_id,
@@ -499,24 +556,20 @@ def create_app() -> FastAPI:
                 "title": body.title,
                 "goal": body.goal,
                 "submission_key": uuid4().hex,
-                "custom_plan": {
-                    "project_id": plan["project_id"],
-                    "template": "multi_step",
-                    "target_files": plan["target_files"],
-                    "require_failing_baseline": plan["require_failing_baseline"],
-                    "nodes": plan["nodes"],
-                },
+                "custom_plan": custom_plan_obj.model_dump(exclude_none=True),
             },
             "plan": plan,
+            "preflight": preflight,
             "recalled_memories": recalled,
             "guard_hints": guard_hints,
         }
 
     @app.post("/plans/validate")
-    def validate_plan_endpoint(body: CustomPlanInput):
+    def validate_plan_endpoint(body: CustomPlanInput, request: Request):
         if not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
-        return {"plan": _resolve_custom_plan(body.project_id, body)}
+        plan, preflight = _resolve_custom_plan(request, body.project_id, body)
+        return {"plan": plan, "preflight": preflight}
 
     @app.post("/chat/drafts")
     def create_draft(body: DraftInput):
@@ -526,14 +579,14 @@ def create_app() -> FastAPI:
         return {"draft": body.model_dump() | {"submission_key": uuid4().hex}, "plan": plan}
 
     @app.post("/tasks", status_code=201)
-    def submit_task(body: TaskInput, response: Response):
+    def submit_task(body: TaskInput, response: Response, request: Request):
         modes = sum(bool(x) for x in (body.model_plan, body.plan_parameters is not None, body.custom_plan is not None))
         if modes > 1:
             raise HTTPException(422, "Choose at most one of plan_parameters, custom_plan, or model_plan")
         if (body.plan_parameters or body.custom_plan) and not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
         if body.custom_plan is not None:
-            plan = _resolve_custom_plan(body.project_id, body.custom_plan)
+            plan, _ = _resolve_custom_plan(request, body.project_id, body.custom_plan)
         elif body.plan_parameters is not None:
             plan = _resolve_plan(body.project_id, body.plan_parameters)
         else:
@@ -736,11 +789,18 @@ def create_app() -> FastAPI:
             raise HTTPException(404, str(error)) from error
 
     @app.get("/tasks/{task_id}/summary")
-    def task_summary(task_id: str):
+    def task_summary(task_id: str, include_evidence: bool = True):
         try:
-            return manager.summary(task_id)
+            return manager.summary(task_id, include_evidence=include_evidence)
         except KeyError as error:
             raise HTTPException(404, "Task not found") from error
+
+    @app.get("/tasks/{task_id}/artifacts/{attempt_id}")
+    def task_artifact(task_id: str, attempt_id: str):
+        try:
+            return manager.task_artifact(task_id, attempt_id)
+        except KeyError as error:
+            raise HTTPException(404, "Artifact not found") from error
 
     @app.post("/tasks/{task_id}/memory-drafts")
     def extract_task_memory_drafts(task_id: str):

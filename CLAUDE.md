@@ -57,19 +57,19 @@ PowerShell forms of the same commands are in 第十章 of the plan.
 
 ## Architecture
 
-One process (`python -m core.api`) hosts the HTTP API and the worker loops, with SQLite schema `PRAGMA user_version = 14`, host-owned Git candidate stores and a DPAPI-protected Chat settings file. Key modules under `core/`:
+One process (`python -m core.api`) hosts the HTTP API and the worker loops, with SQLite schema `PRAGMA user_version = 15`, host-owned Git candidate stores and a DPAPI-protected Chat settings file. Key modules under `core/`:
 
 | Module | Role |
 |---|---|
-| `api.py` | `create_app()` factory: environment config, auth middleware, task/approval/GitHub metadata endpoints, lifespan worker startup |
-| `task_manager.py` | Task and DAG scheduling, fenced leases, approval transactions and delivery recovery |
-| `db_migrations.py` | SQLite migration ladder through v14 |
+| `api.py` | `create_app()` factory: environment config, auth middleware, preflight/task/approval/GitHub metadata endpoints, lifespan worker startup |
+| `task_manager.py` | Task and DAG scheduling, fenced leases, bound artifact handoff, execution metadata, approval transactions and delivery recovery |
+| `db_migrations.py` | SQLite migration ladder through v15 |
 | `service_config.py` / `chat_routes.py` | Startup setting validation and authenticated Chat/model routes |
 | `mcp_server.py` / `task_observer.py` | Scoped stdio bridge and bounded task observation |
-| `agent_router.py` / `worker_pool.py` | CLI routing and local worker registration |
+| `agent_router.py` / `worker_pool.py` | CLI routing (`auto`/`prefer`/`lock` modes) and local worker registration |
 | `memory_gateway.py` | Project-scoped memory, recall and persistence |
-| `worker_runtime.py` | asyncio worker loops: claim, independent monotonic-clock lease renewal, Main planning, real CSV Research/Coding/Review, and delivery dispatch |
-| `orchestrator.py` | Builds template plans and validates editable DAGs, dependencies and write scopes |
+| `worker_runtime.py` | asyncio worker loops: claim, independent monotonic-clock lease renewal, Main planning, real CSV/repo Research/Coding/Review, bound handoff injection, and delivery dispatch |
+| `orchestrator.py` / `plan_preflight.py` | Builds preset/template plans, validates editable DAGs (single final Review & required merge node for multi-Coding), and runs unified pre-submission route preflight |
 | `worker_protocol.py` | Typed role results, the evidence check, and the M2 simulated roles |
 | `model_adapter.py` | Small streaming client for an OpenAI-style Responses API, shared by Chat, Main, Research, and Review |
 | `cli_adapter.py` | Minimal `CLIAdapter` protocol and `AdapterCapabilities` shared by M3a Codex and M3b engines |

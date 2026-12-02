@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ApprovalPanel from "./ApprovalPanel";
 import ChatModelSettings from "./ChatModelSettings";
+import NodeDetailPanel from "./NodeDetailPanel";
+import OrchestrationGraph, {
+  HUMAN_APPROVAL_NODE_ID,
+  buildGraphItemsFromTask,
+} from "./OrchestrationGraph";
+import PlanComposerDrawer from "./PlanComposerDrawer";
 import {
   ApiClient,
   ApprovalListItem,
   ApprovalRecord,
-  CustomPlan,
-  GuardHint,
   MemoryDraft,
   MemoryRecord,
-  PlanNode,
   Project,
   ProjectConfig,
   ProjectStructure,
@@ -22,12 +25,19 @@ import {
 
 type TabKey = "chat" | "tasks" | "approvals" | "settings";
 type RailFilter = "all" | "active" | "attention";
-type DetailViewMode = "observe" | "sse" | "summary";
-type OrchestrationPreset = "codex_claude" | "claude_codex" | "deep_debug" | "parallel_merge";
+type DetailViewMode = "graph" | "observe" | "sse" | "summary";
 
 interface ChatMessage {
   role: "user" | "assistant";
   text: string;
+}
+
+function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === undefined || seconds === null) return "-";
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return `${mins}m${secs}s`;
 }
 
 function taskExitCode(status: string): number {
@@ -136,22 +146,18 @@ export default function App() {
   );
 
   // Task creation & DAG plan state
-  const [taskTemplate, setTaskTemplate] = useState<"multi_step" | "repo_change" | "csv_blank_line" | "none">("multi_step");
-  const [targetFilesInput, setTargetFilesInput] = useState("");
-  const [taskTitle, setTaskTitle] = useState("通用代码修改任务");
-  const [taskGoal, setTaskGoal] = useState("根据目标修改授权文件并运行项目回归测试");
-  const [requireFailingBaseline, setRequireFailingBaseline] = useState<boolean>(defaultRequireFailingBaseline);
-  const [useModelForPlan, setUseModelForPlan] = useState<boolean>(defaultUseModelPlan);
-  const [editablePlan, setEditablePlan] = useState<CustomPlan | null>(null);
-  const [planRecalledMemories, setPlanRecalledMemories] = useState<MemoryRecord[]>([]);
-  const [planGuardHints, setPlanGuardHints] = useState<GuardHint[]>([]);
+  const [composerOpen, setComposerOpen] = useState(false);
 
   // Task inspection & Observe/SSE view
   const [selectedTaskId, setSelectedTaskId] = useState("");
-  const [detailView, setDetailView] = useState<DetailViewMode>("observe");
+  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [detailView, setDetailView] = useState<DetailViewMode>("graph");
   const [observeViewBytes, setObserveViewBytes] = useState<number>(observeMaxBytes);
   const [observedTask, setTaskObserve] = useState<{ snapshot: TaskObserveView; maxBytes: number } | null>(null);
   const [summarizedTask, setTaskSummary] = useState<TaskSummary | null>(null);
+  const [taskApprovalDetails, setTaskApprovalDetails] = useState<ApprovalRecord | null>(null);
+  const [requestedTaskApproval, setRequestedTaskApproval] = useState<{ id: string } | null>(null);
+  const [taskApprovalError, setTaskApprovalError] = useState("");
   const [detailError, setDetailError] = useState("");
   const [memoryDrafts, setMemoryDrafts] = useState<MemoryDraft[]>([]);
   const [taskEvents, setTaskEvents] = useState<TaskEvent[]>([]);
@@ -160,8 +166,6 @@ export default function App() {
   const taskObserve = observedTask?.snapshot.task_id === selectedTaskId
     && observedTask.maxBytes === observeViewBytes ? observedTask.snapshot : null;
   const taskSummary = summarizedTask?.id === selectedTaskId ? summarizedTask : null;
-  const nodesInView = detailView === "summary" ? taskSummary?.nodes
-    : detailView === "observe" ? taskObserve?.nodes : undefined;
 
   // Approval state
   const [selectedApprovalId, setSelectedApprovalId] = useState("");
@@ -177,12 +181,6 @@ export default function App() {
   const configReady = configScope !== null && configScope === projectScope.current;
   const codingEngines = capabilities?.coding_engines ?? [];
   const reviewEngines = capabilities?.review_engines ?? [];
-  const presetAvailable = (preset: OrchestrationPreset) => {
-    const reverse = preset === "claude_codex";
-    return configReady && projectConfig !== null
-      && codingEngines.includes(reverse ? "claude_code" : "codex")
-      && reviewEngines.includes(reverse ? "codex" : "claude_code");
-  };
 
   const selectProject = useCallback((id: string) => {
     if (projectScope.current.id === id) return;
@@ -192,9 +190,6 @@ export default function App() {
     setProjectConfig(null);
     setConfigMissing(false);
     setProjStructure(null);
-    setEditablePlan(null);
-    setPlanRecalledMemories([]);
-    setPlanGuardHints([]);
   }, []);
 
   useEffect(() => {
@@ -204,12 +199,10 @@ export default function App() {
 
   useEffect(() => {
     localStorage.setItem("pa_default_require_failing_baseline", String(defaultRequireFailingBaseline));
-    setRequireFailingBaseline(defaultRequireFailingBaseline);
   }, [defaultRequireFailingBaseline]);
 
   useEffect(() => {
     localStorage.setItem("pa_default_use_model", String(defaultUseModelPlan));
-    setUseModelForPlan(defaultUseModelPlan);
   }, [defaultUseModelPlan]);
 
   const refreshAll = useCallback(async () => {
@@ -429,16 +422,58 @@ export default function App() {
   }, [connected, client, selectedTaskId, observeViewBytes, latestTaskEvent, detailView]);
 
   useEffect(() => {
-    if (!connected || !client || !selectedTaskId || detailView !== "summary") return;
+    if (!connected || !client || !selectedTaskId || (detailView !== "summary" && tab !== "tasks")) return;
     const request = new AbortController();
     setDetailError("");
-    void client.getTaskSummary(selectedTaskId, request.signal).then((summary) => {
-      if (!request.signal.aborted) setTaskSummary(summary);
-    }).catch((err) => {
-      if (!request.signal.aborted) setDetailError(String(err));
+    const timer = setTimeout(() => {
+      void client.getTaskSummary(selectedTaskId, request.signal).then((summary) => {
+        if (!request.signal.aborted) setTaskSummary(summary);
+      }).catch((err) => {
+        if (!request.signal.aborted) setDetailError(String(err));
+      });
+    }, 60);
+    return () => {
+      clearTimeout(timer);
+      request.abort();
+    };
+  }, [connected, client, selectedTaskId, detailView, tab, latestTaskEvent]);
+
+  const currentTaskApprovalId = taskSummary?.final_approval_id
+    || tasks.find((t) => t.id === selectedTaskId)?.pending_approval_id;
+  useEffect(() => {
+    setTaskApprovalDetails(null);
+    setTaskApprovalError("");
+    if (!connected || !client || !selectedTaskId || tab !== "tasks"
+      || !currentTaskApprovalId || requestedTaskApproval?.id !== currentTaskApprovalId) return;
+    const request = new AbortController();
+    void client.getApproval(selectedTaskId, currentTaskApprovalId, request.signal).then((details) => {
+      if (!request.signal.aborted) setTaskApprovalDetails(details);
+    }).catch((error) => {
+      if (!request.signal.aborted) {
+        setTaskApprovalError(error instanceof Error ? error.message : String(error));
+      }
     });
     return () => request.abort();
-  }, [connected, client, selectedTaskId, detailView]);
+  }, [connected, client, tab, selectedTaskId, currentTaskApprovalId, requestedTaskApproval]);
+
+  useEffect(() => {
+    if (!taskSummary) return;
+    const nodeIds = (taskSummary.nodes ?? []).map((n) => n.node_id);
+    const hasCoding = (taskSummary.plan?.nodes ?? []).some((n) => n.role === "Coding")
+      || (taskSummary.nodes ?? []).some((n) => n.role.toLowerCase() === "coding");
+    const validIds = new Set([...nodeIds, ...(hasCoding ? [HUMAN_APPROVAL_NODE_ID] : [])]);
+    if (selectedNodeId && validIds.has(selectedNodeId)) return;
+    let nextId = nodeIds[0] ?? "";
+    if (taskSummary.status === "WAITING_APPROVAL" && hasCoding) {
+      nextId = HUMAN_APPROVAL_NODE_ID;
+    } else {
+      const active = (taskSummary.nodes ?? []).find((n) => ["RUNNING", "BLOCKED", "READY"].includes(n.status));
+      if (active) nextId = active.node_id;
+    }
+    if (nextId !== selectedNodeId) {
+      setSelectedNodeId(nextId);
+    }
+  }, [taskSummary, selectedNodeId]);
 
   useEffect(() => {
     if (!connected || !client || tab !== "approvals" || !approvalTaskId || !selectedApprovalId) return;
@@ -593,144 +628,6 @@ export default function App() {
     }
   };
 
-  const handleGeneratePlan = async () => {
-    if (!client || !selectedProjectId || !taskTitle.trim() || !taskGoal.trim()) return;
-    const scope = projectScope.current;
-    try {
-      const targets = targetFilesInput.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
-      const res = await client.generatePlan({
-        project_id: selectedProjectId,
-        title: taskTitle.trim(),
-        goal: taskGoal.trim(),
-        target_files: targets.length > 0 ? targets : null,
-        require_failing_baseline: requireFailingBaseline,
-        use_model: Boolean(capabilities?.model_configured) && useModelForPlan,
-      });
-      if (scope !== projectScope.current) return;
-      setEditablePlan(res.plan);
-      setPlanRecalledMemories(res.recalled_memories || []);
-      setPlanGuardHints(res.guard_hints || []);
-      setBannerError("");
-      setBannerOk("");
-    } catch (err) {
-      if (scope !== projectScope.current) return;
-      setBannerError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const applyOrchestrationPreset = async (preset: OrchestrationPreset) => {
-    if (!client || !presetAvailable(preset)) return;
-    const scope = projectScope.current;
-    try {
-      const targets = targetFilesInput.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
-      const wantFailing = preset === "deep_debug" ? true : requireFailingBaseline;
-      if (preset === "deep_debug") {
-        setRequireFailingBaseline(true);
-      }
-      const res = await client.generatePlan({
-        project_id: selectedProjectId,
-        title: taskTitle.trim() || "多 Agent 编排任务",
-        goal: taskGoal.trim() || "完成授权目录修改并通过回归测试",
-        target_files: targets.length > 0 ? targets : null,
-        require_failing_baseline: wantFailing,
-        use_model: false,
-      });
-      if (scope !== projectScope.current) return;
-      setTaskTemplate("multi_step");
-      setPlanRecalledMemories(res.recalled_memories || []);
-      setPlanGuardHints(res.guard_hints || []);
-
-      if (preset === "parallel_merge") {
-        const pool = targets.length > 0 ? targets : (projectConfig?.allowed_paths || res.plan.target_files);
-        const nonTests = pool.filter((p) => !p.toLowerCase().includes("test"));
-        const chosen = (nonTests.length >= 2 ? nonTests : pool).slice(0, 2);
-        if (chosen.length < 2) {
-          setBannerOk("");
-          setBannerError("“并行双模块 + 宿主汇聚”预设至少需要 2 个已授权目标文件（请先在白名单或目标文件中配置 2 个文件）。");
-          return;
-        }
-        const splitNodes: PlanNode[] = [
-          {
-            id: "research_scope",
-            role: "Research",
-            depends_on: [],
-            input: chosen.join(", "),
-            artifact: "scope_findings",
-            acceptance: `调研 ${chosen.join(" 与 ")} 的改动边界`,
-            target_files: chosen,
-          },
-          {
-            id: "coding_part_a",
-            role: "Coding",
-            depends_on: ["research_scope"],
-            input: "scope_findings",
-            artifact: "candidate_a",
-            acceptance: `仅修改 ${chosen[0]}`,
-            target_files: [chosen[0]],
-            preferred_engine: "codex",
-          },
-          {
-            id: "coding_part_b",
-            role: "Coding",
-            depends_on: ["research_scope"],
-            input: "scope_findings",
-            artifact: "candidate_b",
-            acceptance: `仅修改 ${chosen[1]}`,
-            target_files: [chosen[1]],
-            preferred_engine: "codex",
-          },
-          {
-            id: "coding_merge",
-            role: "Coding",
-            depends_on: ["coding_part_a", "coding_part_b"],
-            input: "candidate_a, candidate_b",
-            artifact: "merged_candidate",
-            acceptance: "宿主合并并行候选并运行全量回归测试",
-            merge_candidates: true,
-            target_files: [],
-          },
-          {
-            id: "review_verify",
-            role: "Review",
-            depends_on: ["coding_merge"],
-            input: "merged_candidate",
-            artifact: "review",
-            acceptance: "审查合并后的 diff 与完整测试证据",
-            preferred_engine: "claude_code",
-          },
-        ];
-        setEditablePlan({
-          ...res.plan,
-          target_files: chosen,
-          nodes: splitNodes,
-        });
-        setBannerError("");
-        setBannerOk("已生成并行双模块 + 宿主汇聚 DAG 计划，可直接确认执行或继续微调节点。");
-        return;
-      }
-
-      const codingEngine = preset === "claude_codex" ? "claude_code" : "codex";
-      const reviewEngine = preset === "claude_codex" ? "codex" : "claude_code";
-      const codingEffort: PlanNode["effort"] = preset === "deep_debug" ? "high" : undefined;
-      const nextNodes = res.plan.nodes.map((node) => {
-        if (node.role === "Coding" && !node.merge_candidates) {
-          return { ...node, preferred_engine: codingEngine, effort: codingEffort };
-        }
-        if (node.role === "Review") {
-          return { ...node, preferred_engine: reviewEngine };
-        }
-        return node;
-      });
-      setEditablePlan({ ...res.plan, nodes: nextNodes });
-      setBannerError("");
-      setBannerOk("已应用 Model × Harness 编排预设。");
-    } catch (err) {
-      if (scope !== projectScope.current) return;
-      setBannerOk("");
-      setBannerError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleExtractMemoryDrafts = async () => {
     if (!client || !selectedTaskId) return;
     try {
@@ -759,99 +656,6 @@ export default function App() {
       setBannerError("");
       setBannerOk("已确认写入统一记忆网关。");
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const updatePlanNode = (index: number, patch: Partial<PlanNode>) => {
-    setEditablePlan((prev) => {
-      if (!prev) return prev;
-      const nextNodes = prev.nodes.map((node, i) => (i === index ? { ...node, ...patch } : node));
-      return { ...prev, nodes: nextNodes };
-    });
-  };
-
-  const addPlanNode = () => {
-    setEditablePlan((prev) => {
-      if (!prev) return prev;
-      const idx = prev.nodes.length + 1;
-      return {
-        ...prev,
-        nodes: [
-          ...prev.nodes,
-          {
-            id: `step_${idx}`,
-            role: "Research",
-            depends_on: prev.nodes.length > 0 ? [prev.nodes[prev.nodes.length - 1].id] : [],
-            input: "findings",
-            artifact: `artifact_${idx}`,
-            acceptance: "完成本步骤分析或验证",
-            target_files: [],
-          },
-        ],
-      };
-    });
-  };
-
-  const removePlanNode = (index: number) => {
-    setEditablePlan((prev) => {
-      if (!prev) return prev;
-      return { ...prev, nodes: prev.nodes.filter((_, i) => i !== index) };
-    });
-  };
-
-  const handleCreateTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client || !selectedProjectId || !taskTitle.trim() || !taskGoal.trim()) return;
-    try {
-      const body: Record<string, unknown> = {
-        project_id: selectedProjectId,
-        submission_key: `ui-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-        title: taskTitle.trim(),
-        goal: taskGoal.trim(),
-      };
-      if (taskTemplate === "multi_step") {
-        if (!editablePlan) {
-          setBannerError("请先点击“生成可编辑计划”或选用上方编排预设，确认后再提交");
-          return;
-        }
-        const validated = await client.validatePlan(editablePlan);
-        setEditablePlan(validated.plan);
-        body.custom_plan = {
-          project_id: validated.plan.project_id,
-          template: "multi_step",
-          target_files: validated.plan.target_files,
-          require_failing_baseline: requireFailingBaseline,
-          nodes: validated.plan.nodes,
-        };
-      } else if (taskTemplate === "csv_blank_line") {
-        body.plan_parameters = {
-          project_id: selectedProjectId,
-          template: "csv_blank_line",
-          source_file: "csv_import.py",
-          test: "unittest",
-        };
-      } else if (taskTemplate === "repo_change") {
-        const targets = targetFilesInput.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
-        body.plan_parameters = {
-          project_id: selectedProjectId,
-          template: "repo_change",
-          target_files: targets,
-          require_failing_baseline: requireFailingBaseline,
-        };
-      }
-      const created = await client.submitTask(body);
-      setSelectedTaskId(created.id);
-      if (taskTemplate === "multi_step") {
-        setEditablePlan(null);
-        setPlanRecalledMemories([]);
-        setPlanGuardHints([]);
-      }
-      setBannerError("");
-      setBannerOk(`任务 ${created.title} 已提交（${created.id.slice(0, 12)}）。`);
-      await refreshAll();
-    } catch (err) {
-      setBannerOk("");
       setBannerError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -969,105 +773,113 @@ export default function App() {
         </div>
       </header>
 
-      <div className="workspace-body">
-        <aside className="jobs-rail" aria-label="实时任务侧边栏">
-          <div className="rail-header">
-            <h2>Live Jobs Rail</h2>
-            <span className={`exit-pill exit-${globalAggregateExit}`}>
-              exit {globalAggregateExit}
-            </span>
-          </div>
-          <div className="rail-summary">
-            <div className="rail-metric">
-              <div className="num">{activeTaskCount}</div>
-              <div className="lbl">运行中</div>
+      <div className={`workspace-body ${tab === "tasks" ? "full-width" : ""}`}>
+        {tab !== "tasks" && (
+          <aside className="jobs-rail" aria-label="实时任务侧边栏">
+            <div className="rail-header">
+              <h2>Live Jobs Rail</h2>
+              <span className={`exit-pill exit-${globalAggregateExit}`}>
+                exit {globalAggregateExit}
+              </span>
             </div>
-            <div className="rail-metric">
-              <div className="num">{attentionTaskCount}</div>
-              <div className="lbl">需关注</div>
+            <div className="rail-summary">
+              <div className="rail-metric">
+                <div className="num">{activeTaskCount}</div>
+                <div className="lbl">运行中</div>
+              </div>
+              <div className="rail-metric">
+                <div className="num">{attentionTaskCount}</div>
+                <div className="lbl">需关注</div>
+              </div>
+              <div className="rail-metric">
+                <div className="num">{pendingApprovals}</div>
+                <div className="lbl">待审批</div>
+              </div>
             </div>
-            <div className="rail-metric">
-              <div className="num">{pendingApprovals}</div>
-              <div className="lbl">待审批</div>
+            <div className="sub-tabs" style={{ width: "100%", justifyContent: "space-between" }}>
+              <button
+                className={`sub-tab ${railFilter === "all" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                onClick={() => setRailFilter("all")}
+              >
+                全部
+              </button>
+              <button
+                className={`sub-tab ${railFilter === "active" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                onClick={() => setRailFilter("active")}
+              >
+                活跃
+              </button>
+              <button
+                className={`sub-tab ${railFilter === "attention" ? "active" : ""}`}
+                style={{ flex: 1 }}
+                onClick={() => setRailFilter("attention")}
+              >
+                需关注
+              </button>
             </div>
-          </div>
-          <div className="sub-tabs" style={{ width: "100%", justifyContent: "space-between" }}>
-            <button
-              className={`sub-tab ${railFilter === "all" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => setRailFilter("all")}
-            >
-              全部
-            </button>
-            <button
-              className={`sub-tab ${railFilter === "active" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => setRailFilter("active")}
-            >
-              活跃
-            </button>
-            <button
-              className={`sub-tab ${railFilter === "attention" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => setRailFilter("attention")}
-            >
-              需关注
-            </button>
-          </div>
-          {railTasks.length === 0 ? (
-            <p className="muted" style={{ margin: "6px 2px" }}>当前筛选条件下无任务。</p>
-          ) : (
-            railTasks.slice(0, 30).map((t) => {
-              const code = taskExitCode(t.status);
-              const pendingApp = approvals.find((a) => a.task_id === t.id && a.decision === null);
-              return (
-                <div
-                  key={t.id}
-                  className={`rail-item ${t.id === selectedTaskId ? "selected" : ""}`}
-                  onClick={() => {
-                    setSelectedTaskId(t.id);
-                    setTab("tasks");
-                  }}
-                >
-                  <div className="row" style={{ justifyContent: "space-between", flexWrap: "nowrap" }}>
-                    <div className="row" style={{ gap: 6, flexWrap: "nowrap", minWidth: 0 }}>
-                      <span className={`pulse-dot ${dotClassForStatus(t.status)}`} />
-                      <strong
-                        style={{
-                          fontSize: 12,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {t.title}
-                      </strong>
+            {railTasks.length === 0 ? (
+              <p className="muted" style={{ margin: "6px 2px" }}>当前筛选条件下无任务。</p>
+            ) : (
+              railTasks.slice(0, 30).map((t) => {
+                const code = taskExitCode(t.status);
+                const pendingApp = approvals.find((a) => a.task_id === t.id && a.decision === null);
+                return (
+                  <div
+                    key={t.id}
+                    className={`rail-item ${t.id === selectedTaskId ? "selected" : ""}`}
+                    onClick={() => {
+                      setSelectedTaskId(t.id);
+                      setSelectedNodeId("");
+                      setTab("tasks");
+                    }}
+                  >
+                    <div className="row" style={{ justifyContent: "space-between", flexWrap: "nowrap" }}>
+                      <div className="row" style={{ gap: 6, flexWrap: "nowrap", minWidth: 0 }}>
+                        <span className={`pulse-dot ${dotClassForStatus(t.status)}`} />
+                        <strong
+                          style={{
+                            fontSize: 12,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {t.title}
+                        </strong>
+                      </div>
+                      <span className={`exit-pill exit-${code}`}>exit {code}</span>
                     </div>
-                    <span className={`exit-pill exit-${code}`}>exit {code}</span>
-                  </div>
-                  <div className="row" style={{ justifyContent: "space-between", marginTop: 4 }}>
-                    <span className="muted mono" style={{ fontSize: 11 }}>
-                      {t.status} · cp={t.checkpoint}
-                    </span>
-                    {pendingApp && (
-                      <button
-                        type="button"
-                        className="btn sm ok"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedApprovalId(pendingApp.id);
-                          setTab("approvals");
-                        }}
-                      >
-                        去审批
-                      </button>
+                    <div className="row" style={{ justifyContent: "space-between", marginTop: 4 }}>
+                      <span className="muted mono" style={{ fontSize: 11 }}>
+                        {t.current_stage || t.status} · {formatDuration(t.elapsed_seconds)}
+                      </span>
+                      {pendingApp && (
+                        <button
+                          type="button"
+                          className="btn sm ok"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedApprovalId(pendingApp.id);
+                            setTab("approvals");
+                          }}
+                        >
+                          去审批
+                        </button>
+                      )}
+                    </div>
+                    {t.waiting_reason && (
+                      <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                        {t.waiting_reason}
+                      </div>
                     )}
                   </div>
-                </div>
-              );
-            })
-          )}
-        </aside>
+                );
+              })
+            )}
+          </aside>
+        )}
 
         <main className="main-grid">
           {bannerError && <div className="error-banner">{bannerError}</div>}
@@ -1260,360 +1072,138 @@ export default function App() {
             </div>
           )}
 
-          {tab === "tasks" && (
-            <>
-              <div className="stats-row">
-                <div className="stat-box">
-                  <div className="label">总任务数</div>
-                  <div className="value">{tasks.length}</div>
+          {tab === "tasks" && (() => {
+            const attentionQueue = visibleTasks
+              .filter((t) => Boolean(t.needs_attention) || ["WAITING_APPROVAL", "BLOCKED", "FAILED"].includes(t.status))
+              .sort((a, b) => (a.status === "WAITING_APPROVAL" ? -1 : b.status === "WAITING_APPROVAL" ? 1 : 0));
+            const attentionSet = new Set(attentionQueue.map((t) => t.id));
+            const projectGroupMap = new Map<string, TaskRecord[]>();
+            for (const t of visibleTasks) {
+              if (attentionSet.has(t.id)) continue;
+              const list = projectGroupMap.get(t.project_id) ?? [];
+              list.push(t);
+              projectGroupMap.set(t.project_id, list);
+            }
+            const projectGroups = Array.from(projectGroupMap.entries()).map(([pid, list]) => ({
+              projectId: pid,
+              projectName: projects.find((p) => p.id === pid)?.name || pid.slice(0, 8),
+              tasks: list,
+            }));
+            const renderQueueRow = (t: TaskRecord) => {
+              const code = taskExitCode(t.status);
+              return (
+                <div
+                  key={t.id}
+                  className={`rail-item ${t.id === selectedTaskId ? "selected" : ""}`}
+                  onClick={() => {
+                    setSelectedTaskId(t.id);
+                    setSelectedNodeId("");
+                  }}
+                >
+                  <div className="row" style={{ justifyContent: "space-between", flexWrap: "nowrap" }}>
+                    <div className="row" style={{ gap: 6, flexWrap: "nowrap", minWidth: 0 }}>
+                      <span className={`pulse-dot ${dotClassForStatus(t.status)}`} />
+                      <strong
+                        style={{
+                          fontSize: 12,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {t.title}
+                      </strong>
+                    </div>
+                    <span className={`exit-pill exit-${code}`}>exit {code}</span>
+                  </div>
+                  <div className="row" style={{ justifyContent: "space-between", marginTop: 4 }}>
+                    <span className="muted mono" style={{ fontSize: 11 }}>
+                      {t.current_stage || t.status}
+                    </span>
+                    <span className="muted mono" style={{ fontSize: 11 }}>
+                      {formatDuration(t.elapsed_seconds)}
+                    </span>
+                  </div>
+                  {t.waiting_reason && (
+                    <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                      {t.waiting_reason}
+                    </div>
+                  )}
                 </div>
-                <div className="stat-box">
-                  <div className="label">运行中</div>
-                  <div className="value">{activeTaskCount}</div>
-                </div>
-                <div className="stat-box">
-                  <div className="label">待审批</div>
-                  <div className="value">{tasks.filter((t) => t.status === "WAITING_APPROVAL").length}</div>
-                </div>
-                <div className="stat-box">
-                  <div className="label">已完成</div>
-                  <div className="value">{tasks.filter((t) => t.status === "SUCCEEDED").length}</div>
-                </div>
-                <div className="stat-box">
-                  <div className="label">阻塞/失败</div>
-                  <div className="value">
-                    {tasks.filter((t) => ["BLOCKED", "FAILED"].includes(t.status)).length}
+              );
+            };
+            const summaryHasCoding = (taskSummary?.plan?.nodes ?? []).some((n) => n.role === "Coding")
+              || (taskSummary?.nodes ?? []).some((n) => n.role.toLowerCase() === "coding");
+            const latestDelivery = taskSummary?.deliveries && taskSummary.deliveries.length > 0
+              ? taskSummary.deliveries[taskSummary.deliveries.length - 1]
+              : null;
+            const graphItems = buildGraphItemsFromTask(
+              taskSummary?.status ?? selectedTask?.status ?? "",
+              taskSummary?.nodes,
+              taskSummary?.plan?.nodes,
+              summaryHasCoding,
+              latestDelivery?.decision,
+              latestDelivery?.receipt,
+            );
+            return (
+              <>
+                <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
+                  <div className="row" style={{ gap: 10 }}>
+                    <span className="badge">总任务 {tasks.length}</span>
+                    <span className="badge RUNNING">运行中 {activeTaskCount}</span>
+                    <span className="badge WAITING_APPROVAL">
+                      待审批 {tasks.filter((t) => t.status === "WAITING_APPROVAL").length}
+                    </span>
+                    <span className="badge BLOCKED">
+                      阻塞/失败 {tasks.filter((t) => ["BLOCKED", "FAILED"].includes(t.status)).length}
+                    </span>
+                  </div>
+                  <div className="row">
+                    {(!selectedProjectId || configMissing || !projectConfig) && (
+                      <button className="btn sm" type="button" onClick={() => setTab("settings")}>
+                        先在参数设置配置项目
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`btn ${composerOpen ? "" : "primary"}`}
+                      disabled={!selectedProjectId}
+                      onClick={() => setComposerOpen((v) => !v)}
+                    >
+                      {composerOpen ? "收起新建面板" : "+ 新建编排任务"}
+                    </button>
                   </div>
                 </div>
-              </div>
 
-              <div className="split">
-                <div>
-                  <section className="card">
-                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                      <h2 style={{ margin: 0 }}>
-                        当前项目配置摘要{selectedProject ? `：${selectedProject.name}` : ""}
-                      </h2>
-                      <button className="btn sm" type="button" onClick={() => setTab("settings")}>
-                        前往参数设置
-                      </button>
-                    </div>
-                    {!selectedProjectId ? (
-                      <p className="muted" style={{ margin: 0 }}>
-                        尚未选择项目，请先在“参数设置”中登记本地 Git 项目。
-                      </p>
-                    ) : configMissing || !projectConfig ? (
-                      <p className="muted" style={{ margin: 0 }}>
-                        当前项目尚未配置基线与回归命令，点击右上角“前往参数设置”完成配置后即可使用多步骤与通用仓库模板。
-                      </p>
-                    ) : (
-                      <div className="muted mono" style={{ lineHeight: 1.7 }}>
-                        <div>
-                          基线={projectConfig.base_ref} · 引擎偏好 Coding=
-                          {projectConfig.coding_engine || "默认路由"} / Review=
-                          {projectConfig.review_engine || "默认路由"}
-                        </div>
-                        <div>
-                          测试={projectConfig.test_command.join(" ")} · 授权路径={projectConfig.allowed_paths.length} 个
-                        </div>
-                      </div>
-                    )}
-                  </section>
+                <PlanComposerDrawer
+                  open={composerOpen}
+                  onClose={() => setComposerOpen(false)}
+                  client={client}
+                  projectId={selectedProjectId}
+                  projectName={selectedProject?.name ?? ""}
+                  projectConfig={projectConfig}
+                  codingEngines={codingEngines}
+                  reviewEngines={reviewEngines}
+                  modelConfigured={Boolean(capabilities?.model_configured)}
+                  defaultRequireFailingBaseline={defaultRequireFailingBaseline}
+                  defaultUseModelPlan={defaultUseModelPlan}
+                  onCreated={async (created) => {
+                    setSelectedTaskId(created.id);
+                    setSelectedNodeId("");
+                    setBannerError("");
+                    setBannerOk(`任务 ${created.title} 已提交（${created.id.slice(0, 12)}）。`);
+                    await refreshAll();
+                  }}
+                />
 
-                  <section className="card">
-                    <h2>创建任务与多 Agent 编排</h2>
-                    <div className="muted" style={{ marginBottom: 6 }}>
-                      Model × Harness 快速预设（点击生成对应拓扑与引擎画像）：
-                    </div>
-                    <div className="preset-grid">
-                      <button
-                        type="button"
-                        className="preset-btn"
-                        disabled={!presetAvailable("codex_claude")}
-                        onClick={() => void applyOrchestrationPreset("codex_claude")}
-                      >
-                        <div className="title">Codex 编码 + Claude 审查</div>
-                        <div className="desc">标准异构交叉验证组合</div>
-                      </button>
-                      <button
-                        type="button"
-                        className="preset-btn"
-                        disabled={!presetAvailable("claude_codex")}
-                        onClick={() => void applyOrchestrationPreset("claude_codex")}
-                      >
-                        <div className="title">Claude 实现 + Codex 审查</div>
-                        <div className="desc">需要服务端支持 Codex CLI 审查</div>
-                      </button>
-                      <button
-                        type="button"
-                        className="preset-btn"
-                        disabled={!presetAvailable("deep_debug")}
-                        onClick={() => void applyOrchestrationPreset("deep_debug")}
-                      >
-                        <div className="title">深度排错 (High Effort)</div>
-                        <div className="desc">Codex 高强度 + 要求失败基线</div>
-                      </button>
-                      <button
-                        type="button"
-                        className="preset-btn"
-                        disabled={!presetAvailable("parallel_merge")}
-                        onClick={() => void applyOrchestrationPreset("parallel_merge")}
-                      >
-                        <div className="title">并行双模块 + 宿主汇聚</div>
-                        <div className="desc">双 Codex Coding 并发，Claude 审查汇聚结果</div>
-                      </button>
-                    </div>
-
-                    <form onSubmit={handleCreateTask}>
-                      <div className="field">
-                        <label>任务标题</label>
-                        <input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} />
-                      </div>
-                      <div className="field">
-                        <label>任务目标</label>
-                        <textarea rows={2} value={taskGoal} onChange={(e) => setTaskGoal(e.target.value)} />
-                      </div>
-                      <div className="row" style={{ marginBottom: 8 }}>
-                        <select
-                          aria-label="任务模板"
-                          value={taskTemplate}
-                          onChange={(e) => {
-                            setTaskTemplate(e.target.value as "multi_step" | "repo_change" | "csv_blank_line" | "none");
-                            setEditablePlan(null);
-                          }}
-                          style={{ width: 215 }}
-                        >
-                          <option value="multi_step">多步骤 DAG 计划 (V1.2+)</option>
-                          <option value="repo_change">通用本地仓库开发 (repo_change)</option>
-                          <option value="csv_blank_line">CSV 验收模板 (csv_blank_line)</option>
-                          <option value="none">轻量模拟步骤</option>
-                        </select>
-                        {(taskTemplate === "repo_change" || taskTemplate === "multi_step") && (
-                          <input
-                            placeholder="目标修改文件（逗号分隔，留空则自动匹配白名单）"
-                            value={targetFilesInput}
-                            onChange={(e) => setTargetFilesInput(e.target.value)}
-                            style={{ flex: 1 }}
-                          />
-                        )}
-                      </div>
-
-                      <div className="row" style={{ marginBottom: 10, justifyContent: "space-between" }}>
-                        <div className="row">
-                          {(taskTemplate === "multi_step" || taskTemplate === "repo_change") && (
-                            <label className="check-row">
-                              <input
-                                type="checkbox"
-                                checked={requireFailingBaseline}
-                                onChange={(e) => setRequireFailingBaseline(e.target.checked)}
-                              />
-                              要求基线测试先失败
-                            </label>
-                          )}
-                          {taskTemplate === "multi_step" && (
-                            <label
-                              className="check-row"
-                              title={capabilities?.model_configured ? "调用 Main Responses API 生成初始计划" : "未配置宿主 Responses 模型"}
-                            >
-                              <input
-                                type="checkbox"
-                                disabled={!capabilities?.model_configured}
-                                checked={Boolean(capabilities?.model_configured) && useModelForPlan}
-                                onChange={(e) => setUseModelForPlan(e.target.checked)}
-                              />
-                              由模型生成计划
-                            </label>
-                          )}
-                        </div>
-                        <div className="row">
-                          {taskTemplate === "multi_step" && (
-                            <button
-                              className="btn"
-                              type="button"
-                              disabled={!selectedProjectId}
-                              onClick={() => void handleGeneratePlan()}
-                            >
-                              生成可编辑计划
-                            </button>
-                          )}
-                          <button className="btn primary" type="submit" disabled={!selectedProjectId}>
-                            {taskTemplate === "multi_step" ? "确认并按依赖执行" : "提交任务"}
-                          </button>
-                        </div>
-                      </div>
-
-                      {taskTemplate === "multi_step" && editablePlan && (
-                        <div className="card" style={{ marginTop: 10, background: "var(--panel-alt)" }}>
-                          {(planRecalledMemories.length > 0 || planGuardHints.length > 0) && (
-                            <div className="list-item" style={{ cursor: "default", marginBottom: 10 }}>
-                              {planRecalledMemories.length > 0 && (
-                                <div style={{ marginBottom: planGuardHints.length > 0 ? 6 : 0 }}>
-                                  <strong>自动唤起项目经验（V1.3）：</strong>
-                                  {planRecalledMemories.map((mem) => (
-                                    <div key={mem.id} className="muted" style={{ marginTop: 2 }}>
-                                      · {mem.title} (v{mem.version}, source={mem.source})：{mem.content}
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                              {planGuardHints.length > 0 && (
-                                <div>
-                                  <strong>命中宿主规则提示：</strong>
-                                  {planGuardHints.map((hint) => (
-                                    <div key={hint.memory_id} className="muted" style={{ marginTop: 2 }}>
-                                      · {hint.title}：{hint.message}
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                          <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-                            <strong>可编辑多步骤计划（共 {editablePlan.nodes.length} 步）</strong>
-                            <button className="btn sm" type="button" onClick={addPlanNode}>
-                              + 添加步骤
-                            </button>
-                          </div>
-                          {editablePlan.nodes.map((node, idx) => (
-                            <div key={idx} className="list-item" style={{ cursor: "default", marginBottom: 8 }}>
-                              <div className="row" style={{ marginBottom: 6 }}>
-                                <input
-                                  value={node.id}
-                                  onChange={(e) => updatePlanNode(idx, { id: e.target.value })}
-                                  placeholder="节点 ID"
-                                  style={{ width: 145 }}
-                                />
-                                <select
-                                  value={node.role}
-                                  onChange={(e) =>
-                                    updatePlanNode(idx, {
-                                      role: e.target.value as PlanNode["role"],
-                                      merge_candidates: undefined,
-                                    })
-                                  }
-                                  style={{ width: 105 }}
-                                >
-                                  <option value="Research">Research</option>
-                                  <option value="Coding">Coding</option>
-                                  <option value="Review">Review</option>
-                                </select>
-                                <input
-                                  value={node.depends_on.join(", ")}
-                                  onChange={(e) =>
-                                    updatePlanNode(idx, {
-                                      depends_on: e.target.value
-                                        .split(",")
-                                        .map((s) => s.trim())
-                                        .filter(Boolean),
-                                    })
-                                  }
-                                  placeholder="依赖节点 ID（逗号分隔）"
-                                  style={{ flex: 1 }}
-                                />
-                                <button className="btn danger sm" type="button" onClick={() => removePlanNode(idx)}>
-                                  删除
-                                </button>
-                              </div>
-                              <div className="row" style={{ marginBottom: 6 }}>
-                                <select
-                                  aria-label="节点引擎"
-                                  disabled={node.merge_candidates || node.role === "Research"}
-                                  value={node.preferred_engine || ""}
-                                  onChange={(e) =>
-                                    updatePlanNode(idx, {
-                                      preferred_engine: e.target.value ? e.target.value : undefined,
-                                    })
-                                  }
-                                  style={{ width: 140 }}
-                                >
-                                  <option value="">默认路由</option>
-                                  {(node.role === "Coding" ? codingEngines : node.role === "Review" ? reviewEngines : []).map((eng) => (
-                                    <option key={eng} value={eng}>
-                                      {eng}
-                                    </option>
-                                  ))}
-                                </select>
-                                <select
-                                  aria-label="推理强度提示（仅 Coding）"
-                                  disabled={node.role !== "Coding" || node.merge_candidates}
-                                  title="仅作为 Coding 提示，不改变模型的推理参数"
-                                  value={node.effort || ""}
-                                  onChange={(e) =>
-                                    updatePlanNode(idx, {
-                                      effort: e.target.value
-                                        ? (e.target.value as "low" | "medium" | "high")
-                                        : undefined,
-                                    })
-                                  }
-                                  style={{ width: 120 }}
-                                >
-                                  <option value="">默认提示</option>
-                                  <option value="low">low</option>
-                                  <option value="medium">medium</option>
-                                  <option value="high">high</option>
-                                </select>
-                                <input
-                                  value={node.acceptance}
-                                  onChange={(e) => updatePlanNode(idx, { acceptance: e.target.value })}
-                                  placeholder="验收标准"
-                                  style={{ flex: 1 }}
-                                />
-                              </div>
-                              {node.role === "Coding" && (
-                                <div className="row">
-                                  <label className="check-row">
-                                    <input
-                                      type="checkbox"
-                                      checked={node.merge_candidates ?? false}
-                                      onChange={(e) =>
-                                        updatePlanNode(
-                                          idx,
-                                          e.target.checked
-                                            ? {
-                                                merge_candidates: true,
-                                                target_files: [],
-                                                preferred_engine: undefined,
-                                                effort: undefined,
-                                              }
-                                            : { merge_candidates: undefined },
-                                        )
-                                      }
-                                    />
-                                    汇聚上游 Coding 候选
-                                  </label>
-                                  {!node.merge_candidates && (
-                                    <input
-                                      key={node.id + (node.target_files || []).join(",")}
-                                      aria-label="节点目标文件"
-                                      placeholder="节点目标文件（逗号分隔）"
-                                      defaultValue={(node.target_files || []).join(", ")}
-                                      style={{ flex: 1 }}
-                                      onBlur={(e) =>
-                                        updatePlanNode(idx, {
-                                          target_files: e.target.value
-                                            .split(",")
-                                            .map((path) => path.trim())
-                                            .filter(Boolean),
-                                        })
-                                      }
-                                    />
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </form>
-                  </section>
-
-                  <section className="card">
+                <div className="task-center-grid">
+                  <aside className="card task-queue-pane" aria-label="任务队列">
                     <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
                       <h2 style={{ margin: 0 }}>任务队列</h2>
                       <select
                         aria-label="按项目筛选任务"
                         value={taskProjectId}
-                        style={{ width: 165 }}
+                        style={{ width: 135 }}
                         onChange={(e) => {
                           setProjectTasks([]);
                           setTaskProjectId(e.target.value);
@@ -1628,157 +1218,178 @@ export default function App() {
                       </select>
                     </div>
                     {visibleTasks.length === 0 ? (
-                      <p className="muted">暂无任务。</p>
+                      <p className="muted">暂无任务，点击右上角“+ 新建编排任务”发起。</p>
                     ) : (
-                      visibleTasks.map((t) => {
-                        const code = taskExitCode(t.status);
-                        return (
-                          <div
-                            key={t.id}
-                            className={`list-item ${t.id === selectedTaskId ? "selected" : ""}`}
-                            onClick={() => setSelectedTaskId(t.id)}
-                          >
-                            <div className="row" style={{ justifyContent: "space-between" }}>
-                              <strong>{t.title}</strong>
-                              <div className="row" style={{ gap: 6 }}>
-                                <span className={`exit-pill exit-${code}`}>exit {code}</span>
-                                <span className={`badge ${t.status}`}>{t.status}</span>
-                              </div>
+                      <div className="queue-scroll">
+                        {attentionQueue.length > 0 && (
+                          <div className="queue-group">
+                            <div className="queue-group-title attention">
+                              待我处理 ({attentionQueue.length})
                             </div>
-                            <div className="muted" style={{ marginTop: 4 }}>
-                              ID: {t.id.slice(0, 12)} · checkpoint={t.checkpoint} · v{t.version}
-                              {t.blocked_reason ? ` · 阻塞: ${t.blocked_reason}` : ""}
+                            <div className="queue-group-list">
+                              {attentionQueue.map(renderQueueRow)}
                             </div>
                           </div>
-                        );
-                      })
+                        )}
+                        {projectGroups.map((group) => (
+                          <div key={group.projectId} className="queue-group">
+                            <div className="queue-group-title">
+                              {group.projectName} ({group.tasks.length})
+                            </div>
+                            <div className="queue-group-list">
+                              {group.tasks.map(renderQueueRow)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     )}
-                  </section>
-                </div>
+                  </aside>
 
-                <section className="card">
-                  <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                    <h2 style={{ margin: 0 }}>执行视图与 DAG 管线</h2>
-                    <div className="row" style={{ gap: 6 }}>
-                      <div className="sub-tabs" role="tablist" aria-label="详情视图模式">
-                        <button
-                          type="button"
-                          className={`sub-tab ${detailView === "observe" ? "active" : ""}`}
-                          onClick={() => setDetailView("observe")}
-                        >
-                          Observe 摘要
-                        </button>
-                        <button
-                          type="button"
-                          className={`sub-tab ${detailView === "sse" ? "active" : ""}`}
-                          onClick={() => setDetailView("sse")}
-                        >
-                          SSE 事件流
-                        </button>
-                        <button
-                          type="button"
-                          className={`sub-tab ${detailView === "summary" ? "active" : ""}`}
-                          onClick={() => setDetailView("summary")}
-                        >
-                          任务报告
-                        </button>
-                      </div>
-                      <span className="badge">SSE: {sseStatus}</span>
-                    </div>
-                  </div>
-                  {selectedTask ? (
-                    <>
-                      <div className="row" style={{ marginBottom: 12, justifyContent: "space-between" }}>
-                        <div className="row" style={{ gap: 6 }}>
-                          <span className={`badge ${selectedTask.status}`}>{selectedTask.status}</span>
-                          <span className={`exit-pill exit-${taskExitCode(selectedTask.status)}`}>
-                            exit {taskExitCode(selectedTask.status)}
-                          </span>
-                        </div>
-                        <div className="row">
-                          <button
-                            className="btn sm"
-                            onClick={async () => {
-                              if (!client) return;
-                              await client.controlTask(selectedTask.id, "pause");
-                              await refreshAll();
-                            }}
-                          >
-                            暂停
-                          </button>
-                          <button
-                            className="btn sm"
-                            onClick={async () => {
-                              if (!client) return;
-                              await client.controlTask(selectedTask.id, "resume");
-                              await refreshAll();
-                            }}
-                          >
-                            继续
-                          </button>
-                          <button
-                            className="btn danger sm"
-                            onClick={async () => {
-                              if (!client) return;
-                              await client.controlTask(selectedTask.id, "cancel");
-                              await refreshAll();
-                            }}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      </div>
-
-                      {detailView !== "sse" && detailError && <div className="error-banner">{detailError}</div>}
-
-                      {nodesInView && nodesInView.length > 0 && (
-                        <div className="dag-pipeline" aria-label="DAG 节点状态">
-                          {nodesInView.map((node) => (
-                            <div key={node.node_id} className={`dag-node-card ${node.status}`}>
-                              <div className="row" style={{ justifyContent: "space-between" }}>
-                                <strong className="mono" style={{ fontSize: 12 }}>
-                                  #{node.position + 1} {node.node_id}
-                                </strong>
-                                <span className={`badge ${node.status}`}>{node.status}</span>
-                              </div>
-                              <div className="muted" style={{ marginTop: 4 }}>
-                                角色={node.role}
-                                {node.attempt_id ? ` · attempt=${node.attempt_id.slice(0, 8)}` : ""}
-                              </div>
-                              {node.artifact_attempt_id && (
-                                <div className="muted mono" style={{ fontSize: 11 }}>
-                                  artifact={node.artifact_attempt_id.slice(0, 8)}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {detailView === "observe" && (
-                        <div className="card" style={{ marginBottom: 12, background: "var(--panel-alt)" }}>
-                          <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-                            <div className="row" style={{ gap: 6 }}>
-                              <strong>有界观察快照</strong>
-                              {taskObserve && (
-                                <span className={`badge ${taskObserve.truncated ? "BLOCKED" : "SUCCEEDED"}`}>
-                                  {taskObserve.truncated ? "已截断" : "完整"} · {utf8ByteLength(taskObserve)} B
-                                </span>
-                              )}
-                            </div>
-                            <div className="sub-tabs" aria-label="Observe 字节预算">
-                              {[512, 2048, 8192, 32768].map((bytes) => (
-                                <button
-                                  key={bytes}
-                                  type="button"
-                                  className={`sub-tab ${observeViewBytes === bytes ? "active" : ""}`}
-                                  onClick={() => setObserveViewBytes(bytes)}
-                                >
-                                  {bytes >= 1024 ? `${bytes / 1024}KB` : `${bytes}B`}
-                                </button>
-                              ))}
-                            </div>
+                  <section className="card task-graph-pane" aria-label="编排图工作区">
+                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
+                      <div>
+                        <h2 style={{ margin: 0 }}>
+                          {selectedTask ? selectedTask.title : "编排拓扑与执行流"}
+                        </h2>
+                        {selectedTask && (
+                          <div className="muted mono" style={{ marginTop: 2 }}>
+                            {selectedTask.current_stage || selectedTask.status} · 耗时{" "}
+                            {formatDuration(taskSummary?.elapsed_seconds ?? selectedTask.elapsed_seconds)} · SSE:{" "}
+                            {sseStatus}
                           </div>
+                        )}
+                      </div>
+                      <div className="row" style={{ gap: 6 }}>
+                        <div className="sub-tabs" role="tablist" aria-label="详情视图模式">
+                          <button
+                            type="button"
+                            className={`sub-tab ${detailView === "graph" ? "active" : ""}`}
+                            onClick={() => setDetailView("graph")}
+                          >
+                            编排图
+                          </button>
+                          <button
+                            type="button"
+                            className={`sub-tab ${detailView === "observe" ? "active" : ""}`}
+                            onClick={() => setDetailView("observe")}
+                          >
+                            Observe
+                          </button>
+                          <button
+                            type="button"
+                            className={`sub-tab ${detailView === "sse" ? "active" : ""}`}
+                            onClick={() => setDetailView("sse")}
+                          >
+                            事件流
+                          </button>
+                          <button
+                            type="button"
+                            className={`sub-tab ${detailView === "summary" ? "active" : ""}`}
+                            onClick={() => setDetailView("summary")}
+                          >
+                            报告
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {selectedTask ? (
+                      <>
+                        <div className="row" style={{ marginBottom: 10, justifyContent: "space-between" }}>
+                          <div className="row" style={{ gap: 6 }}>
+                            <span className={`badge ${selectedTask.status}`}>{selectedTask.status}</span>
+                            <span className={`exit-pill exit-${taskExitCode(selectedTask.status)}`}>
+                              exit {taskExitCode(selectedTask.status)}
+                            </span>
+                            {selectedTask.waiting_reason && (
+                              <span className="muted">{selectedTask.waiting_reason}</span>
+                            )}
+                          </div>
+                          <div className="row">
+                            <button
+                              className="btn sm"
+                              onClick={async () => {
+                                if (!client) return;
+                                await client.controlTask(selectedTask.id, "pause");
+                                await refreshAll();
+                              }}
+                            >
+                              暂停
+                            </button>
+                            <button
+                              className="btn sm"
+                              onClick={async () => {
+                                if (!client) return;
+                                await client.controlTask(selectedTask.id, "resume");
+                                await refreshAll();
+                              }}
+                            >
+                              继续
+                            </button>
+                            <button
+                              className="btn danger sm"
+                              onClick={async () => {
+                                if (!client) return;
+                                await client.controlTask(selectedTask.id, "cancel");
+                                await refreshAll();
+                              }}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+
+                        {detailView !== "sse" && detailError && <div className="error-banner">{detailError}</div>}
+
+                        {selectedTask.blocked_reason && (
+                          <div className="error-banner" style={{ marginBottom: 10 }}>
+                            阻塞原因：{selectedTask.blocked_reason}
+                          </div>
+                        )}
+
+                        {taskSummary?.latest_revision && selectedTask.status !== "SUCCEEDED" && (
+                          <div className="warn-banner" style={{ marginBottom: 10 }}>
+                            <strong>退回续作（第 {taskSummary.review_round} 轮）：</strong>
+                            {taskSummary.latest_revision.reason}
+                          </div>
+                        )}
+
+                        {detailView === "graph" && (
+                          taskSummary ? (
+                            <OrchestrationGraph
+                              items={graphItems}
+                              selectedNodeId={selectedNodeId}
+                              onSelectNode={setSelectedNodeId}
+                            />
+                          ) : (
+                            <p className="muted">正在加载编排图与节点执行状态…</p>
+                          )
+                        )}
+
+                        {detailView === "observe" && (
+                          <div className="card" style={{ marginBottom: 12, background: "var(--panel-alt)" }}>
+                            <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                              <div className="row" style={{ gap: 6 }}>
+                                <strong>有界观察快照</strong>
+                                {taskObserve && (
+                                  <span className={`badge ${taskObserve.truncated ? "BLOCKED" : "SUCCEEDED"}`}>
+                                    {taskObserve.truncated ? "已截断" : "完整"} · {utf8ByteLength(taskObserve)} B
+                                  </span>
+                                )}
+                              </div>
+                              <div className="sub-tabs" aria-label="Observe 字节预算">
+                                {[512, 2048, 8192, 32768].map((bytes) => (
+                                  <button
+                                    key={bytes}
+                                    type="button"
+                                    className={`sub-tab ${observeViewBytes === bytes ? "active" : ""}`}
+                                    onClick={() => setObserveViewBytes(bytes)}
+                                  >
+                                    {bytes >= 1024 ? `${bytes / 1024}KB` : `${bytes}B`}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
                           {taskObserve ? (
                             <>
                               {taskObserve.progress && (
@@ -1994,12 +1605,31 @@ export default function App() {
                       )}
                     </>
                   ) : (
-                    <p className="muted">选择左侧实时侧边栏或队列中的任务查看 DAG 管线与 Observe 摘要。</p>
+                    <p className="muted">选择左侧任务查看编排图、Observe 摘要与节点详情。</p>
                   )}
-                </section>
-              </div>
-            </>
-          )}
+                  </section>
+
+                  <NodeDetailPanel
+                    key={`${selectedTaskId}:${selectedNodeId}`}
+                    client={client}
+                    taskSummary={taskSummary}
+                    selectedNodeId={selectedNodeId}
+                    taskEvents={taskEvents}
+                    approvalDetails={taskApprovalDetails?.id === currentTaskApprovalId ? taskApprovalDetails : null}
+                    approvalError={taskApprovalError}
+                    onLoadApproval={(id) => setRequestedTaskApproval({ id })}
+                    approvalComment={approvalComment}
+                    setApprovalComment={setApprovalComment}
+                    onDecision={handleDecision}
+                    onJumpToApprovalsTab={(approvalId) => {
+                      setSelectedApprovalId(approvalId);
+                      setTab("approvals");
+                    }}
+                  />
+                </div>
+              </>
+            );
+          })()}
 
           {tab === "approvals" && (
             <ApprovalPanel approvals={approvals} selectedApprovalId={selectedApprovalId}
