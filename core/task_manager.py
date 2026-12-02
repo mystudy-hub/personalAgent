@@ -908,11 +908,7 @@ class TaskManager:
                 if isinstance(nid, str) and nid not in rerun_nodes:
                     rerun_nodes.append(nid)
 
-        prefer_human = (
-            ret_row is not None
-            and (latest_kind == "delivery_decision" or rev_row is None)
-            and bool((ret_row["comment"] or "").strip())
-        )
+        prefer_human = ret_row is not None and (latest_kind == "delivery_decision" or rev_row is None)
         if prefer_human:
             ev = json.loads(ret_row["evidence"])
             reason = (ret_row["comment"] or "").strip()
@@ -924,11 +920,6 @@ class TaskManager:
             source = "guard_blocked" if guard_row is not None else "review_revise"
             reason = str(rev_payload.get("reason") or "")
             prev_attempt = rev_row["attempt_id"]
-        elif ret_row is not None:
-            ev = json.loads(ret_row["evidence"])
-            reason = (ret_row["comment"] or "").strip()
-            source = "human_return"
-            prev_attempt = ev.get("review_attempt") or ev.get("coding_attempt")
         else:
             source = "guard_blocked"
             reason = "; ".join(missing_evidence)

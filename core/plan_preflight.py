@@ -174,10 +174,12 @@ def preflight_plan(
             if not worker_configured:
                 candidates = [] if mode == "lock" else ["simulation"]
                 planned = candidates[0] if candidates else None
-                model_label = "模拟执行"
+                model_label = "模拟执行" if planned else "无可用编码引擎"
             elif is_router:
                 allowed_order = router_or_adapter.effective_coding_order(project_id)
+                locked_unavailable = False
                 if mode == "lock" and node_pref not in allowed_order:
+                    locked_unavailable = True
                     issues.append(_issue(
                         "locked_engine_unavailable",
                         "error",
@@ -199,7 +201,7 @@ def preflight_plan(
                 ]
                 planned = candidates[0] if candidates else None
                 model_label = "继承 CLI 模型"
-                if not candidates:
+                if not candidates and not locked_unavailable:
                     issues.append(_issue(
                         "no_coding_engine",
                         "error",
@@ -263,7 +265,9 @@ def preflight_plan(
                 model_label = "模拟执行" if planned else "无可用审查人"
             elif is_router:
                 allowed_order = router_or_adapter.effective_review_order(project_id)
+                locked_unavailable = False
                 if mode == "lock" and node_pref not in allowed_order:
+                    locked_unavailable = True
                     issues.append(_issue(
                         "locked_engine_unavailable",
                         "error",
@@ -291,7 +295,7 @@ def preflight_plan(
 
                 review_edges = [{"from": dep, "to": nid} for dep in node.get("depends_on") or []]
                 if not candidates:
-                    if not host_review_available or mode == "lock":
+                    if not locked_unavailable and (not host_review_available or mode == "lock"):
                         authors_label = ", ".join(planned_authors) if planned_authors else "none"
                         issues.append(_issue(
                             "no_eligible_reviewer",
@@ -300,7 +304,7 @@ def preflight_plan(
                             node_ids=[*write_coding_ids, nid],
                             edges=review_edges,
                         ))
-                    else:
+                    elif not locked_unavailable:
                         warnings.append(_issue(
                             "host_review_fallback",
                             "warning",

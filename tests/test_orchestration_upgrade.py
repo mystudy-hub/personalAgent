@@ -314,12 +314,12 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             self.assertTrue(rep3["blocking"])
             self.assertEqual(rep3["issues"][0]["code"], "missing_base_ref")
 
-            # 4. Locked unavailable engine -> blocking error
+            # 4. Locked unavailable engine -> blocking error (without redundant no_coding_engine / no_eligible_reviewer)
             locked_unknown = CustomPlanInput(
                 project_id="p1",
                 nodes=[
                     PlanNodeInput(id="code_a", role="Coding", depends_on=[], input="a", artifact="ca", acceptance="a", target_files=["src/a.py"], preferred_engine="pi", engine_mode="lock"),
-                    PlanNodeInput(id="review_final", role="Review", depends_on=["code_a"], input="ca", artifact="r", acceptance="r"),
+                    PlanNodeInput(id="review_final", role="Review", depends_on=["code_a"], input="ca", artifact="r", acceptance="r", preferred_engine="pi", engine_mode="lock"),
                 ],
             )
             rep4 = preflight_plan(
@@ -327,10 +327,14 @@ class OrchestrationUpgradeTests(unittest.TestCase):
                 router_or_adapter=router, worker_configured=True, host_review_available=False,
             )
             self.assertTrue(rep4["blocking"])
-            self.assertIn("locked_engine_unavailable", [i["code"] for i in rep4["issues"]])
+            self.assertEqual([i["code"] for i in rep4["issues"]], ["locked_engine_unavailable", "locked_engine_unavailable"])
             no_worker = preflight_plan("p1", locked_unknown, project_path=repo, project_config=cfg)
             self.assertTrue(no_worker["blocking"])
-            self.assertIn("locked_engine_unavailable", [i["code"] for i in no_worker["issues"]])
+            self.assertEqual(
+                [i["code"] for i in no_worker["issues"]],
+                ["locked_engine_unavailable", "locked_engine_unavailable"],
+            )
+            self.assertEqual(no_worker["node_routes"][0]["model_label"], "无可用编码引擎")
             self.assertEqual(resolve_engine_mode({}, "claude_code"), ("prefer", "claude_code"))
             self.assertEqual(resolve_engine_mode({"engine_mode": "auto"}, "claude_code"), ("auto", None))
 
@@ -451,6 +455,27 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             sum2 = tm.summary(t2["id"])
             self.assertEqual(sum2["nodes"][1]["execution"]["actual_engine"], "codex")
             self.assertEqual(sum2["latest_revision"]["reason"], "Missing docstring on fa")
+
+            # Human return after an earlier AI revise must report human_return (even if comment is empty in legacy rows)
+            rev_att2 = tm.claim("w", 30)
+            backup_rev.review_candidate.return_value = ReviewOutput(
+                text=json.dumps({"candidate_id": c_att2.id, "verdict": "pass", "reason": "ok"}),
+                events=b"",
+                usage={"input_tokens": 4},
+            )
+            asyncio.run(review_git_candidate(tm, rev_att2, tm.role_input(rev_att2), asyncio.Event(), 30, None, {}, 6, router=router))
+            approval_id = tm.summary(t2["id"])["final_approval_id"]
+            self.assertIsNotNone(approval_id)
+            tm.decide_approval(t2["id"], approval_id, "return", "Please add type hints")
+            sum3 = tm.summary(t2["id"])
+            self.assertEqual(sum3["latest_revision"]["source"], "human_return")
+            self.assertEqual(sum3["latest_revision"]["reason"], "Please add type hints")
+            self.assertEqual(sum3["latest_revision"]["missing_evidence"], [])
+            with tm.connection(write=True) as db:
+                db.execute("UPDATE delivery_approvals SET comment='' WHERE id=?", (approval_id,))
+            sum4 = tm.summary(t2["id"])
+            self.assertEqual(sum4["latest_revision"]["source"], "human_return")
+            self.assertEqual(sum4["latest_revision"]["missing_evidence"], [])
             tm.control(t2["id"], "cancel")
 
             guarded, _ = tm.submit(proj["id"], "guarded-handoff", "Guarded", "Fixture", plan=handoff_plan)

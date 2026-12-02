@@ -468,7 +468,11 @@ export default function PlanComposerDrawer({
                     <input
                       type="checkbox"
                       checked={requireFailingBaseline}
-                      onChange={(e) => setRequireFailingBaseline(e.target.checked)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setRequireFailingBaseline(checked);
+                        setEditablePlan((prev) => (prev ? { ...prev, require_failing_baseline: checked } : prev));
+                      }}
                     />
                     要求基线测试先失败
                   </label>

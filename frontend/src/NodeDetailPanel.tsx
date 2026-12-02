@@ -93,6 +93,13 @@ export default function NodeDetailPanel({
 
   const taskId = taskSummary?.id;
   const artifactId = nodeArtifact?.attempt_id;
+  useEffect(() => {
+    setShowEvents(false);
+    setShowLogs(false);
+    setShowDiff(false);
+    setArtifactError("");
+  }, [taskId, selectedNodeId]);
+
   const evidenceVisible = showLogs || showDiff;
   const loadedArtifact = artifactDetails?.attempt_id === artifactId ? artifactDetails : null;
   useEffect(() => {
