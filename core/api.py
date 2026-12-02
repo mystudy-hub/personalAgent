@@ -390,6 +390,21 @@ def create_app() -> FastAPI:
             },
         }
 
+    catalog_inflight: dict[str, asyncio.Task] = {}
+
+    @app.get("/system/windows-cli/{engine}/models")
+    async def discover_windows_cli_models(engine: Literal["codex", "claude_code", "agy"]):
+        from core.windows_cli_catalog import windows_cli_catalog
+
+        task = catalog_inflight.get(engine)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(windows_cli_catalog, engine))
+            catalog_inflight[engine] = task
+            task.add_done_callback(
+                lambda done, key=engine: catalog_inflight.pop(key, None) if catalog_inflight.get(key) is done else None
+            )
+        return await asyncio.shield(task)
+
     @app.get("/workers")
     async def list_workers(request: Request):
         return [slot.view() for slot in request.app.state.worker_pool.slots.values()]

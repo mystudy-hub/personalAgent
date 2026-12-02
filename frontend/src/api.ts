@@ -441,6 +441,10 @@ export class ApiClient {
     return this.request<SystemCapabilities>("/system/capabilities");
   }
 
+  getWindowsCliModels(engine: "codex" | "claude_code" | "agy") {
+    return this.request<{ status: string; models: string[] }>(`/system/windows-cli/${engine}/models`);
+  }
+
   getChatModel(signal?: AbortSignal) {
     return this.request<ChatModelConfig>("/system/chat-model", { signal });
   }

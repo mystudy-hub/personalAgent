@@ -91,6 +91,8 @@ export default function App() {
   const [bannerOk, setBannerOk] = useState("");
 
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const [windowsCli, setWindowsCli] = useState<"codex" | "claude_code" | "agy">("codex");
+  const [windowsModels, setWindowsModels] = useState<{ status: string; models: string[] } | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const projectScope = useRef({ id: "" });
@@ -1836,6 +1838,43 @@ export default function App() {
                     </div>
                   ) : (
                     <p className="muted">正在读取服务端能力配置...</p>
+                  )}
+                </section>
+                <section className="card">
+                  <h2>Windows CLI 模型目录</h2>
+                  <div className="row">
+                    <select aria-label="Windows CLI" value={windowsCli} disabled={windowsModels?.status === "loading"}
+                      onChange={(e) => {
+                        setWindowsCli(e.target.value as typeof windowsCli);
+                        setWindowsModels(null);
+                      }}>
+                      <option value="codex">Codex</option>
+                      <option value="claude_code">Claude Code</option>
+                      <option value="agy">agy</option>
+                    </select>
+                    <button className="btn" type="button" disabled={!client || windowsModels?.status === "loading"}
+                      onClick={async () => {
+                        if (!client) return;
+                        setWindowsModels({ status: "loading", models: [] });
+                        try {
+                          setWindowsModels(await client.getWindowsCliModels(windowsCli));
+                        } catch {
+                          setWindowsModels({ status: "failed", models: [] });
+                        }
+                      }}>读取模型目录</button>
+                  </div>
+                  {windowsModels?.status === "ready" ? (
+                    <>
+                      <p className="muted">发现 {windowsModels.models.length} 个模型，逐个调用待验证。</p>
+                      <ul>{windowsModels.models.map((model) => <li className="mono" key={model}>{model}</li>)}</ul>
+                    </>
+                  ) : windowsModels && (
+                    <p className="muted" role="status">{({
+                      loading: "正在读取…", busy: "模型目录正在读取，请稍候重试。",
+                      provider_required: "请在 Claude Code 中用 /model 查看账户可用模型。",
+                      unsupported: "当前服务未运行在 Windows。", unavailable: "当前服务账户找不到该 CLI。",
+                      empty: "CLI 未返回模型。", failed: "模型目录读取失败。",
+                    } as Record<string, string>)[windowsModels.status]}</p>
                   )}
                 </section>
               </div>

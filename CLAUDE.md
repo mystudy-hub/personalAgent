@@ -79,6 +79,7 @@ One process (`python -m core.api`) hosts the HTTP API and the worker loops, with
 | `git_snapshot.py` / `git_candidate.py` / `git_delivery.py` | Host-side pinned Git blob export, isolated bare candidate store, and atomic `update-ref` local branch delivery |
 | `csv_coding.py` / `csv_regression.py` / `csv_scope.py` | Fixed CSV candidate generation and isolated WSL2 baseline/candidate regression evidence collection |
 | `wsl_codex_worker.py` / `wsl_claude_worker.py` / `wsl_external_review.py` / `wsl_supervisor.py` / `wsl_artifacts.py` / `wsl_csv_tests.py` | Linux-side zipapp worker (`scripts/build_m3_worker.py`), `unshare` PID supervisor, `dir_fd` output verification, `bwrap` tool-free review, and test runner |
+| `windows_job.py` / `windows_cli_catalog.py` | Native Windows Job Object supervision and non-sandboxed local CLI model catalog discovery |
 | `github_metadata.py` | Read-only GitHub API metadata client for administrator-registered repositories |
 
 `TaskManager` is synchronous. The worker loops call it through `asyncio.to_thread`, and the endpoints are plain `def` handlers.
