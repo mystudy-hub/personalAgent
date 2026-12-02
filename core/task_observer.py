@@ -93,6 +93,10 @@ def _enforce_single_byte_budget(doc: dict, max_bytes: int) -> dict:
     if _utf8_size(doc) <= max_bytes:
         return doc
 
+    doc.pop("nodes", None)
+    if _utf8_size(doc) <= max_bytes:
+        return doc
+
     doc["artifacts"] = doc["artifacts"][-2:]
     if _utf8_size(doc) <= max_bytes:
         return doc
@@ -164,6 +168,9 @@ def observe_task(manager: TaskManager, task_id: str, *, max_bytes: int = DEFAULT
         },
         "blocked_reason": _clip(task.get("blocked_reason"), 400),
         "artifacts": [_summarize_artifact(art) for art in (summary.get("artifacts") or [])],
+        "nodes": [{key: node[key] for key in (
+            "node_id", "position", "role", "status", "attempt_id", "artifact_attempt_id",
+        )} for node in summary["nodes"]],
         "latest_delivery": latest_delivery,
         "recalled_memories_count": len(summary.get("recalled_memories") or []),
         "recent_events": [{"sequence": ev["sequence"], "kind": ev["kind"]} for ev in events],

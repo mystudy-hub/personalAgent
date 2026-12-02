@@ -79,6 +79,101 @@ export interface MemoryDraft {
   guard_spec: GuardSpec | null;
 }
 
+export interface TaskNodeState {
+  node_id: string;
+  position: number;
+  role: string;
+  status: string;
+  attempt_id: string | null;
+  artifact_attempt_id: string | null;
+  input_attempts: Record<string, string>;
+}
+
+export interface SystemCapabilities {
+  worker_configured: boolean;
+  available_engines: string[];
+  coding_engines: string[];
+  review_engines: string[];
+  default_coding_order: string[];
+  default_review_order: string[];
+  require_cross_engine_review: boolean;
+  review_limit: number;
+  model_configured: boolean;
+  chat_model_configured: boolean;
+  mcp_enabled: boolean;
+  cloud_memory_configured: boolean;
+  observe_defaults: {
+    default_max_bytes: number;
+    min_max_bytes: number;
+    max_max_bytes: number;
+  };
+}
+
+export interface ChatModelConfig {
+  source: "workbench" | "environment" | "unconfigured";
+  base_url: string;
+  model_name: string;
+  has_api_key: boolean;
+}
+
+export interface TaskObserveView {
+  task_id: string;
+  project_id?: string;
+  title?: string;
+  status: string;
+  exit_code: number;
+  needs_attention: boolean;
+  progress?: {
+    checkpoint: number;
+    total_nodes: number;
+    current_node: string | null;
+    review_round: number;
+  };
+  blocked_reason?: string | null;
+  nodes?: Omit<TaskNodeState, "input_attempts">[];
+  artifacts?: Array<{
+    attempt_id: string;
+    node_id: string;
+    kind: string;
+    executor?: string;
+    baseline_exit?: number;
+    candidate_exit?: number;
+    diff_bytes?: number;
+    excerpt?: string;
+    verdict?: string;
+  }>;
+  latest_delivery?: {
+    id: string;
+    target: string;
+    decision: string | null;
+    receipt: string | null;
+    coding_executor?: string;
+    review_executor?: string;
+    baseline_exit?: number;
+    candidate_exit?: number;
+  } | null;
+  recalled_memories_count?: number;
+  recent_events?: Array<{ sequence: number; kind: string }>;
+  truncated: boolean;
+}
+
+export interface BatchObserveView {
+  tasks: Array<{
+    task_id: string;
+    status: string;
+    exit_code: number;
+    needs_attention: boolean;
+    checkpoint: number;
+    blocked_reason: string | null;
+  }>;
+  all_settled: boolean;
+  all_terminal: boolean;
+  any_attention: boolean;
+  aggregate_exit_code: number;
+  truncated: boolean;
+  next_offset: number | null;
+}
+
 export interface TaskSummary {
   id: string;
   status: string;
@@ -115,6 +210,7 @@ export interface TaskSummary {
     memories: Array<{ id: string; version: number; title: string; memory_key?: string }>;
     created_at: string;
   }>;
+  nodes?: TaskNodeState[];
 }
 
 export interface TaskRecord {
@@ -169,6 +265,9 @@ export interface ApprovalRecord {
   };
 }
 
+export type ApprovalListItem = Pick<ApprovalRecord,
+  "id" | "task_id" | "task_title" | "task_status" | "project_id" | "target" | "candidate" | "decision" | "receipt" | "executor">;
+
 export interface MemoryRecord {
   id: string;
   memory_key: string;
@@ -214,6 +313,34 @@ export class ApiClient {
     return this.request<{ status: string }>("/health");
   }
 
+  getCapabilities() {
+    return this.request<SystemCapabilities>("/system/capabilities");
+  }
+
+  getChatModel(signal?: AbortSignal) {
+    return this.request<ChatModelConfig>("/system/chat-model", { signal });
+  }
+
+  saveChatModel(baseUrl: string, modelName: string, apiKey: string | null) {
+    return this.request<ChatModelConfig>("/system/chat-model", {
+      method: "PUT", body: JSON.stringify({ base_url: baseUrl, model_name: modelName, api_key: apiKey }),
+    });
+  }
+
+  clearChatModel() {
+    return this.request<ChatModelConfig>("/system/chat-model", { method: "DELETE" });
+  }
+
+  testChatModel() {
+    return this.request<{ status: string }>("/system/chat-model/test", { method: "POST" });
+  }
+
+  discoverChatModels(baseUrl: string, apiKey: string | null = null) {
+    return this.request<{ models: string[] }>("/system/chat-model/models", {
+      method: "POST", body: JSON.stringify({ base_url: baseUrl, api_key: apiKey }),
+    });
+  }
+
   listProjects() {
     return this.request<Project[]>("/projects");
   }
@@ -225,8 +352,8 @@ export class ApiClient {
     });
   }
 
-  getProjectConfig(projectId: string) {
-    return this.request<ProjectConfig>(`/projects/${projectId}/config`);
+  getProjectConfig(projectId: string, signal?: AbortSignal) {
+    return this.request<ProjectConfig>(`/projects/${projectId}/config`, { signal });
   }
 
   setProjectConfig(projectId: string, body: {
@@ -252,8 +379,19 @@ export class ApiClient {
     return this.request<TaskRecord[]>(`/tasks?${query}`);
   }
 
-  getTaskSummary(taskId: string) {
-    return this.request<TaskSummary>(`/tasks/${taskId}/summary`);
+  getTaskSummary(taskId: string, signal?: AbortSignal) {
+    return this.request<TaskSummary>(`/tasks/${taskId}/summary`, { signal });
+  }
+
+  observeTask(taskId: string, maxBytes = 8192, signal?: AbortSignal) {
+    return this.request<TaskObserveView>(`/tasks/${taskId}/observe?max_bytes=${maxBytes}`, { signal });
+  }
+
+  observeBatch(taskIds: string[], maxBytes = 8192, offset = 0) {
+    return this.request<BatchObserveView>("/tasks/observe-batch", {
+      method: "POST",
+      body: JSON.stringify({ task_ids: taskIds, max_bytes: maxBytes, offset }),
+    });
   }
 
   generatePlan(body: {
@@ -309,15 +447,20 @@ export class ApiClient {
     return this.request<TaskEvent[]>(`/tasks/${taskId}/events?after=${after}&limit=200`);
   }
 
-  chat(message: string, mode: "answer" | "task", projectId?: string) {
+  chat(message: string, mode: "answer" | "task", projectId?: string, modelName?: string) {
     return this.request<{ kind: string; answer?: string; draft?: Record<string, unknown> }>("/chat", {
       method: "POST",
-      body: JSON.stringify({ message, mode, project_id: projectId || null }),
+      body: JSON.stringify({ message, mode, project_id: projectId || null, model_name: modelName || null }),
     });
   }
 
   listApprovals() {
-    return this.request<ApprovalRecord[]>("/approvals?limit=100");
+    return this.request<ApprovalListItem[]>("/approvals?limit=100&include_evidence=false");
+  }
+
+  getApproval(taskId: string, approvalId: string, signal?: AbortSignal) {
+    const query = new URLSearchParams({ approval_id: approvalId });
+    return this.request<ApprovalRecord>(`/tasks/${taskId}/approval?${query}`, { signal });
   }
 
   decideApproval(taskId: string, approvalId: string, decision: "approve" | "reject" | "return", comment: string) {

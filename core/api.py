@@ -19,6 +19,8 @@ from core.agent_router import AgentRouter, RoutePolicy
 from core.aisoulkeeper import AISoulKeeper, CloudMemoryError, CloudMemoryTimeout
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
 from core.change_signal import ChangeSignal
+from core.chat_model_settings import ChatModelSettings
+from core.chat_routes import chat_router
 from core.memory_extractor import extract_memory_drafts
 from core.memory_gateway import MemoryGateway
 from core.memory_guard import evaluate_plan_guards
@@ -35,8 +37,11 @@ from core.orchestrator import (
     validate_and_order_plan,
 )
 from core.project_inspector import inspect_project_structure, validate_repo_relative_path
+from core.service_config import decimal_setting, integer_setting, object_setting, service_port
 from core.task_manager import TERMINAL, Conflict, TaskManager
-from core.task_observer import observe_batch, observe_task
+from core.task_observer import (
+    DEFAULT_OBSERVE_MAX_BYTES, MAX_OBSERVE_MAX_BYTES, MIN_OBSERVE_MAX_BYTES, observe_batch, observe_task,
+)
 from core.worker_pool import MAX_WORKERS, ROLES, WorkerPool
 
 
@@ -94,19 +99,6 @@ class TaskInput(TaskFields):
     plan_parameters: AnyPlanParameters | None = None
     custom_plan: CustomPlanInput | None = None
     model_plan: bool = False
-
-
-class ChatInput(BaseModel):
-    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
-    mode: Literal["answer", "task"] = "answer"
-    project_id: ShortText | None = None
-
-
-class ModelDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    title: ShortText
-    goal: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
 
 
 class MemoryWriteInput(BaseModel):
@@ -193,19 +185,12 @@ def create_app() -> FastAPI:
     mcp_token = os.environ.get("PA_MCP_TOKEN", "").strip()
     if mcp_token and hmac.compare_digest(mcp_token.encode(), token.encode()):
         raise ValueError("PA_MCP_TOKEN must differ from PA_SESSION_TOKEN")
-    port = int(os.environ.get("PA_PORT", "8000"))
-    if not 1 <= port <= 65535:
-        raise RuntimeError("PA_PORT must be between 1 and 65535")
-    workers = int(os.environ.get("PA_SIM_WORKERS", "2"))
-    project_max_active = int(os.environ.get("PA_PROJECT_MAX_ACTIVE", str(MAX_WORKERS)))
-    step_seconds = float(os.environ.get("PA_SIM_STEP_SECONDS", "0.75"))
-    lease_seconds = float(os.environ.get("PA_SIM_LEASE_SECONDS", "5"))
-    if not (1 <= workers <= MAX_WORKERS and 1 <= project_max_active <= MAX_WORKERS
-            and 0.05 <= step_seconds <= 60 and 0.5 <= lease_seconds <= 120):
-        raise RuntimeError("Invalid simulated worker configuration")
-    review_limit = int(os.environ.get("PA_REVIEW_LIMIT", "2"))
-    if not 1 <= review_limit <= 10:
-        raise RuntimeError("PA_REVIEW_LIMIT must be between 1 and 10")
+    port = service_port()
+    workers = integer_setting("PA_SIM_WORKERS", 2, 1, MAX_WORKERS)
+    project_max_active = integer_setting("PA_PROJECT_MAX_ACTIVE", MAX_WORKERS, 1, MAX_WORKERS)
+    step_seconds = decimal_setting("PA_SIM_STEP_SECONDS", 0.75, 0.05, 60)
+    lease_seconds = decimal_setting("PA_SIM_LEASE_SECONDS", 5, 0.5, 120)
+    review_limit = integer_setting("PA_REVIEW_LIMIT", 2, 1, 10)
     origin = f"http://127.0.0.1:{port}"
     hosts = {"127.0.0.1", f"127.0.0.1:{port}"}
     db_path = Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3"))
@@ -214,35 +199,36 @@ def create_app() -> FastAPI:
                           project_max_active=project_max_active)
     memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
+    chat_settings = ChatModelSettings(db_path)
     cloud_memory = AISoulKeeper.from_environment()
-    review_grants = json.loads(os.environ.get("PA_REVIEW_DIFF_ENDPOINTS", "{}"))
-    memory_grants = json.loads(os.environ.get("PA_MEMORY_EXPORT_GRANTS", "{}"))
-    if not isinstance(memory_grants, dict) or not all(
+    review_grants = object_setting("PA_REVIEW_DIFF_ENDPOINTS")
+    memory_grants = object_setting("PA_MEMORY_EXPORT_GRANTS")
+    if not all(
         isinstance(destinations, list) and all(isinstance(item, str) and item for item in destinations)
         for destinations in memory_grants.values()
     ):
         raise ValueError("PA_MEMORY_EXPORT_GRANTS must map project IDs to destination lists")
-    if not isinstance(review_grants, dict) or not all(
+    if not all(
         isinstance(value, str) for value in review_grants.values()
     ):
         raise ValueError("PA_REVIEW_DIFF_ENDPOINTS must map project IDs to Responses endpoint URLs")
-    model_call_limit = int(os.environ.get("PA_TASK_MODEL_CALL_LIMIT", "6"))
-    if model_call_limit < 2:
-        raise ValueError("PA_TASK_MODEL_CALL_LIMIT must allow the two Main planning requests")
-    github = GitHubMetadata(json.loads(os.environ.get("PA_GITHUB_REPOSITORIES", "{}")),
+    model_call_limit = integer_setting("PA_TASK_MODEL_CALL_LIMIT", 6, 2)
+    github = GitHubMetadata(object_setting("PA_GITHUB_REPOSITORIES"),
                             os.environ.get("PA_GITHUB_METADATA_TOKEN", ""))
     csv_worker = None
+    coding_engines, review_engines = [], []
+    cross_engine_review = True
     worker_distro = os.environ.get("PA_WSL_WORKER_DISTRO")
     worker_user = os.environ.get("PA_WSL_WORKER_USER")
-    worker_projects = json.loads(os.environ.get("PA_CSV_WORKER_PROJECTS", "{}"))
+    worker_projects = object_setting("PA_CSV_WORKER_PROJECTS")
     if worker_distro or worker_user or worker_projects:
-        if not worker_distro or not worker_user or not isinstance(worker_projects, dict) or not all(
+        if not worker_distro or not worker_user or not all(
             isinstance(binding, list) and len(binding) == 2
             and isinstance(binding[0], str) and binding[0].startswith("refs/heads/")
             and isinstance(binding[1], str) and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", binding[1])
             for binding in worker_projects.values()
         ):
-            raise ValueError("Configure the WSL distro, user, and project-to-[full local branch ref, full commit ID] map")
+            raise ValueError("Configure PA_WSL_WORKER_DISTRO, PA_WSL_WORKER_USER, and PA_CSV_WORKER_PROJECTS (project to [full branch ref, full commit ID])")
         version = os.environ.get("PA_WSL_CODEX_VERSION", DEFAULT_CODEX_VERSION)
         codex_adapter = CodexAdapter(worker_distro, worker_user, expected_version=version)
         if os.environ.get("PA_WSL_CLAUDE_ENABLED") == "1":
@@ -255,8 +241,11 @@ def create_app() -> FastAPI:
                 policy=RoutePolicy(coding_order=coding_order, review_order=review_order),
             )
             csv_worker = (router, worker_distro, worker_user, worker_projects)
+            coding_engines, review_engines = router.configured_role_engines()
+            cross_engine_review = router.policy.require_cross_engine_review
         else:
             csv_worker = (codex_adapter, worker_distro, worker_user, worker_projects)
+            coding_engines = ["codex"]
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -281,6 +270,8 @@ def create_app() -> FastAPI:
                 await model.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    app.include_router(chat_router(manager, memory, model, chat_settings))
 
     frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
@@ -313,6 +304,28 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health():
         return {"status": "ok"}
+
+    @app.get("/system/capabilities")
+    def system_capabilities():
+        return {
+            "worker_configured": csv_worker is not None,
+            "available_engines": list(dict.fromkeys(coding_engines + review_engines)),
+            "coding_engines": coding_engines,
+            "review_engines": review_engines,
+            "default_coding_order": coding_engines,
+            "default_review_order": review_engines,
+            "require_cross_engine_review": cross_engine_review,
+            "review_limit": review_limit,
+            "model_configured": model is not None,
+            "chat_model_configured": chat_settings.path.is_file() or model is not None,
+            "mcp_enabled": bool(mcp_token),
+            "cloud_memory_configured": cloud_memory is not None,
+            "observe_defaults": {
+                "default_max_bytes": DEFAULT_OBSERVE_MAX_BYTES,
+                "min_max_bytes": MIN_OBSERVE_MAX_BYTES,
+                "max_max_bytes": MAX_OBSERVE_MAX_BYTES,
+            },
+        }
 
     @app.get("/workers")
     async def list_workers(request: Request):
@@ -397,38 +410,6 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "No GitHub repository registered for project") from error
         except MetadataUnavailable as error:
             raise HTTPException(502, str(error)) from error
-
-    @app.post("/chat")
-    async def chat(body: ChatInput):
-        if model is None:
-            raise HTTPException(503, "Model adapter is not configured")
-        if body.mode == "task" and (
-            body.project_id is None or not await asyncio.to_thread(manager.project_exists, body.project_id)
-        ):
-            raise HTTPException(404, "Project not found")
-        instructions = "Answer the user's question. You have no tools or repository access."
-        if body.mode == "answer":
-            prefs = await asyncio.to_thread(memory.search, category="user", limit=10)
-            if prefs:
-                pref_lines = "; ".join(f"{p['title']}: {p['content']}" for p in prefs)
-                instructions += f" Active user preferences: {pref_lines}."
-        if body.mode == "task":
-            instructions = (
-                "Summarize the request as an editable draft. Return only JSON with title and goal. "
-                "Preserve the user's requested scope. Do not select a project or invent files or actions."
-            )
-        try:
-            answer = await model.ask(instructions, body.message)
-            if body.mode == "answer":
-                return {"kind": "answer", "answer": answer}
-            draft = ModelDraft.model_validate_json(answer.removeprefix("```json").removesuffix("```").strip())
-        except ModelError as error:
-            raise HTTPException(502, str(error)) from error
-        except ValidationError as error:
-            raise HTTPException(502, "Chat model returned an invalid draft") from error
-        return {"kind": "draft", "draft": draft.model_dump() | {
-            "project_id": body.project_id, "submission_key": uuid4().hex, "model_plan": True,
-        }}
 
     def _resolve_plan(project_id: str, parameters: PlanParameters | RepoChangeParameters) -> dict:
         allowed_paths = None
@@ -663,10 +644,11 @@ def create_app() -> FastAPI:
         return event_stream(request, after, lambda cursor, limit: manager.project_events(project_id, cursor, limit))
 
     @app.get("/approvals")
-    def list_approvals(request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 100):
-        approvals = manager.list_approvals(limit)
+    def list_approvals(request: Request, limit: Annotated[int, Query(ge=1, le=500)] = 100,
+                       include_evidence: bool = True):
         if not getattr(request.state, "mcp", False):
-            return approvals
+            return manager.list_approvals(limit, include_evidence=include_evidence)
+        approvals = manager.list_approvals(limit)
         return [
             {key: item[key] for key in ("id", "task_id", "task_title", "task_status", "target", "decision", "receipt")}
             | {"evidence": {key: item["evidence"].get(key)
@@ -773,9 +755,9 @@ def create_app() -> FastAPI:
             raise HTTPException(409, str(error)) from error
 
     @app.get("/tasks/{task_id}/approval")
-    def approval(task_id: str):
+    def approval(task_id: str, approval_id: ShortText | None = None):
         try:
-            return manager.approval(task_id)
+            return manager.approval(task_id, approval_id)
         except KeyError as error:
             raise HTTPException(404, "Task or approval not found") from error
 
@@ -815,4 +797,4 @@ def create_app() -> FastAPI:
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("core.api:create_app", factory=True, host="127.0.0.1",
-                port=int(os.environ.get("PA_PORT", "8000")), proxy_headers=False)
+                port=service_port(), proxy_headers=False)

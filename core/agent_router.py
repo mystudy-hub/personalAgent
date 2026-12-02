@@ -44,6 +44,12 @@ class AgentRouter:
     def registered_engines(self) -> tuple[str, ...]:
         return tuple(self._adapters)
 
+    def configured_role_engines(self) -> tuple[list[str], list[str]]:
+        """Return policy-allowed CLI engines in configured order, independent of health."""
+        coding = [engine for engine in dict.fromkeys(self.policy.coding_order) if engine in self._adapters]
+        review = [engine for engine in dict.fromkeys(self.policy.review_order) if engine in self._review_adapters]
+        return coding, review
+
     def coding_candidates(self, project_id: str, *, preferred_engine: str | None = None) -> list[CLIAdapter]:
         order = list(self.policy.project_coding_overrides.get(project_id, self.policy.coding_order))
         if preferred_engine in order:

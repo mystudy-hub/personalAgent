@@ -182,6 +182,17 @@ class V20CospanFusionTests(unittest.TestCase):
             backup.review_candidate.assert_awaited_once()
             self.assertEqual(tm.approval(task["id"])["evidence"]["review_executor"], "backup")
 
+            # The deployed Codex adapter has no CLI review method. Preserve Claude as reviewer.
+            del codex_adapter.review_candidate
+            deployed_router = AgentRouter([codex_adapter, claude_adapter])
+            fallback_task, _ = tm.submit(proj["id"], "v20-node-2", "Reviewable routing", "Add sub helper", plan=plan)
+            coding = tm.claim("w", 5)
+            self.assertEqual(coding.task_id, fallback_task["id"])
+            with patch("core.worker_runtime.generate_repo_candidate", side_effect=fake_gen), \
+                 patch("core.worker_runtime.collect_repo_evidence", return_value=ev_data):
+                asyncio.run(finish_repo_coding(tm, coding, asyncio.Event(), 5, (deployed_router, "fixture", "fixture", {})))
+            self.assertEqual(seen["engine"], "codex")
+
     def test_bounded_observe_enforces_byte_limit_and_batch_exit_codes(self):
         self.assertEqual(task_exit_code("SUCCEEDED"), 0)
         self.assertEqual(task_exit_code("RUNNING"), 2)
@@ -274,6 +285,7 @@ class V20CospanFusionTests(unittest.TestCase):
                     self.assertLessEqual(len(minimum.content), 512)
                     latest = observe_task(tm, t_a["id"], max_bytes=65536)
                     self.assertEqual(latest["recent_events"][-1]["kind"], "fixture.latest")
+                    self.assertEqual([node["node_id"] for node in latest["nodes"]], ["coding_1", "review_1"])
                     ids = [task["id"] for task in (t_a, t_b, t_c, t_d)]
                     page = observe_batch(tm, ids, max_bytes=512)
                     self.assertIsNotNone(page["next_offset"])
@@ -404,6 +416,61 @@ class V20CospanFusionTests(unittest.TestCase):
                         "params": {"name": "pa_list_approvals", "arguments": {}},
                     })
                     self.assertIn("Human approval must be performed in the UI", app_res["result"]["content"][0]["text"])
+
+    def test_system_capabilities_endpoint_requires_operator_token_and_hides_secrets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp) / "caps.sqlite3"
+            env_patch = {
+                "PA_SESSION_TOKEN": "op-secret-caps",
+                "PA_MCP_TOKEN": "mcp-secret-caps",
+                "PA_PORT": "18103",
+                "PA_DB_PATH": str(db),
+                "PA_MODEL_API_KEY": "sk-secret-model-key",
+                "PA_MODEL_BASE_URL": "https://secret-upstream.invalid/v1",
+                "PA_MODEL_NAME": "gpt-test",
+                "PA_WSL_WORKER_DISTRO": "",
+                "PA_WSL_WORKER_USER": "",
+                "PA_CSV_WORKER_PROJECTS": "{}",
+            }
+            with patch("os.environ", dict(os.environ) | env_patch):
+                app = create_app()
+                with TestClient(app, base_url="http://127.0.0.1:18103") as client:
+                    self.assertEqual(client.get("/system/capabilities").status_code, 401)
+                    self.assertEqual(
+                        client.get("/system/capabilities", headers={"Authorization": "Bearer mcp-secret-caps"}).status_code,
+                        403,
+                    )
+                    resp = client.get(
+                        "/system/capabilities",
+                        headers={"Authorization": "Bearer op-secret-caps", "Origin": "http://127.0.0.1:18103"},
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    body = resp.json()
+                    self.assertEqual(body["available_engines"], [])
+                    self.assertEqual(body["coding_engines"], [])
+                    self.assertEqual(body["review_engines"], [])
+                    self.assertEqual(body["default_coding_order"], [])
+                    self.assertTrue(body["model_configured"])
+                    self.assertTrue(body["mcp_enabled"])
+                    self.assertEqual(body["observe_defaults"]["default_max_bytes"], 8192)
+                    serialized = json.dumps(body)
+                    self.assertNotIn("secret", serialized)
+                    self.assertNotIn("sk-", serialized)
+                    self.assertNotIn("secret-upstream.invalid", serialized)
+
+                with patch.dict("os.environ", {
+                    "PA_WSL_WORKER_DISTRO": "fixture", "PA_WSL_WORKER_USER": "fixture",
+                    "PA_WSL_CLAUDE_ENABLED": "1", "PA_CODING_ENGINES": "codex",
+                    "PA_REVIEW_ENGINES": "claude_code,codex",
+                }):
+                    app = create_app()
+                with TestClient(app, base_url="http://127.0.0.1:18103") as client:
+                    body = client.get("/system/capabilities", headers={
+                        "Authorization": "Bearer op-secret-caps",
+                    }).json()
+                    self.assertTrue(body["worker_configured"])
+                    self.assertEqual(body["coding_engines"], ["codex"])
+                    self.assertEqual(body["review_engines"], ["claude_code"])
 
 
 if __name__ == "__main__":

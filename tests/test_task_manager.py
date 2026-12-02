@@ -5,7 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from core.task_manager import SCHEMA, Conflict, TaskManager
+from core.db_migrations import SCHEMA
+from core.task_manager import Conflict, TaskManager
 from core.orchestrator import PlanParameters, build_plan
 from core.worker_protocol import CodingResult, ReviewResult, candidate_digest, simulate_role
 

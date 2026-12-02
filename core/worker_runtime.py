@@ -357,7 +357,8 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
         await asyncio.to_thread(manager.block_attempt, attempt, "CSV Coding execution or evidence collection failed")
 
 
-async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuration, *, memory_grants=None):
+async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuration, *, memory_grants=None,
+                             host_review_available=False):
     adapter_or_router, distro, user, _csv_projects = configuration
     task = await asyncio.to_thread(manager.get_task, attempt.task_id)
     plan = task.get("plan") or {}
@@ -392,6 +393,13 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
     preferred = (current_node.get("preferred_engine") if current_node else None) or cfg.get("coding_engine")
     candidates = (adapter_or_router.coding_candidates(task["project_id"], preferred_engine=preferred)
                   if isinstance(adapter_or_router, AgentRouter) else [adapter_or_router])
+    if (plan.get("template") == "multi_step" and not host_review_available
+            and isinstance(adapter_or_router, AgentRouter)):
+        candidates = [
+            candidate for candidate in candidates if adapter_or_router.review_candidates(
+                task["project_id"], coding_executor=candidate.engine_id,
+            )
+        ]
 
     async def record_evidence(base, store, commit, executor, usage, sources=None):
         regression = asyncio.create_task(asyncio.to_thread(
@@ -452,7 +460,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
             await integrate(base_commit)
             return
         if not candidates:
-            raise ValueError("No coding CLI engine available in router")
+                raise ValueError("No eligible Coding CLI engine with an available review route")
         last_error: Exception | None = None
         selected_engine = None
         candidate = None
@@ -572,7 +580,9 @@ async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds:
                 task_row = await asyncio.to_thread(manager.get_task, attempt.task_id)
                 if (task_row.get("plan") or {}).get("template") in ("repo_change", "multi_step"):
                     await finish_repo_coding(manager, attempt, stop, lease_seconds, csv_worker,
-                                             memory_grants=memory_grants)
+                                             memory_grants=memory_grants,
+                                             host_review_available=(model is not None and
+                                                 (review_grants or {}).get(task_row["project_id"]) == model.endpoint))
                 else:
                     await finish_csv_coding(manager, attempt, stop, lease_seconds, csv_worker)
                 continue

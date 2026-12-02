@@ -30,8 +30,16 @@ class TestModelHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def do_GET(self):
+        self.server.last_listing = (self.path, self.headers.get("Authorization"))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"chat-fixture"},{"id":"alternate"},{"id":"alternate"}]}')
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.last_request = (self.path, body["model"], self.headers.get("Authorization"))
         instructions, message = body["instructions"], body["input"]
         scenario = json.loads(message)["goal"] if instructions.startswith("Classify") else message
         if scenario == "truncated" and not instructions.startswith("Summarize"):
@@ -56,6 +64,8 @@ class TestModelHandler(BaseHTTPRequestHandler):
             return
         if instructions.startswith("Answer"):
             answer = "Test answer"
+        elif instructions.startswith("Reply briefly"):
+            answer = "OK"
         elif instructions.startswith("Summarize"):
             answer = json.dumps({"title": "CSV", "goal": message})
         else:
@@ -74,7 +84,7 @@ class TestModelHandler(BaseHTTPRequestHandler):
 
 class ApiLifecycleTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(dir=Path.cwd())
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.cleanup_directory, directory)
         self.root = Path(directory.name)
         with socket.socket() as address:
@@ -140,12 +150,12 @@ class ApiLifecycleTests(unittest.TestCase):
             time.sleep(0.03)
         self.fail("API did not reach the expected state before the deadline")
 
-    def request(self, route, data=None, *, post=False, headers=None):
+    def request(self, route, data=None, *, post=False, method=None, headers=None):
         request_headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
         request_headers.update(headers or {})
         payload = json.dumps(data).encode() if data is not None else None
         request = Request(f"http://127.0.0.1:{self.port}{route}", payload, request_headers,
-                          method="POST" if post else None)
+                          method=method or ("POST" if post else None))
         try:
             with self.client.open(request, timeout=2) as response:
                 return response.status, json.load(response)
@@ -172,7 +182,7 @@ class ApiLifecycleTests(unittest.TestCase):
 
     def test_pause_survives_restart_and_interrupted_attempt_is_replaced(self):
         project_root = self.root / "project"
-        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True, timeout=15)
         self.start()
         self.assertEqual(self.request("/health", headers={"Authorization": ""})[0], 401)
         self.assertEqual(self.request("/health", headers={"Origin": "https://example.invalid"})[0], 403)
@@ -224,7 +234,7 @@ class ApiLifecycleTests(unittest.TestCase):
 
     def test_draft_is_editable_and_only_a_validated_plan_is_dispatched(self):
         project_root = self.root / "project"
-        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True, timeout=15)
         self.start(step_seconds="0.1")
         status, project = self.request("/projects", {"name": "Test", "path": str(project_root)})
         self.assertEqual(status, 200)
@@ -265,7 +275,7 @@ class ApiLifecycleTests(unittest.TestCase):
             200, {"kind": "answer", "answer": "Test answer"},
         ))
         project_root = self.root / "project"
-        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True, timeout=15)
         _, project = self.request("/projects", {"name": "Test", "path": str(project_root)})
         for goal, expected in (("correctable", "WAITING_APPROVAL"), ("unsupported", "BLOCKED")):
             status, reply = self.request("/chat", {"mode": "task", "project_id": project["id"], "message": goal})
@@ -283,6 +293,56 @@ class ApiLifecycleTests(unittest.TestCase):
             else:
                 self.assertTrue(summary["blocked_reason"])
                 self.assertEqual(summary["artifacts"], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI is required")
+    def test_workbench_chat_model_is_encrypted_and_takes_effect_without_restart(self):
+        model, base_url = self.start_model()
+        self.start()
+        route = "/system/chat-model"
+        self.assertEqual(self.request(route, headers={"Authorization": ""})[0], 401)
+        self.assertEqual(self.task(route)["source"], "unconfigured")
+        self.assertEqual(self.request("/chat", {"message": "Hello"})[0], 503)
+
+        key = "synthetic-chat-key-for-dpapi-test"
+        fields = {"base_url": base_url + "/v1", "model_name": "chat-fixture", "api_key": key}
+        status, invalid = self.request(route, fields | {"api_key": key * 200}, method="PUT")
+        self.assertEqual(status, 422)
+        self.assertNotIn(key, json.dumps(invalid))
+        self.assertEqual(self.request(route, fields | {"base_url": "http://example.invalid/v1"}, method="PUT")[0], 422)
+        status, saved = self.request(route, fields, method="PUT")
+        self.assertEqual(status, 200)
+        self.assertEqual(saved, {"source": "workbench", "base_url": base_url + "/v1",
+                                 "model_name": "chat-fixture", "has_api_key": True})
+        self.assertEqual(self.task(route), saved)
+        self.assertEqual(self.request(route + "/models", {"base_url": base_url + "/v1"}, post=True),
+                         (200, {"models": ["alternate", "chat-fixture"]}))
+        self.assertEqual(model.last_listing, ("/v1/models", f"Bearer {key}"))
+        self.assertEqual(self.request(route + "/models", {"base_url": base_url + "/other"}, post=True)[0], 200)
+        self.assertEqual(model.last_listing, ("/other/models", None))
+        self.assertEqual(self.request("/chat", {"message": "Hello", "model_name": "alternate"})[0], 200)
+        self.assertEqual(model.last_request, ("/v1/responses", "alternate", f"Bearer {key}"))
+        self.assertEqual(self.task(route)["model_name"], "chat-fixture")
+        self.assertTrue(self.task("/system/capabilities")["chat_model_configured"])
+        self.assertFalse(self.task("/system/capabilities")["model_configured"])
+        self.assertNotIn(key.encode(), (self.root / "m1.sqlite3.chat-model.dpapi").read_bytes())
+        self.assertEqual(self.request(route + "/test", post=True), (200, {"status": "ok"}))
+        self.assertEqual(model.last_request, ("/v1/responses", "chat-fixture", f"Bearer {key}"))
+        self.assertEqual(self.request("/chat", {"message": "Hello"}), (
+            200, {"kind": "answer", "answer": "Test answer"},
+        ))
+        changed_endpoint = fields | {"base_url": base_url + "/other", "api_key": None}
+        self.assertEqual(self.request(route, changed_endpoint, method="PUT")[0], 422)
+        fields.update(model_name="renamed-fixture", api_key=None)
+        self.assertEqual(self.request(route, fields, method="PUT")[0], 200)
+
+        self.stop()
+        self.start(model_url=base_url)
+        self.assertEqual(self.task(route)["model_name"], "renamed-fixture")
+        self.assertEqual(self.request(route + "/test", post=True)[0], 200)
+        self.assertEqual(model.last_request, ("/v1/responses", "renamed-fixture", f"Bearer {key}"))
+        self.assertEqual(self.request(route, method="DELETE")[1]["source"], "environment")
+        self.assertEqual(self.request("/chat", {"message": "Hello"})[0], 200)
+        self.assertEqual(model.last_request, ("/responses", "fixture", None))
 
     def test_total_model_deadline_closes_stream_even_with_heartbeats(self):
         model, model_url = self.start_model()
@@ -304,7 +364,7 @@ class ApiLifecycleTests(unittest.TestCase):
         self.start(step_seconds="0.1", model_url=model_url, workers="1")
         self.assertEqual(self.request("/chat", {"message": "truncated"})[0], 502)
         project_root = self.root / "project"
-        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True, timeout=15)
         status, project = self.request("/projects", {"name": "Test", "path": str(project_root)})
         self.assertEqual(status, 200)
 
@@ -373,15 +433,15 @@ class ApiLifecycleTests(unittest.TestCase):
 
     def test_approval_endpoints_enforce_auth_and_deliver_or_reject_branches(self):
         repo = self.root / "repo"
-        subprocess.run(["git", "init", "-b", "main", "--quiet", "--template=", str(repo)], check=True)
+        subprocess.run(["git", "init", "-b", "main", "--quiet", "--template=", str(repo)], check=True, timeout=15)
         (repo / "csv_import.py").write_bytes(b"# baseline\n")
-        subprocess.run(["git", "-C", str(repo), "add", "csv_import.py"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "csv_import.py"], check=True, timeout=15)
         subprocess.run(
             ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
              "-c", "commit.gpgsign=false", "commit", "-m", "baseline"],
-            check=True, capture_output=True,
+            check=True, capture_output=True, timeout=15,
         )
-        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=15).stdout.strip()
         (repo / "untracked.txt").write_bytes(b"keep")
         index_bytes = (repo / ".git/index").read_bytes()
 
@@ -447,10 +507,19 @@ class ApiLifecycleTests(unittest.TestCase):
         status, approvals_list = self.request("/approvals")
         self.assertEqual(status, 200)
         self.assertGreaterEqual(len(approvals_list), 2)
+        status, metadata = self.request("/approvals?include_evidence=false")
+        self.assertEqual(status, 200)
+        approved = next(record for record in metadata if record["id"] == approved_aid)
+        self.assertEqual(approved["candidate"], candidate)
+        self.assertNotIn("evidence", approved)
+        status, detail = self.request(f"/tasks/{approved_id}/approval?approval_id={approved_aid}")
+        self.assertEqual((status, detail["id"]), (200, approved_aid))
+        self.assertIn("diff", detail["evidence"])
+        self.assertEqual(self.request(f"/tasks/{approved_id}/approval?approval_id={rejected_aid}")[0], 404)
 
     def test_memory_gateway_endpoints_and_sse_reconnect_resume(self):
         project_root = self.root / "mem_proj"
-        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--template=", str(project_root)], check=True, timeout=15)
         self.start(step_seconds="0.1", workers="1")
         status, project = self.request("/projects", {"name": "MemProj", "path": str(project_root)})
         self.assertEqual(status, 200)
