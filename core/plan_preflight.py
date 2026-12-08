@@ -4,8 +4,10 @@ from pathlib import Path
 from typing import Any
 
 from core.agent_router import AgentRouter, resolve_engine_mode
+from core.execution_options import infer_cli_family, infer_runtime, normalize_target_id
 from core.git_delivery import read_delivery_ref
 from core.orchestrator import CustomPlanInput, PlanValidationError, validate_and_order_plan
+from core.project_inspector import expand_allowed_paths
 
 
 def _issue(
@@ -36,6 +38,9 @@ def preflight_plan(
     host_review_available: bool = False,
     worker_slots: list[dict] | None = None,
     review_limit: int = 2,
+    windows_regression_available: bool = False,
+    wsl_regression_available: bool | None = None,
+    windows_trusted_direct: bool = False,
 ) -> dict[str, Any]:
     """Validate DAG topology, engine modes, cross-engine review feasibility, base_ref, and worker coverage."""
     issues: list[dict[str, Any]] = []
@@ -61,6 +66,14 @@ def preflight_plan(
                 "error",
                 f"Configured base_ref {base_ref!r} does not exist in repository",
             ))
+
+        elif allowed_paths is not None:
+            try:
+                allowed_paths = expand_allowed_paths(project_path, base_commit, allowed_paths)
+            except Exception:
+                allowed_paths = []
+                issues.append(_issue("invalid_allowed_paths", "error",
+                                     "Unable to resolve authorized files at configured base_ref"))
 
     ordered_plan: dict | None = None
     try:
@@ -94,22 +107,69 @@ def preflight_plan(
     review_nodes = [n for n in nodes if n["role"] == "Review"]
     write_coding_ids = [n["id"] for n in write_coding_nodes]
 
-    if merge_nodes and not worker_configured:
+    is_router = isinstance(router_or_adapter, AgentRouter)
+    if is_router:
+        router_coding_engines, router_review_engines = router_or_adapter.configured_role_engines()
+    else:
+        router_coding_engines, router_review_engines = ([], [])
+    has_coding_backend = worker_configured or bool(router_coding_engines)
+    has_review_backend = worker_configured or bool(router_review_engines)
+
+    allow_cross_fallback = bool((project_config or {}).get("allow_cross_runtime_fallback", False))
+    allowed_runtimes = (project_config or {}).get("allowed_runtimes")
+    regression_runtime = (project_config or {}).get("regression_runtime") or "wsl"
+    effective_wsl_regression = worker_configured if wsl_regression_available is None else bool(wsl_regression_available)
+
+    if merge_nodes and not has_coding_backend:
         issues.append(_issue(
             "integration_requires_worker",
             "error",
-            "Parallel Coding integration requires a configured WSL2 Worker",
+            "Parallel Coding integration requires a configured CLI Worker (WSL2 or Windows)",
             node_ids=[n["id"] for n in merge_nodes],
         ))
-    elif write_coding_nodes and not worker_configured:
+    elif write_coding_nodes and not has_coding_backend:
         warnings.append(_issue(
-            "worker_unconfigured_simulation",
+            "worker_unconfigured",
             "warning",
-            "WSL2 CLI Worker is not configured; unlocked Coding/Review nodes can only run in simulation",
+            "CLI Worker (WSL2 or Windows) is not configured; repository Coding nodes will block at runtime instead of running simulation",
             node_ids=write_coding_ids,
         ))
 
-    is_router = isinstance(router_or_adapter, AgentRouter)
+    if (write_coding_nodes or merge_nodes) and project_config is not None:
+        if regression_runtime == "windows":
+            test_cmd = project_config.get("test_command") or []
+            cmd_bin = str(test_cmd[0]).lower() if test_cmd else ""
+            if not windows_regression_available:
+                issues.append(_issue(
+                    "incompatible_regression_runtime",
+                    "error",
+                    "Project regression_runtime is 'windows', but Windows Python toolchain (PA_WIN_PYTHON_ROOT) is not configured",
+                    node_ids=write_coding_ids or [n["id"] for n in merge_nodes],
+                ))
+            elif windows_trusted_direct:
+                if not cmd_bin or cmd_bin.startswith("-"):
+                    issues.append(_issue(
+                        "incompatible_regression_runtime",
+                        "error",
+                        f"Windows trusted-direct regression requires a valid test_command executable, got {cmd_bin or 'empty'!r}",
+                        node_ids=write_coding_ids or [n["id"] for n in merge_nodes],
+                    ))
+            elif cmd_bin not in {"python", "python3", "python.exe", "python3.exe"}:
+                issues.append(_issue(
+                    "incompatible_regression_runtime",
+                    "error",
+                    f"Windows regression requires a Python test_command, got {cmd_bin or 'empty'!r}",
+                    node_ids=write_coding_ids or [n["id"] for n in merge_nodes],
+                ))
+        elif regression_runtime == "wsl" and has_coding_backend and not effective_wsl_regression:
+            hint = " (switch project regression_runtime to 'windows')" if windows_regression_available else ""
+            issues.append(_issue(
+                "incompatible_regression_runtime",
+                "error",
+                f"Project regression_runtime is 'wsl', but no WSL2 Worker is configured{hint}",
+                node_ids=write_coding_ids or [n["id"] for n in merge_nodes],
+            ))
+
     single_engine = (
         getattr(router_or_adapter, "engine_id", "codex")
         if router_or_adapter is not None and not is_router
@@ -126,9 +186,11 @@ def preflight_plan(
         is_merge = bool(node.get("merge_candidates"))
         effort = node.get("effort")
         effort_hint = f"{effort} (prompt hint)" if effort else None
-        node_pref = node.get("preferred_engine")
-        if (not worker_configured and role in {"Coding", "Review"}
-                and node.get("engine_mode") == "lock"):
+        node_pref = normalize_target_id(node.get("preferred_engine"))
+        if (
+            node.get("engine_mode") == "lock"
+            and ((role == "Coding" and not has_coding_backend) or (role == "Review" and not has_review_backend))
+        ):
             issues.append(_issue(
                 "locked_engine_unavailable", "error",
                 f"Node {nid!r} locks CLI engine {node_pref!r}, but no CLI Worker is configured",
@@ -136,17 +198,30 @@ def preflight_plan(
             ))
 
         if role == "Research":
+            research_notes: list[str] = []
+            if not host_review_available:
+                warnings.append(_issue(
+                    "research_model_grant_missing",
+                    "warning",
+                    f"Research node {nid!r} requires a configured host model with project grant (PA_REVIEW_DIFF_ENDPOINTS); "
+                    "otherwise it will block at runtime instead of injecting simulated CSV results",
+                    node_ids=[nid],
+                ))
+                research_notes.append("Requires configured host model with project grant")
             node_routes.append({
                 "node_id": nid,
                 "role": role,
                 "merge_candidates": False,
                 "engine_mode": "auto",
                 "planned_engine": "host_model",
-                "candidate_engines": ["host_model"],
-                "model_label": "宿主模型/模拟",
+                "planned_runtime": "host",
+                "planned_cli": "host_model",
+                "regression_runtime": None,
+                "candidate_engines": ["host_model"] if host_review_available else [],
+                "model_label": "宿主 Responses 模型" if host_review_available else "未授权宿主模型（运行时将阻塞）",
                 "effort_hint": None,
                 "target_files": list(node.get("target_files") or []),
-                "notes": [],
+                "notes": research_notes,
             })
             continue
 
@@ -157,6 +232,9 @@ def preflight_plan(
                 "merge_candidates": True,
                 "engine_mode": "auto",
                 "planned_engine": "host_merge",
+                "planned_runtime": "host",
+                "planned_cli": "host_merge",
+                "regression_runtime": regression_runtime,
                 "candidate_engines": ["host_merge"],
                 "model_label": "宿主合并",
                 "effort_hint": None,
@@ -171,19 +249,26 @@ def preflight_plan(
             candidates: list[str] = []
             notes: list[str] = []
 
-            if not worker_configured:
-                candidates = [] if mode == "lock" else ["simulation"]
-                planned = candidates[0] if candidates else None
-                model_label = "模拟执行" if planned else "无可用编码引擎"
+            if not has_coding_backend:
+                candidates = []
+                planned = None
+                model_label = "无可用编码引擎"
+                notes.append("Requires a configured CLI Worker (WSL2 or Windows); will block at runtime")
             elif is_router:
                 allowed_order = router_or_adapter.effective_coding_order(project_id)
+                rt_filter = router_or_adapter.allowed_runtimes(project_id, allowed_runtimes)
+                if rt_filter is not None:
+                    allowed_order = [e for e in allowed_order if router_or_adapter.option_runtime(e) in rt_filter]
                 locked_unavailable = False
                 if mode == "lock" and node_pref not in allowed_order:
                     locked_unavailable = True
+                    reason = router_or_adapter.option_unavailable_reason(
+                        node_pref, "coding", project_id, allowed_runtimes=allowed_runtimes,
+                    )
                     issues.append(_issue(
                         "locked_engine_unavailable",
                         "error",
-                        f"Coding node {nid!r} locks engine {node_pref!r}, which is not enabled/allowed for this project",
+                        f"Coding node {nid!r} locks engine {node_pref!r}, which is unavailable ({reason})",
                         node_ids=[nid],
                     ))
                 elif mode == "prefer" and effective_pref and effective_pref not in allowed_order:
@@ -196,7 +281,11 @@ def preflight_plan(
                 candidates = [
                     adapter.engine_id
                     for adapter in router_or_adapter.coding_candidates(
-                        project_id, preferred_engine=effective_pref, engine_mode=mode,
+                        project_id,
+                        preferred_engine=effective_pref,
+                        engine_mode=mode,
+                        allow_cross_runtime_fallback=allow_cross_fallback,
+                        allowed_runtimes=allowed_runtimes,
                     )
                 ]
                 planned = candidates[0] if candidates else None
@@ -234,15 +323,24 @@ def preflight_plan(
                 planned = candidates[0] if candidates else None
                 model_label = "继承 CLI 模型"
 
-            if planned and planned not in planned_authors and worker_configured:
+            if planned and planned not in planned_authors and has_coding_backend:
                 planned_authors.append(planned)
 
+            planned_rt = (
+                router_or_adapter.option_runtime(planned) if is_router and planned else infer_runtime(planned)
+            )
+            planned_cli = (
+                router_or_adapter.option_cli_family(planned) if is_router and planned else infer_cli_family(planned)
+            )
             route_entry = {
                 "node_id": nid,
                 "role": role,
                 "merge_candidates": False,
                 "engine_mode": mode,
                 "planned_engine": planned,
+                "planned_runtime": planned_rt,
+                "planned_cli": planned_cli,
+                "regression_runtime": regression_runtime,
                 "candidate_engines": candidates,
                 "model_label": model_label,
                 "effort_hint": effort_hint,
@@ -259,19 +357,27 @@ def preflight_plan(
             candidates = []
             notes = []
 
-            if not worker_configured:
-                planned = None if mode == "lock" else "simulation"
+            if not has_review_backend:
+                planned = "host_model" if (host_review_available and mode != "lock") else None
                 candidates = [planned] if planned else []
-                model_label = "模拟执行" if planned else "无可用审查人"
+                model_label = "宿主 Responses 模型" if planned else "无可用审查人"
+                if not planned:
+                    notes.append("Requires a configured CLI reviewer or authorized host model")
             elif is_router:
                 allowed_order = router_or_adapter.effective_review_order(project_id)
+                rt_filter = router_or_adapter.allowed_runtimes(project_id, allowed_runtimes)
+                if rt_filter is not None:
+                    allowed_order = [e for e in allowed_order if router_or_adapter.option_runtime(e) in rt_filter]
                 locked_unavailable = False
                 if mode == "lock" and node_pref not in allowed_order:
                     locked_unavailable = True
+                    reason = router_or_adapter.option_unavailable_reason(
+                        node_pref, "review", project_id, allowed_runtimes=allowed_runtimes,
+                    )
                     issues.append(_issue(
                         "locked_engine_unavailable",
                         "error",
-                        f"Review node {nid!r} locks engine {node_pref!r}, which is not enabled/allowed for this project",
+                        f"Review node {nid!r} locks engine {node_pref!r}, which is unavailable ({reason})",
                         node_ids=[nid],
                     ))
                 elif mode == "prefer" and effective_pref and effective_pref not in allowed_order:
@@ -288,6 +394,8 @@ def preflight_plan(
                         coding_executors=tuple(planned_authors),
                         preferred_engine=effective_pref,
                         engine_mode=mode,
+                        allow_cross_runtime_fallback=allow_cross_fallback,
+                        allowed_runtimes=allowed_runtimes,
                     )
                 ]
                 planned = candidates[0] if candidates else ("host_model" if host_review_available and mode != "lock" else None)
@@ -297,10 +405,23 @@ def preflight_plan(
                 if not candidates:
                     if not locked_unavailable and (not host_review_available or mode == "lock"):
                         authors_label = ", ".join(planned_authors) if planned_authors else "none"
+                        if (mode == "lock" and node_pref
+                                and router_or_adapter.policy.require_cross_engine_review
+                                and any(router_or_adapter.is_same_cli_family(node_pref, a) for a in planned_authors)):
+                            msg = (
+                                f"Locked review target {node_pref!r} shares CLI family "
+                                f"{router_or_adapter.option_cli_family(node_pref)!r} with Coding [{authors_label}] "
+                                "and violates cross-engine review"
+                            )
+                        else:
+                            msg = (
+                                f"No eligible heterogeneous reviewer remains for Review node {nid!r} "
+                                f"when Coding uses [{authors_label}]"
+                            )
                         issues.append(_issue(
                             "no_eligible_reviewer",
                             "error",
-                            f"No eligible heterogeneous reviewer remains for Review node {nid!r} when Coding uses [{authors_label}]",
+                            msg,
                             node_ids=[*write_coding_ids, nid],
                             edges=review_edges,
                         ))
@@ -337,6 +458,8 @@ def preflight_plan(
                                 coding_executors=alt_authors,
                                 preferred_engine=effective_pref,
                                 engine_mode=mode,
+                                allow_cross_runtime_fallback=allow_cross_fallback,
+                                allowed_runtimes=allowed_runtimes,
                             )
                             if not alt_reviewers:
                                 warnings.append(_issue(
@@ -369,12 +492,25 @@ def preflight_plan(
                         node_ids=[*write_coding_ids, nid],
                     ))
 
+            planned_rt = (
+                "host"
+                if planned == "host_model"
+                else (router_or_adapter.option_runtime(planned) if is_router and planned else infer_runtime(planned))
+            )
+            planned_cli = (
+                "host_model"
+                if planned == "host_model"
+                else (router_or_adapter.option_cli_family(planned) if is_router and planned else infer_cli_family(planned))
+            )
             node_routes.append({
                 "node_id": nid,
                 "role": role,
                 "merge_candidates": False,
                 "engine_mode": mode,
                 "planned_engine": planned,
+                "planned_runtime": planned_rt,
+                "planned_cli": planned_cli,
+                "regression_runtime": None,
                 "candidate_engines": candidates,
                 "model_label": model_label,
                 "effort_hint": None,
@@ -414,6 +550,7 @@ def preflight_plan(
             "base_ref": base_ref,
             "base_commit": base_commit,
             "review_limit": review_limit,
+            "regression_runtime": regression_runtime,
         }
         if final_candidate_node is not None
         else None

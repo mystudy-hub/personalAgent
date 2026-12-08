@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from core.execution_options import normalize_target_id
 from core.project_inspector import validate_repo_relative_path
 
 
@@ -104,7 +105,7 @@ class PlanNodeInput(BaseModel):
     def _clean_engine(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        text = value.strip()
+        text = normalize_target_id(value)
         if not text:
             return None
         if not ENGINE_ID_PATTERN.fullmatch(text):

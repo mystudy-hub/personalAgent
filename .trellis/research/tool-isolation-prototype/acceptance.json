@@ -1,0 +1,54 @@
+{
+  "real_cli": "codex-cli 0.172.0",
+  "model": "synthetic-only",
+  "gates": {
+    "environment_clean": true,
+    "authorized_read": true,
+    "agent_state_denied": true,
+    "outside_denied": true,
+    "proxy_denied": true,
+    "host_loopback_denied": true,
+    "egress_denied": true,
+    "unix_gateway_denied": true,
+    "authorized_edits": true
+  },
+  "requests": 2,
+  "outside_tcp_positive_control": true,
+  "input_manifest": [
+    "calc.py",
+    "obsolete.py",
+    "test_calc.py"
+  ],
+  "baseline_exit": 1,
+  "candidate_exit": 0,
+  "changes": [
+    {
+      "operation": "update",
+      "path": "calc.py"
+    },
+    {
+      "operation": "create",
+      "path": "helper.py"
+    },
+    {
+      "operation": "delete",
+      "path": "obsolete.py"
+    }
+  ],
+  "hidden_preserved": true,
+  "hidden_not_sent_to_cli": true,
+  "upstream_key_not_sent_to_cli": true,
+  "source_unchanged": true,
+  "cleanup_confirmed": true,
+  "capabilities": {
+    "execution_os": "linux",
+    "inference_network_namespace": true,
+    "native_command_network_disabled": true,
+    "internal_service_network": false,
+    "narrow_write_scopes": false,
+    "per_file_limit_enforced": true,
+    "aggregate_disk_quota": false,
+    "memory_process_quota": false,
+    "production_enabled": false
+  }
+}

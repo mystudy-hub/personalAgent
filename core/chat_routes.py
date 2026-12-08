@@ -145,12 +145,13 @@ def chat_router(manager, memory, model, chat_settings):
 
     @router.post("/chat")
     async def chat(body: ChatInput):
-        if body.mode == "task" and model is None:
-            raise HTTPException(503, "Configure the host Main model to submit Chat task drafts")
-        if body.mode == "task" and (
-            body.project_id is None or not await asyncio.to_thread(manager.project_exists, body.project_id)
-        ):
-            raise HTTPException(404, "Project not found")
+        project_cfg = None
+        if body.mode == "task":
+            if body.project_id is None or not await asyncio.to_thread(manager.project_exists, body.project_id):
+                raise HTTPException(404, "Project not found")
+            project_cfg = await asyncio.to_thread(manager.get_project_config, body.project_id)
+            if project_cfg is None and model is None:
+                raise HTTPException(503, "Configure the host Main model to submit legacy CSV Chat task drafts")
         instructions = "Answer the user's question. You have no tools or repository access."
         if body.mode == "answer":
             prefs = await asyncio.to_thread(memory.search, category="user", limit=10)
@@ -171,8 +172,12 @@ def chat_router(manager, memory, model, chat_settings):
             raise HTTPException(502, str(error)) from error
         except ValidationError as error:
             raise HTTPException(502, "Chat model returned an invalid draft") from error
-        return {"kind": "draft", "draft": draft.model_dump() | {
-            "project_id": body.project_id, "submission_key": uuid4().hex, "model_plan": True,
-        }}
+        return {
+            "kind": "draft",
+            "plan_mode": "editable_dag" if project_cfg is not None else "legacy_model_plan",
+            "draft": draft.model_dump() | {
+                "project_id": body.project_id, "submission_key": uuid4().hex, "model_plan": True,
+            },
+        }
 
     return router

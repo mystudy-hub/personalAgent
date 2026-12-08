@@ -12,10 +12,19 @@ from core.external_review_adapter import ExternalReviewAdapter
 
 
 async def verify(args):
-    adapter = ExternalReviewAdapter(args.engine, args.distro, args.user, expected_version=args.version)
+    adapter = ExternalReviewAdapter(
+        args.engine, args.distro, args.user,
+        expected_version=args.version,
+        readonly_tools=args.readonly_tools,
+    )
     print(json.dumps(await adapter.probe()), flush=True)
     output = await adapter.verify_synthetic_review()
-    print(json.dumps({"engine": args.engine, "verdict": "pass", "usage": output.usage}), flush=True)
+    print(json.dumps({
+        "engine": args.engine,
+        "readonly_tools": args.readonly_tools,
+        "verdict": "pass",
+        "usage": output.usage,
+    }), flush=True)
 
 
 def main():
@@ -24,6 +33,8 @@ def main():
     parser.add_argument("--distro", default="pa-worker")
     parser.add_argument("--user", default="paworker")
     parser.add_argument("--version", required=True)
+    parser.add_argument("--readonly-tools", action="store_true",
+                        help="Verify opt-in read-only tool review mode (supported for pi)")
     asyncio.run(verify(parser.parse_args()))
 
 

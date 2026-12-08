@@ -27,7 +27,18 @@ from core.memory_gateway import MemoryGateway
 from core.memory_guard import evaluate_plan_guards
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CleanupUnconfirmed, CodexAdapter
+from core.execution_options import (
+    ExecutionOption,
+    display_target_label,
+    infer_cli_family,
+    infer_runtime,
+    normalize_target_id,
+)
 from core.external_review_adapter import ExternalReviewAdapter
+from core.windows_acp_adapter import WindowsACPAdapter
+from core.windows_cli_adapter import WindowsCLIAdapter
+from core.windows_cli_discovery import discover_windows_cli
+from core.windows_review_adapter import WindowsReviewAdapter
 from core.github_metadata import GitHubMetadata, MetadataUnavailable
 from core.orchestrator import (
     AnyPlanParameters,
@@ -40,7 +51,9 @@ from core.orchestrator import (
     validate_and_order_plan,
 )
 from core.plan_preflight import preflight_plan
-from core.project_inspector import inspect_project_structure, validate_repo_relative_path
+from core.project_inspector import (
+    expand_allowed_paths, inspect_project_structure, normalize_allowed_path, validate_repo_relative_path,
+)
 from core.service_config import decimal_setting, integer_setting, object_setting, service_port
 from core.task_manager import TERMINAL, Conflict, TaskManager
 from core.task_observer import (
@@ -79,6 +92,24 @@ class ProjectConfigInput(BaseModel):
     allowed_paths: list[ShortText] = Field(min_length=1, max_length=100)
     coding_engine: ShortText | None = None
     review_engine: ShortText | None = None
+    allow_cross_runtime_fallback: bool = False
+    allowed_runtimes: list[Literal["wsl", "windows"]] | None = None
+    regression_runtime: Literal["wsl", "windows"] = "wsl"
+
+
+class PlanProfileInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: ShortText
+    preset: Literal["standard", "parallel"] = "standard"
+    include_research: bool = False
+    coding_engine: ShortText | None = None
+    coding_mode: Literal["auto", "prefer", "lock"] = "auto"
+    review_engine: ShortText | None = None
+    review_mode: Literal["auto", "prefer", "lock"] = "auto"
+    require_failing_baseline: bool = True
+    default_target_files: list[ShortText] = Field(default_factory=list, max_length=100)
+    default_parallel_groups: list[list[ShortText]] = Field(default_factory=list, max_length=10)
 
 
 class TaskFields(BaseModel):
@@ -227,20 +258,88 @@ def create_app() -> FastAPI:
     github = GitHubMetadata(object_setting("PA_GITHUB_REPOSITORIES"),
                             os.environ.get("PA_GITHUB_METADATA_TOKEN", ""))
     csv_worker = None
-    extra_reviewers: list[ExternalReviewAdapter] = []
+    win_coding_candidates: list[WindowsCLIAdapter | WindowsACPAdapter] = []
+    extra_reviewers: list[ExternalReviewAdapter | WindowsReviewAdapter | WindowsACPAdapter] = []
+    unavailable_options: list[ExecutionOption] = []
     review_cli_projects = object_setting("PA_REVIEW_CLI_PROJECTS")
-    if (review_cli_projects.keys() - {"agy", "pi"} or not all(
-        isinstance(projects, list) and all(isinstance(item, str) and bool(item.strip()) for item in projects)
-        for projects in review_cli_projects.values()
-    )):
-        raise ValueError("PA_REVIEW_CLI_PROJECTS must map agy or pi to lists of authorized project IDs")
-    review_project_grants = {engine: frozenset(item.strip() for item in ids) for engine, ids in review_cli_projects.items()}
+    normalized_review_cli_projects: dict[str, list[str]] = {}
+    for raw_engine, projects in review_cli_projects.items():
+        norm_engine = normalize_target_id(raw_engine) or raw_engine
+        if (
+            norm_engine not in {"agy", "pi", "win-codex", "win-pi", "win-claude-code", "win-agy"}
+            or not isinstance(projects, list)
+            or not all(isinstance(item, str) and bool(item.strip()) for item in projects)
+        ):
+            raise ValueError(
+                "PA_REVIEW_CLI_PROJECTS must map agy, pi, win-codex, win-pi, win-claude-code, or win-agy to lists of authorized project IDs"
+            )
+        normalized_review_cli_projects.setdefault(norm_engine, []).extend(item.strip() for item in projects)
+    review_project_grants = {
+        engine: frozenset(ids) for engine, ids in normalized_review_cli_projects.items()
+    }
+    coding_cli_projects = object_setting("PA_CODING_CLI_PROJECTS")
+    normalized_coding_cli_projects: dict[str, list[str]] = {}
+    for raw_engine, projects in coding_cli_projects.items():
+        norm_engine = normalize_target_id(raw_engine) or raw_engine
+        if (
+            norm_engine not in {"win-codex", "win-pi", "win-claude-code", "win-agy"}
+            or not isinstance(projects, list)
+            or not all(isinstance(item, str) and bool(item.strip()) for item in projects)
+        ):
+            raise ValueError(
+                "PA_CODING_CLI_PROJECTS must map win-codex, win-pi, win-claude-code, or win-agy to lists of authorized project IDs"
+            )
+        normalized_coding_cli_projects.setdefault(norm_engine, []).extend(item.strip() for item in projects)
+    coding_project_grants = {
+        engine: frozenset(ids) for engine, ids in normalized_coding_cli_projects.items()
+    }
+    win_ro_dirs: dict[str, list[str]] = {}
+    for env_name in ("PA_WIN_REVIEW_READONLY_DIRS", "PA_WIN_CLI_READONLY_DIRS"):
+        raw_map = object_setting(env_name)
+        for raw_engine, dirs in raw_map.items():
+            norm_engine = normalize_target_id(raw_engine) or raw_engine
+            if (
+                norm_engine not in {"win-codex", "win-pi", "win-claude-code", "win-agy"}
+                or not isinstance(dirs, list)
+                or not all(isinstance(d, str) and d.strip() for d in dirs)
+            ):
+                raise ValueError(
+                    f"{env_name} must map win-codex, win-pi, win-claude-code, or win-agy to lists of directory paths"
+                )
+            win_ro_dirs.setdefault(norm_engine, []).extend(d.strip() for d in dirs)
+    win_python_raw = os.environ.get("PA_WIN_PYTHON_ROOT", "").strip()
+    windows_python: Path | None = None
+    if win_python_raw:
+        win_py_path = Path(win_python_raw)
+        if (
+            not win_py_path.is_absolute()
+            or not (win_py_path / "python.exe").is_file()
+            or not (win_py_path / "Lib").is_dir()
+            or not (win_py_path / "DLLs").is_dir()
+        ):
+            raise ValueError("PA_WIN_PYTHON_ROOT must point to an absolute full Windows CPython installation")
+        windows_python = win_py_path.resolve(strict=True)
     review_probe_timeout = integer_setting("PA_REVIEW_PROBE_TIMEOUT_SECONDS", 20, 2)
+    coding_probe_timeout = integer_setting("PA_CODING_PROBE_TIMEOUT_SECONDS", 20, 2)
+    raw_readonly_tools = os.environ.get("PA_REVIEW_READONLY_TOOLS", "0").strip()
+    if raw_readonly_tools not in {"0", "1"}:
+        raise ValueError("PA_REVIEW_READONLY_TOOLS must be '0' or '1'")
+    review_readonly_tools = raw_readonly_tools == "1"
+    raw_win_trusted = os.environ.get("PA_WIN_TRUSTED_DIRECT", "0").strip()
+    if raw_win_trusted not in {"0", "1"}:
+        raise ValueError("PA_WIN_TRUSTED_DIRECT must be '0' or '1'")
+    windows_trusted_direct = raw_win_trusted == "1"
+    raw_win_trusted_verify = os.environ.get("PA_WIN_TRUSTED_VERIFY_REVIEW", "0").strip()
+    if raw_win_trusted_verify not in {"0", "1"}:
+        raise ValueError("PA_WIN_TRUSTED_VERIFY_REVIEW must be '0' or '1'")
+    windows_trusted_verify_review = raw_win_trusted_verify == "1"
     coding_engines, review_engines = [], []
     cross_engine_review = True
+    adapters = []
     worker_distro = os.environ.get("PA_WSL_WORKER_DISTRO")
     worker_user = os.environ.get("PA_WSL_WORKER_USER")
     worker_projects = object_setting("PA_CSV_WORKER_PROJECTS")
+    codex_adapter = None
     if worker_distro or worker_user or worker_projects:
         if not worker_distro or not worker_user or not all(
             isinstance(binding, list) and len(binding) == 2
@@ -257,67 +356,307 @@ def create_app() -> FastAPI:
             if review_version and review_project_grants.get(engine):
                 extra_reviewers.append(ExternalReviewAdapter(
                     engine, worker_distro, worker_user, expected_version=review_version,
+                    readonly_tools=(review_readonly_tools and engine == "pi"),
                 ))
         if os.environ.get("PA_WSL_CLAUDE_ENABLED") == "1":
             claude_version = os.environ.get("PA_WSL_CLAUDE_VERSION", DEFAULT_CLAUDE_VERSION)
-            adapters.append(ClaudeCodeAdapter(worker_distro, worker_user, expected_version=claude_version))
-        default_review_order = ",".join(["claude_code", "codex", *(item.engine_id for item in extra_reviewers)])
-        coding_order = tuple(e.strip() for e in os.environ.get("PA_CODING_ENGINES", "codex,claude_code").split(",") if e.strip())
-        review_order = tuple(e.strip() for e in os.environ.get("PA_REVIEW_ENGINES", default_review_order).split(",") if e.strip())
-        extra_reviewers = [item for item in extra_reviewers if item.engine_id in review_order]
-        policy = RoutePolicy(coding_order=coding_order, review_order=review_order)
-        if len(adapters) > 1:
-            router = AgentRouter(
-                adapters, policy=policy,
+            adapters.append(ClaudeCodeAdapter(
+                worker_distro, worker_user, expected_version=claude_version,
+                readonly_tools=review_readonly_tools,
+            ))
+
+    def _register_windows_cli(
+        cli_family: Literal["codex", "pi", "claude_code", "agy"],
+        target_id: str,
+        display_name: str,
+        exe_var: str,
+        cfg_var: str,
+        version_var: str,
+        entry_var: str | None = None,
+    ) -> None:
+        exe_raw = os.environ.get(exe_var, "").strip()
+        cfg_raw = os.environ.get(cfg_var, "").strip()
+        ver_raw = os.environ.get(version_var, "").strip() or None
+        entry_raw = os.environ.get(entry_var, "").strip() if entry_var else ""
+        c_grants = coding_project_grants.get(target_id)
+        r_grants = review_project_grants.get(target_id)
+        explicitly_mentioned = bool(exe_raw or cfg_raw or entry_raw or c_grants or r_grants)
+
+        discovered_exe: Path | None = None
+        discovered_entry: Path | None = None
+        if windows_trusted_direct and not exe_raw:
+            found = discover_windows_cli(cli_family)
+            if found is not None:
+                discovered_exe, discovered_entry = found
+
+        if not explicitly_mentioned and discovered_exe is None:
+            return
+
+        coding_requested = bool(c_grants) or (windows_trusted_direct and target_id not in coding_project_grants)
+        review_requested = bool(r_grants) or (windows_trusted_direct and target_id not in review_project_grants)
+        req_roles = tuple(r for r, enabled in (("coding", coding_requested), ("review", review_requested)) if enabled)
+        auth_union = tuple(sorted((c_grants or frozenset()) | (r_grants or frozenset())))
+        if windows_trusted_direct:
+            if cli_family == "agy":
+                default_exec_mode = "trusted_direct_acp_coding" if "coding" in req_roles else "trusted_direct_acp_review"
+            else:
+                default_exec_mode = "trusted_direct_coding" if "coding" in req_roles else "trusted_direct_review"
+        elif cli_family == "agy":
+            default_exec_mode = "acp_coding" if "coding" in req_roles else "acp_review"
+        else:
+            default_exec_mode = (
+                ("proposal_coding" if cli_family == "codex" else "sandboxed_agent")
+                if "coding" in req_roles
+                else "evidence_review"
             )
-            csv_worker = (router, worker_distro, worker_user, worker_projects)
-            coding_engines, review_engines = router.configured_role_engines()
-            cross_engine_review = router.policy.require_cross_engine_review
+
+        exe_path = Path(exe_raw) if exe_raw else discovered_exe
+        cfg_path = Path(cfg_raw) if cfg_raw else None
+        entry_path = Path(entry_raw) if entry_raw else discovered_entry
+
+        if exe_path is None or (not windows_trusted_direct and cfg_path is None):
+            unavailable_options.append(ExecutionOption(
+                id=target_id, runtime="windows", cli_family=cli_family, display_name=display_name,
+                roles=req_roles or ("coding", "review"), version=ver_raw, execution_mode=default_exec_mode,
+                available=False, unavailable_reason=f"缺少 {exe_var} 或 {cfg_var} 配置",
+                authorized_projects=auth_union if not windows_trusted_direct else None,
+            ))
+            return
+        if not coding_requested and not review_requested:
+            unavailable_options.append(ExecutionOption(
+                id=target_id, runtime="windows", cli_family=cli_family, display_name=display_name,
+                roles=("coding", "review"), version=ver_raw, execution_mode=default_exec_mode,
+                available=False,
+                unavailable_reason=f"PA_CODING_CLI_PROJECTS / PA_REVIEW_CLI_PROJECTS 未为 {target_id} 授权任何项目",
+                authorized_projects=(),
+            ))
+            return
+        try:
+            extra_ro = tuple(Path(item) for item in dict.fromkeys(win_ro_dirs.get(target_id, ())))
+            if cli_family == "agy":
+                if coding_requested:
+                    win_coding_candidates.append(WindowsACPAdapter(
+                        "agy",
+                        exe_path,
+                        cfg_path,
+                        entry_script=entry_path,
+                        expected_version=ver_raw,
+                        extra_readonly_dirs=extra_ro,
+                        use_appcontainer=not windows_trusted_direct,
+                        coding_enabled=True,
+                        review_enabled=False,
+                        trusted_direct=windows_trusted_direct,
+                    ))
+                if review_requested:
+                    extra_reviewers.append(WindowsACPAdapter(
+                        "agy",
+                        exe_path,
+                        cfg_path,
+                        entry_script=entry_path,
+                        expected_version=ver_raw,
+                        extra_readonly_dirs=extra_ro,
+                        use_appcontainer=not windows_trusted_direct,
+                        coding_enabled=False,
+                        review_enabled=True,
+                        trusted_direct=windows_trusted_direct,
+                    ))
+            else:
+                if coding_requested:
+                    win_coding_candidates.append(WindowsCLIAdapter(
+                        cli_family,
+                        exe_path,
+                        cfg_path,
+                        entry_script=entry_path,
+                        expected_version=ver_raw,
+                        extra_readonly_dirs=extra_ro,
+                        use_appcontainer=not windows_trusted_direct,
+                        coding_enabled=True,
+                        review_enabled=False,
+                        trusted_direct=windows_trusted_direct,
+                    ))
+                if review_requested:
+                    extra_reviewers.append(WindowsReviewAdapter(
+                        cli_family,
+                        exe_path,
+                        cfg_path,
+                        entry_script=entry_path,
+                        expected_version=ver_raw,
+                        extra_readonly_dirs=extra_ro,
+                        use_appcontainer=not windows_trusted_direct,
+                        trusted_direct=windows_trusted_direct,
+                    ))
+        except ValueError as err:
+            unavailable_options.append(ExecutionOption(
+                id=target_id, runtime="windows", cli_family=cli_family, display_name=display_name,
+                roles=req_roles or ("coding", "review"), version=ver_raw, execution_mode=default_exec_mode,
+                available=False, unavailable_reason=str(err),
+                authorized_projects=auth_union if not windows_trusted_direct else None,
+            ))
+
+    _register_windows_cli(
+        "codex", "win-codex", "Windows · Codex",
+        "PA_WIN_CODEX_EXE", "PA_WIN_CODEX_CONFIG", "PA_WIN_CODEX_VERSION", entry_var="PA_WIN_CODEX_ENTRY_SCRIPT",
+    )
+    _register_windows_cli(
+        "claude_code", "win-claude-code", "Windows · Claude Code",
+        "PA_WIN_CLAUDE_EXE", "PA_WIN_CLAUDE_CONFIG", "PA_WIN_CLAUDE_VERSION", entry_var="PA_WIN_CLAUDE_ENTRY_SCRIPT",
+    )
+    _register_windows_cli(
+        "pi", "win-pi", "Windows · Pi",
+        "PA_WIN_PI_EXE", "PA_WIN_PI_CONFIG", "PA_WIN_PI_VERSION", entry_var="PA_WIN_PI_ENTRY_SCRIPT",
+    )
+    _register_windows_cli(
+        "agy", "win-agy", "Windows · Agy",
+        "PA_WIN_AGY_EXE", "PA_WIN_AGY_CONFIG", "PA_WIN_AGY_VERSION", entry_var="PA_WIN_AGY_ENTRY_SCRIPT",
+    )
+
+    default_coding_order = ",".join(["codex", "claude_code", *(item.engine_id for item in win_coding_candidates)])
+    default_review_order = ",".join(["claude_code", "codex", *(item.engine_id for item in extra_reviewers)])
+    coding_order = tuple(
+        normalized
+        for e in os.environ.get("PA_CODING_ENGINES", default_coding_order).split(",")
+        if e.strip()
+        for normalized in (normalize_target_id(e) or e.strip(),)
+    )
+    review_order = tuple(
+        normalized
+        for e in os.environ.get("PA_REVIEW_ENGINES", default_review_order).split(",")
+        if e.strip()
+        for normalized in (normalize_target_id(e) or e.strip(),)
+    )
+    win_coding_candidates = [item for item in win_coding_candidates if item.engine_id in coding_order]
+    extra_reviewers = [item for item in extra_reviewers if item.engine_id in review_order]
+    policy = RoutePolicy(coding_order=coding_order, review_order=review_order)
+    active_router: AgentRouter | None = None
+    if len(adapters) > 1 or (not adapters and (win_coding_candidates or extra_reviewers or unavailable_options)):
+        active_router = AgentRouter(
+            adapters, policy=policy,
+            coding_project_grants=coding_project_grants,
+            review_project_grants=review_project_grants,
+            unavailable_options=unavailable_options,
+        )
+        coding_engines, review_engines = active_router.configured_role_engines()
+        cross_engine_review = active_router.policy.require_cross_engine_review
+        if codex_adapter is not None:
+            csv_worker = (active_router, worker_distro, worker_user, worker_projects)
+    elif codex_adapter is not None:
+        if unavailable_options or win_coding_candidates:
+            active_router = AgentRouter(
+                adapters, policy=policy,
+                coding_project_grants=coding_project_grants,
+                review_project_grants=review_project_grants,
+                unavailable_options=unavailable_options,
+            )
+            csv_worker = (active_router, worker_distro, worker_user, worker_projects)
+            coding_engines, review_engines = active_router.configured_role_engines()
+            cross_engine_review = active_router.policy.require_cross_engine_review
         else:
             csv_worker = (codex_adapter, worker_distro, worker_user, worker_projects)
             coding_engines = ["codex"]
+    default_router = active_router
     default_worker = csv_worker
     default_role_engines = coding_engines, review_engines
+    startup_unavailable = list(unavailable_options)
 
     async def verify_reviewer(adapter):
         await adapter.probe()
+        if getattr(adapter, "trusted_direct", False) and not windows_trusted_verify_review:
+            return
         await adapter.verify_synthetic_review()
 
     @asynccontextmanager
     async def lifespan(_app):
-        nonlocal csv_worker, coding_engines, review_engines
+        nonlocal csv_worker, coding_engines, review_engines, active_router, startup_unavailable, cross_engine_review
         signal.bind()
         manager.migrate()
         try:
-            if extra_reviewers:
+            if win_coding_candidates or extra_reviewers:
+                active_router = default_router
                 csv_worker = default_worker
                 coding_engines, review_engines = default_role_engines
-                probes = await asyncio.gather(
-                    *(asyncio.wait_for(verify_reviewer(item), timeout=review_probe_timeout) for item in extra_reviewers),
-                    return_exceptions=True,
+                startup_unavailable = list(unavailable_options)
+                coding_probes, review_probes = await asyncio.gather(
+                    asyncio.gather(
+                        *(asyncio.wait_for(item.probe(), timeout=coding_probe_timeout) for item in win_coding_candidates),
+                        return_exceptions=True,
+                    ),
+                    asyncio.gather(
+                        *(asyncio.wait_for(verify_reviewer(item), timeout=review_probe_timeout) for item in extra_reviewers),
+                        return_exceptions=True,
+                    ),
                 )
-                verified = {}
-                for item, result in zip(extra_reviewers, probes, strict=True):
+                verified_coding: list[WindowsCLIAdapter] = []
+                for item, result in zip(win_coding_candidates, coding_probes, strict=True):
+                    if isinstance(result, CleanupUnconfirmed):
+                        logger.error("Coding CLI %s startup verification left unconfirmed cleanup", item.engine_id)
+                        raise result
+                    if isinstance(result, (OSError, RuntimeError, TimeoutError, ValueError)):
+                        logger.warning("Coding CLI %s did not pass startup verification (%s)",
+                                       item.engine_id, type(result).__name__)
+                        grants = coding_project_grants.get(item.engine_id)
+                        startup_unavailable.append(ExecutionOption(
+                            id=item.engine_id,
+                            runtime=getattr(item, "runtime", None) if isinstance(getattr(item, "runtime", None), str) else (infer_runtime(item.engine_id) or "windows"),
+                            cli_family=getattr(item, "cli_family", None) if isinstance(getattr(item, "cli_family", None), str) else (infer_cli_family(item.engine_id) or item.engine_id),
+                            display_name=display_target_label(item.engine_id),
+                            roles=("coding",),
+                            version=getattr(item, "expected_version", None),
+                            execution_mode=getattr(item, "execution_mode", "sandboxed_agent"),
+                            available=False,
+                            unavailable_reason=f"启动验证失败 ({type(result).__name__}): {str(result)[:160]}",
+                            authorized_projects=tuple(sorted(grants)) if grants is not None else None,
+                        ))
+                        continue
+                    if isinstance(result, BaseException):
+                        raise result
+                    verified_coding.append(item)
+
+                verified_reviewers = {}
+                for item, result in zip(extra_reviewers, review_probes, strict=True):
                     if isinstance(result, CleanupUnconfirmed):
                         logger.error("Review CLI %s startup verification left unconfirmed cleanup", item.engine_id)
                         raise result
                     if isinstance(result, (OSError, RuntimeError, TimeoutError, ValueError)):
                         logger.warning("Review CLI %s did not pass startup verification (%s)",
                                        item.engine_id, type(result).__name__)
+                        grants = review_project_grants.get(item.engine_id)
+                        startup_unavailable.append(ExecutionOption(
+                            id=item.engine_id,
+                            runtime=getattr(item, "runtime", None) if isinstance(getattr(item, "runtime", None), str) else (infer_runtime(item.engine_id) or "wsl"),
+                            cli_family=getattr(item, "cli_family", None) if isinstance(getattr(item, "cli_family", None), str) else (infer_cli_family(item.engine_id) or item.engine_id),
+                            display_name=display_target_label(item.engine_id),
+                            roles=("review",),
+                            version=getattr(item, "expected_version", None),
+                            execution_mode="evidence_review",
+                            available=False,
+                            unavailable_reason=f"启动验证失败 ({type(result).__name__}): {str(result)[:160]}",
+                            authorized_projects=tuple(sorted(grants)) if grants is not None else None,
+                        ))
                         continue
                     if isinstance(result, BaseException):
                         raise result
-                    verified[item.engine_id] = item
-                if verified:
-                    router = AgentRouter(adapters, policy=policy, review_adapters=verified,
-                                         review_project_grants=review_project_grants)
-                    csv_worker = (router, worker_distro, worker_user, worker_projects)
-                    coding_engines, review_engines = router.configured_role_engines()
+                    verified_reviewers[item.engine_id] = item
+
+                if verified_coding or verified_reviewers or startup_unavailable:
+                    active_router = AgentRouter(
+                        [*adapters, *verified_coding],
+                        policy=policy,
+                        review_adapters=verified_reviewers,
+                        coding_project_grants=coding_project_grants,
+                        review_project_grants=review_project_grants,
+                        unavailable_options=startup_unavailable,
+                    )
+                    coding_engines, review_engines = active_router.configured_role_engines()
+                    cross_engine_review = active_router.policy.require_cross_engine_review
+                    if codex_adapter is not None:
+                        csv_worker = (active_router, worker_distro, worker_user, worker_projects)
             async with asyncio.TaskGroup() as group:
                 pool = WorkerPool(group, manager, signal, step_seconds=step_seconds,
                                   lease_seconds=lease_seconds, model=model, review_grants=review_grants,
                                   model_call_limit=model_call_limit, memory_grants=memory_grants,
-                                  csv_worker=csv_worker)
+                                  csv_worker=csv_worker, router=active_router,
+                                  windows_python=windows_python,
+                                  windows_trusted_direct=windows_trusted_direct)
                 _app.state.worker_pool = pool
                 for _ in range(workers):
                     pool.register()
@@ -368,13 +707,91 @@ def create_app() -> FastAPI:
 
     @app.get("/system/capabilities")
     def system_capabilities():
+        engine_health: dict[str, dict] = {}
+        exec_options: list[dict] = []
+        if active_router is not None:
+            engine_health = active_router.engine_health()
+            exec_options = active_router.execution_options()
+        elif csv_worker is not None:
+            router_or_adapter = csv_worker[0]
+            if isinstance(router_or_adapter, AgentRouter):
+                engine_health = router_or_adapter.engine_health()
+                exec_options = router_or_adapter.execution_options()
+            else:
+                eng = getattr(router_or_adapter, "engine_id", "codex")
+                rt = infer_runtime(eng) or "wsl"
+                fam = infer_cli_family(eng) or eng
+                engine_health = {
+                    eng: {
+                        "roles": ["coding"],
+                        "status": "ready",
+                        "coding_cooling_down": False,
+                        "coding_cooldown_remaining": 0.0,
+                        "review_cooling_down": False,
+                        "review_cooldown_remaining": 0.0,
+                        "runtime": rt,
+                        "cli_family": fam,
+                        "display_name": display_target_label(eng, runtime=rt, cli_family=fam),
+                    }
+                }
+                exec_options = [
+                    ExecutionOption(
+                        id=eng,
+                        runtime=rt,
+                        cli_family=fam,
+                        display_name=display_target_label(eng, runtime=rt, cli_family=fam),
+                        roles=("coding",),
+                        version=getattr(router_or_adapter, "expected_version", None),
+                        execution_mode="sandboxed_agent",
+                    ).to_dict()
+                    | {
+                        "status": "ready",
+                        "coding_cooling_down": False,
+                        "coding_cooldown_remaining": 0.0,
+                        "review_cooling_down": False,
+                        "review_cooldown_remaining": 0.0,
+                    }
+                ]
+        elif startup_unavailable:
+            exec_options = [
+                opt.to_dict()
+                | {
+                    "available": False,
+                    "status": "unavailable",
+                    "coding_cooling_down": False,
+                    "coding_cooldown_remaining": 0.0,
+                    "review_cooling_down": False,
+                    "review_cooldown_remaining": 0.0,
+                }
+                for opt in startup_unavailable
+            ]
+        supported_runtimes = [
+            rt for rt in ("wsl", "windows")
+            if any(opt.get("available") and opt.get("runtime") == rt for opt in exec_options)
+        ]
+        regression_runtimes = [
+            *([ "wsl" ] if csv_worker is not None else []),
+            *([ "windows" ] if (windows_python is not None or windows_trusted_direct) else []),
+        ]
         return {
-            "worker_configured": csv_worker is not None,
+            "worker_configured": csv_worker is not None or bool(coding_engines) or bool(review_engines),
+            "windows_trusted_direct": windows_trusted_direct,
             "available_engines": list(dict.fromkeys(coding_engines + review_engines)),
             "coding_engines": coding_engines,
             "review_engines": review_engines,
+            "engine_health": engine_health,
+            "execution_options": exec_options,
+            "supported_runtimes": supported_runtimes,
+            "regression_runtimes": regression_runtimes,
+            "coding_cli_projects": {engine: sorted(coding_project_grants[engine]) for engine in coding_engines
+                                    if engine in coding_project_grants},
             "review_cli_projects": {engine: sorted(review_project_grants[engine]) for engine in review_engines
                                     if engine in review_project_grants},
+            "review_readonly_tools": review_readonly_tools,
+            "review_readonly_engines": [
+                engine for engine in review_engines
+                if review_readonly_tools and engine in {"claude_code", "pi"}
+            ],
             "default_coding_order": coding_engines,
             "default_review_order": review_engines,
             "require_cross_engine_review": cross_engine_review,
@@ -389,6 +806,76 @@ def create_app() -> FastAPI:
                 "max_max_bytes": MAX_OBSERVE_MAX_BYTES,
             },
         }
+
+    @app.post("/system/workers/probe")
+    async def probe_workers():
+        from core.repo_execution import WslRepoAdapter
+
+        targets: list[tuple[str, object]] = []
+        if csv_worker is not None:
+            _router_or_adapter, distro, user, _projects = csv_worker
+            targets.append(("repo", WslRepoAdapter(distro, user)))
+        if active_router is not None:
+            for eng, adapter in active_router.all_adapters().items():
+                targets.append((eng, adapter))
+        elif csv_worker is not None:
+            router_or_adapter = csv_worker[0]
+            if isinstance(router_or_adapter, AgentRouter):
+                for eng, adapter in router_or_adapter.all_adapters().items():
+                    targets.append((eng, adapter))
+            else:
+                eng = getattr(router_or_adapter, "engine_id", "codex")
+                targets.append((eng, router_or_adapter))
+        if not targets:
+            return {"worker_configured": False, "results": []}
+
+        async def _probe_one(name: str, adapter) -> dict:
+            runtime = (
+                "wsl"
+                if name == "repo"
+                else (active_router.option_runtime(name) if active_router else (infer_runtime(name) or "wsl"))
+            )
+            cli_family = (
+                "repo"
+                if name == "repo"
+                else (active_router.option_cli_family(name) if active_router else (infer_cli_family(name) or name))
+            )
+            try:
+                report = await asyncio.wait_for(adapter.probe(), timeout=30.0)
+                if active_router is not None and name != "repo":
+                    if name in coding_engines:
+                        active_router.report("coding", name, available=True)
+                    if name in review_engines:
+                        active_router.report("review", name, available=True)
+                elif csv_worker is not None and isinstance(csv_worker[0], AgentRouter) and name != "repo":
+                    if name in coding_engines:
+                        csv_worker[0].report("coding", name, available=True)
+                    if name in review_engines:
+                        csv_worker[0].report("review", name, available=True)
+                return {
+                    "engine": name,
+                    "runtime": runtime,
+                    "cli_family": cli_family,
+                    "ok": True,
+                    "uid": report.get("uid") if isinstance(report, dict) else None,
+                    "version": report.get("version") if isinstance(report, dict) else None,
+                    "protocol": report.get("protocol") if isinstance(report, dict) else None,
+                    "error": None,
+                }
+            except Exception as exc:
+                return {
+                    "engine": name,
+                    "runtime": runtime,
+                    "cli_family": cli_family,
+                    "ok": False,
+                    "uid": None,
+                    "version": None,
+                    "protocol": None,
+                    "error": str(exc)[:300],
+                }
+
+        results = await asyncio.gather(*[_probe_one(name, adapter) for name, adapter in targets])
+        return {"worker_configured": True, "results": list(results)}
 
     catalog_inflight: dict[str, asyncio.Task] = {}
 
@@ -453,22 +940,82 @@ def create_app() -> FastAPI:
 
     @app.put("/projects/{project_id}/config")
     def set_project_config(project_id: str, body: ProjectConfigInput):
-        if body.review_engine in {"agy", "pi"} and project_id not in review_project_grants.get(body.review_engine, frozenset()):
-            raise HTTPException(422, f"Review CLI {body.review_engine!r} is not authorized for project {project_id!r}")
+        norm_coding = normalize_target_id(body.coding_engine)
+        norm_review = normalize_target_id(body.review_engine)
+        win_cli_ids = {"win-codex", "win-pi", "win-claude-code", "win-agy"}
+        if norm_coding in win_cli_ids:
+            if (not windows_trusted_direct or norm_coding in coding_project_grants) and (
+                project_id not in coding_project_grants.get(norm_coding, frozenset())
+            ):
+                raise HTTPException(422, f"Coding CLI {norm_coding!r} is not authorized for project {project_id!r}")
+        if norm_review in {"agy", "pi"} | win_cli_ids:
+            enforced_grant = (norm_review in {"agy", "pi"}) or (not windows_trusted_direct) or (norm_review in review_project_grants)
+            if enforced_grant and project_id not in review_project_grants.get(norm_review, frozenset()):
+                raise HTTPException(422, f"Review CLI {norm_review!r} is not authorized for project {project_id!r}")
+        if body.regression_runtime == "windows":
+            if windows_trusted_direct:
+                if not body.test_command or not body.test_command[0].strip() or body.test_command[0].strip().startswith("-"):
+                    raise HTTPException(422, "Windows trusted-direct regression requires a valid test_command executable")
+            else:
+                if windows_python is None:
+                    raise HTTPException(422, "Windows regression requires PA_WIN_PYTHON_ROOT to be configured")
+                if body.test_command[0].strip().lower() not in {"python", "python3", "python.exe", "python3.exe"}:
+                    raise HTTPException(422, "Windows regression currently requires a Python test_command")
         try:
-            clean_paths = [validate_repo_relative_path(p) for p in body.allowed_paths]
+            clean_paths = list(dict.fromkeys(normalize_allowed_path(p) for p in body.allowed_paths))
             return manager.set_project_config(
                 project_id,
                 base_ref=body.base_ref,
                 test_command=body.test_command,
                 allowed_paths=clean_paths,
-                coding_engine=body.coding_engine,
-                review_engine=body.review_engine,
+                coding_engine=norm_coding,
+                review_engine=norm_review,
+                allow_cross_runtime_fallback=body.allow_cross_runtime_fallback,
+                allowed_runtimes=body.allowed_runtimes,
+                regression_runtime=body.regression_runtime,
             )
         except KeyError as error:
             raise HTTPException(404, "Project not found") from error
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
+
+    @app.get("/projects/{project_id}/plan-profiles")
+    def list_project_plan_profiles(project_id: str):
+        try:
+            return manager.list_plan_profiles(project_id)
+        except KeyError as error:
+            raise HTTPException(404, "Project not found") from error
+
+    @app.post("/projects/{project_id}/plan-profiles", status_code=201)
+    def save_project_plan_profile(project_id: str, body: PlanProfileInput):
+        try:
+            clean_targets = [validate_repo_relative_path(p) for p in body.default_target_files]
+            clean_groups = [[validate_repo_relative_path(p) for p in grp] for grp in body.default_parallel_groups if grp]
+            return manager.save_plan_profile(
+                project_id,
+                name=body.name,
+                preset=body.preset,
+                include_research=body.include_research,
+                coding_engine=body.coding_engine,
+                coding_mode=body.coding_mode,
+                review_engine=body.review_engine,
+                review_mode=body.review_mode,
+                require_failing_baseline=body.require_failing_baseline,
+                default_target_files=clean_targets,
+                default_parallel_groups=clean_groups,
+            )
+        except KeyError as error:
+            raise HTTPException(404, "Project not found") from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.delete("/projects/{project_id}/plan-profiles/{profile_id}")
+    def delete_project_plan_profile(project_id: str, profile_id: str):
+        try:
+            manager.delete_plan_profile(project_id, profile_id)
+            return {"deleted": True, "id": profile_id}
+        except KeyError as error:
+            raise HTTPException(404, str(error)) from error
 
     @app.get("/projects/{project_id}/structure")
     def project_structure(project_id: str, ref: str = "HEAD"):
@@ -491,13 +1038,29 @@ def create_app() -> FastAPI:
         except MetadataUnavailable as error:
             raise HTTPException(502, str(error)) from error
 
+    def _authorized_files(project_id: str, cfg: dict) -> list[str]:
+        try:
+            repo = Path(manager.get_project(project_id)["path"])
+            return expand_allowed_paths(repo, cfg["base_ref"], cfg["allowed_paths"])
+        except Exception as error:
+            raise HTTPException(422, "Unable to resolve authorized files at project base_ref") from error
+
+    @app.get("/projects/{project_id}/authorized-files")
+    def project_authorized_files(project_id: str):
+        if not manager.project_exists(project_id):
+            raise HTTPException(404, "Project not found")
+        cfg = manager.get_project_config(project_id)
+        if cfg is None:
+            raise HTTPException(404, "Project execution config not set")
+        return _authorized_files(project_id, cfg)
+
     def _resolve_plan(project_id: str, parameters: PlanParameters | RepoChangeParameters) -> dict:
         allowed_paths = None
         if isinstance(parameters, RepoChangeParameters):
             cfg = manager.get_project_config(project_id)
             if cfg is None:
                 raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
-            allowed_paths = cfg["allowed_paths"]
+            allowed_paths = _authorized_files(project_id, cfg)
         return validated_plan(project_id, parameters, allowed_paths=allowed_paths)
 
     def _run_preflight(request: Request, project_id: str, custom_plan: CustomPlanInput) -> dict:
@@ -505,7 +1068,7 @@ def create_app() -> FastAPI:
         cfg = manager.get_project_config(project_id)
         pool = getattr(request.app.state, "worker_pool", None)
         worker_slots = [slot.view() for slot in pool.slots.values()] if pool is not None else []
-        router_or_adapter = csv_worker[0] if csv_worker is not None else None
+        router_or_adapter = active_router if active_router is not None else (csv_worker[0] if csv_worker is not None else None)
         host_review_available = model is not None and review_grants.get(project_id) == model.endpoint
         return preflight_plan(
             project_id,
@@ -513,10 +1076,13 @@ def create_app() -> FastAPI:
             project_path=Path(project["path"]),
             project_config=cfg,
             router_or_adapter=router_or_adapter,
-            worker_configured=csv_worker is not None,
+            worker_configured=(csv_worker is not None or bool(coding_engines)),
             host_review_available=host_review_available,
             worker_slots=worker_slots,
             review_limit=review_limit,
+            windows_regression_available=(windows_python is not None or windows_trusted_direct),
+            wsl_regression_available=(csv_worker is not None),
+            windows_trusted_direct=windows_trusted_direct,
         )
 
     def _resolve_custom_plan(request: Request, project_id: str, custom_plan: CustomPlanInput) -> tuple[dict, dict]:
@@ -542,19 +1108,23 @@ def create_app() -> FastAPI:
         cfg = await asyncio.to_thread(manager.get_project_config, body.project_id)
         if cfg is None:
             raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
+        allowed_paths = await asyncio.to_thread(_authorized_files, body.project_id, cfg)
         model_answer = None
         if body.use_model and model is not None:
             project = await asyncio.to_thread(manager.get_project, body.project_id)
+            allowed_set = set(allowed_paths)
             try:
-                structure = await asyncio.to_thread(inspect_project_structure, Path(project["path"]))
-                files_preview = structure["files"][:60]
+                structure = await asyncio.to_thread(
+                    inspect_project_structure, Path(project["path"]), ref=cfg["base_ref"],
+                )
+                files_preview = [path for path in structure["files"] if path in allowed_set][:60]
             except Exception:
-                files_preview = cfg["allowed_paths"]
+                files_preview = allowed_paths[:60]
             prompt_payload = json.dumps({
                 "project_id": body.project_id,
                 "title": body.title,
                 "goal": body.goal,
-                "allowed_paths": cfg["allowed_paths"],
+                "allowed_paths": allowed_paths,
                 "target_files": body.target_files or [],
                 "project_files": files_preview,
                 "require_failing_baseline": body.require_failing_baseline,
@@ -574,7 +1144,7 @@ def create_app() -> FastAPI:
             plan = generate_editable_plan(
                 body.project_id,
                 body.goal,
-                allowed_paths=cfg["allowed_paths"],
+                allowed_paths=allowed_paths,
                 target_files=body.target_files,
                 require_failing_baseline=body.require_failing_baseline,
                 model_answer=model_answer,
@@ -591,7 +1161,7 @@ def create_app() -> FastAPI:
                     plan = generate_editable_plan(
                         body.project_id,
                         body.goal,
-                        allowed_paths=cfg["allowed_paths"],
+                        allowed_paths=allowed_paths,
                         target_files=body.target_files,
                         require_failing_baseline=body.require_failing_baseline,
                         preset=body.preset,

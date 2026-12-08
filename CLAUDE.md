@@ -4,11 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 @AGENTS.md
 
-`AGENTS.md` (imported above) holds the mini-trellis memory rules that Codex reads too. By default Claude Code stops loading `AGENTS.md` on its own once a `CLAUDE.md` exists, so keep the import. mini-trellis is wired for Codex only (`.codex/`, `.agents/skills/`). If `/mini-trellis:remember` is not available in a session, follow `.agents/skills/mini-trellis-remember/SKILL.md` directly; it ends by running `.trellis/scripts/add_session.py`.
+`AGENTS.md` (imported above) holds the shared mini-trellis memory rules. By default Claude Code stops loading `AGENTS.md` on its own once a `CLAUDE.md` exists, so keep the import. Project-local mini-trellis 0.4.2 is installed for **Codex, Claude Code, Pi, and Google Antigravity (`agy`)**: `.codex/` and the original `.agents/skills/` were preserved; Claude uses `.claude/settings.json`, `.claude/hooks/`, `.claude/commands/mini-trellis/`, and `.claude/skills/`; Pi uses `.pi/extensions/mini-trellis/index.ts`, `.pi/prompts/`, `.pi/settings.json`, and the shared `.agents/skills/`; Antigravity (`agy`) uses `.agents/hooks.json`, `.agents/hooks/mini-trellis/session-start.py`, and the shared `.agents/skills/`. This is developer-host memory wiring, not additional PA task Worker engines.
+
+Use `/mini-trellis:remember` in a fresh Claude session, `/mini-trellis-remember` in Pi (after `/reload` or a fresh launch) or Antigravity (`agy`, after confirming `/hooks`), and `$mini-trellis-remember` in Codex. All four write to the existing `.trellis/workspace/keda/` journal through the shared recorder. The 2026-12-07 installer and synthetic hook checks passed; real Claude/Pi/Antigravity session loading still needs host startup confirmation. Installation, verification boundaries, and the official repository are documented in `.trellis/spec/guides/mini-memory.md`. If the host command is unavailable, follow `.agents/skills/mini-trellis-remember/SKILL.md` directly; it ends by running `.trellis/scripts/add_session.py`.
 
 ## Project
 
-Personal Agent (PA) is a local-first, single-user multi-CLI agent workbench for Windows 11: a chat front door, a task manager that survives restarts, role-based workers (Research, Coding, Review) decoupled from underlying CLI engines through a unified CLI Adapter Layer and Agent Router (Codex and Claude Code validated on the dedicated WSL2 worker; Pi and agy available as opt-in, project-authorized tool-free WSL2 review adapters gated by startup synthetic probes; DSH, Qoder, and native Windows Coding/full routing remain behind the 6.6 isolation gate), human approval, and delivery of an approved change as a new local Git branch.
+Personal Agent (PA) is a local-first, single-user multi-CLI agent workbench for Windows 11: a chat front door, a task manager that survives restarts, role-based workers (Research, Coding, Review) decoupled from underlying CLI engines through a unified CLI Adapter Layer and Agent Router, human approval, and delivery of an approved change as a new local Git branch. Codex delivery and Claude Code tool-free review have historical dedicated WSL2 validation. Pi and agy WSL2 Review adapters and opt-in read-only tool review are implemented but still need live CLI/model acceptance. Native Windows `win-codex`, `win-claude-code`, `win-pi`, and ACP-based `win-agy` adapters support both the default AppContainer isolated mode (proposal/file-tool Coding, evidence-only Review, CPython AppContainer regression) and an explicit opt-in **Windows Trusted Direct mode** (`PA_WIN_TRUSTED_DIRECT=1`, non-sandboxed personal-workstation mode: auto-discovers installed CLIs and reuses host logins, runs full-tool Coding and arbitrary local test commands in isolated temporary copies under Windows Job Object supervision with host approval and new-branch delivery, clearly badged in API and UI). Live credentialed model E2E acceptance for native Windows modes still needs execution; DSH and Qoder remain outside the enabled production route.
+
+The current status is owned by the opening **当前项目状态** section of `docs/01-项目建设规划书.md`. Snapshot on 2026-12-08: `main` at `8f1c1f0` plus uncommitted hardening, routing, native Windows CLI + ACP + opt-in Trusted Direct mode, WSL Codex tool-isolation prototype, and UI changes; schema target v18. Default CI suite runs 151 tests (146 passed, 5 skipped), Ruff 0.14.14 (`F821,F822,F823`) passes, and the frontend build passes. Do not conflate opt-in Trusted Direct mode with §6.6 isolated sandbox guarantees, and do not describe live production model flows as accepted until live credentialed acceptance is run.
 
 `docs/01-项目建设规划书.md` (the plan, in Chinese) contains the architecture contracts, milestones and acceptance records. Read the relevant part before changing behaviour:
 
@@ -21,11 +25,15 @@ The V2.0 local WSL2 implementation supports editable DAGs, parallel Research and
 
 ## Commands
 
-Run everything from the repository root with the project virtualenv (Python 3.11+; the venv here is 3.14). Runtime dependencies are `fastapi`, `httpx`, `pydantic` and `uvicorn`; tests use the standard library `unittest`. The Windows GitHub Actions workflow runs Ruff's undefined-name checks, the unittest suite and the frontend build, including TypeScript checking.
+Run everything from the repository root with the project virtualenv (Python 3.11+; the venv here is 3.14; Node 24 for the frontend). Runtime dependencies are `fastapi`, `httpx`, `pydantic` and `uvicorn`; tests use the standard library `unittest`. CI (`.github/workflows/verify.yml`) runs Ruff's undefined-name checks, the frontend TypeScript check and build, and the unittest suite on Windows.
 
 ```bash
 python -m venv .venv
 .venv/Scripts/python.exe -m pip install -r requirements.txt
+
+# lint (matches CI; Ruff is not included in requirements.txt)
+.venv/Scripts/python.exe -m pip install ruff==0.14.14
+.venv/Scripts/python.exe -m ruff check --select F821,F822,F823 core scripts tests
 
 # whole suite, including subprocess lifecycle tests
 .venv/Scripts/python.exe -B -m unittest discover -s tests -v
@@ -34,19 +42,26 @@ python -m venv .venv
 .venv/Scripts/python.exe -B -m unittest tests.test_task_manager.TaskManagerTests.test_v1_migration_preserves_task_and_creation_event
 .venv/Scripts/python.exe -B -m unittest discover -s tests -k test_v1_migration
 
+# frontend workbench (React 19 + TypeScript + Vite)
+npm ci --prefix frontend
+npm run build --prefix frontend   # tsc --noEmit && vite build -> frontend/dist (served by core.api)
+npm run dev --prefix frontend     # http://127.0.0.1:5173, proxies API paths to 127.0.0.1:8000
+
+# build the Linux WSL2 worker zipapp (no config or credentials bundled)
+.venv/Scripts/python.exe -B scripts/build_m3_worker.py worker.pyz
+
 # run the service on http://127.0.0.1:8000
 TOKEN=$(python -c "import secrets; print(secrets.token_hex(16))")
 PA_SESSION_TOKEN=$TOKEN .venv/Scripts/python.exe -B -m core.api
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/health
 ```
 
-PowerShell forms of the same commands are in 第十章 of the plan.
+PowerShell forms of the same commands are in 第十章 of the plan and `docs/12-部署与运维手册.md`.
 
 - Run from the repository root so Python can import `core`. Lifecycle tests use the system temporary directory, isolated loopback ports and a synthetic Responses service.
 - `tests/test_task_manager.py` uses an injected clock for lease tests. `tests/test_api_lifecycle.py` exercises the actual HTTP service and process restarts.
-- `PA_SESSION_TOKEN` is required. Set the port through `PA_PORT` because it also determines the permitted Host and Origin. `PA_DB_PATH` defaults to `data/database/pa.sqlite3`.
+- `PA_SESSION_TOKEN` is required. Optional `PA_MCP_TOKEN` (must differ from `PA_SESSION_TOKEN`) enables the scoped stdio MCP bridge (`core/mcp_server.py`). Set the port through `PA_PORT` because it also determines the permitted `Host` and `Origin`. `PA_DB_PATH` defaults to `data/database/pa.sqlite3` (online backup/restore via `scripts/backup_restore.py`).
 - Chat can use the saved workbench settings or the startup `PA_MODEL_BASE_URL` and `PA_MODEL_NAME`. Background Main planning uses the startup model configuration.
-
 - Call the API as `http://127.0.0.1:<port>`. A `localhost` Host header is rejected with 403.
 
 ### M0 scripts and the CSV sample
@@ -57,32 +72,34 @@ PowerShell forms of the same commands are in 第十章 of the plan.
 
 ## Architecture
 
-One process (`python -m core.api`) hosts the HTTP API and the worker loops, with SQLite schema `PRAGMA user_version = 15`, host-owned Git candidate stores and a DPAPI-protected Chat settings file. Key modules under `core/`:
+One process (`python -m core.api`) hosts the HTTP API and the worker loops, with SQLite migration target `PRAGMA user_version = 18`, host-owned Git candidate stores and a single DPAPI-protected Chat model settings file. The schema target is not a claim about the currently running user's database; the multi-provider design draft is not implemented. Key modules under `core/`:
 
 | Module | Role |
 |---|---|
 | `api.py` | `create_app()` factory: environment config, auth middleware, preflight/task/approval/GitHub metadata endpoints, lifespan worker startup |
-| `task_manager.py` | Task and DAG scheduling, fenced leases, bound artifact handoff, execution metadata, approval transactions and delivery recovery |
-| `db_migrations.py` | SQLite migration ladder through v15 |
-| `service_config.py` / `chat_routes.py` | Startup setting validation and authenticated Chat/model routes |
+| `task_manager.py` / `delivery_service.py` | Task and DAG scheduling, fenced leases, bound artifact handoff, execution metadata, approval transactions, and out-of-lock leased Git delivery recovery |
+| `db_migrations.py` | SQLite migration ladder through v18 |
+| `service_config.py` / `chat_routes.py` / `chat_model_settings.py` | Startup env validation, authenticated Chat/model routes, and DPAPI-protected workbench Chat model settings |
 | `mcp_server.py` / `task_observer.py` | Scoped stdio bridge and bounded task observation |
-| `agent_router.py` / `worker_pool.py` | CLI routing (`auto`/`prefer`/`lock` modes) and local worker registration |
-| `memory_gateway.py` | Project-scoped memory, recall and persistence |
-| `worker_runtime.py` | asyncio worker loops: claim, independent monotonic-clock lease renewal, Main planning, real CSV/repo Research/Coding/Review, bound handoff injection, and delivery dispatch |
+| `agent_router.py` / `execution_options.py` / `worker_pool.py` | Runtime + CLI-family options, `auto`/`prefer`/`lock` routing, explicit cross-runtime fallback, and local worker registration |
+| `memory_gateway.py` / `memory_extractor.py` / `memory_guard.py` / `aisoulkeeper.py` | Project-scoped memory recall/persistence, post-delivery memory draft extraction, declarative host-enforced evidence guards, and opt-in AISoulKeeper cloud memory client |
+| `worker_runtime.py` / `change_signal.py` | asyncio worker loops (claim, independent monotonic-clock lease renewal, Main planning, real CSV/repo Research/Coding/Review, bound handoff injection, delivery dispatch) and commit wakeup signals |
 | `orchestrator.py` / `plan_preflight.py` | Builds preset/template plans, validates editable DAGs (single final Review & required merge node for multi-Coding), and runs unified pre-submission route preflight |
 | `worker_protocol.py` | Typed role results, the evidence check, and the M2 simulated roles |
-| `model_adapter.py` | Small streaming client for an OpenAI-style Responses API, shared by Chat, Main, Research, and Review |
-| `cli_adapter.py` | Minimal `CLIAdapter` protocol and `AdapterCapabilities` shared by M3a Codex and M3b engines |
+| `model_adapter.py` / `model_proxy.py` | Streaming OpenAI-style Responses API client (Chat, Main, Research, Review) and scoped credential-injecting local model proxy enforcing section 6.6 boundaries |
+| `cli_adapter.py` / `acp_client.py` | Minimal `CLIAdapter` protocol / `AdapterCapabilities` and lightweight ACP JSON-RPC 2.0 stdio driver for future `--acp` backends |
 | `wsl_framed_adapter.py` | Shared host transport for WSL framed control-pipe CLI workers (`probe`, `_run_framed`, `terminate_attempt`) |
 | `codex_adapter.py` | Host client for the framed CSV stdio protocol, deployment `probe()`, control-pipe cancellation, and usage extraction |
-| `claude_adapter.py` / `external_review_adapter.py` | Host clients for WSL Claude Code (Coding + Review) and opt-in project-scoped tool-free `agy`/`pi` Review |
+| `claude_adapter.py` / `external_review_adapter.py` / `windows_cli_adapter.py` / `windows_acp_adapter.py` / `windows_review_adapter.py` | WSL Claude Code, opt-in project-scoped WSL `agy`/`pi` Review, and native Windows `win-codex`/`win-claude-code`/`win-pi`/`win-agy` (ACP) Coding and evidence-only Review (AppContainer + Job Object); live model acceptance is tracked separately from adapter wiring |
 | `git_snapshot.py` / `git_candidate.py` / `git_delivery.py` | Host-side pinned Git blob export, isolated bare candidate store, and atomic `update-ref` local branch delivery |
-| `csv_coding.py` / `csv_regression.py` / `csv_scope.py` | Fixed CSV candidate generation and isolated WSL2 baseline/candidate regression evidence collection |
-| `wsl_codex_worker.py` / `wsl_claude_worker.py` / `wsl_external_review.py` / `wsl_supervisor.py` / `wsl_artifacts.py` / `wsl_csv_tests.py` | Linux-side zipapp worker (`scripts/build_m3_worker.py`), `unshare` PID supervisor, `dir_fd` output verification, `bwrap` tool-free review, and test runner |
-| `windows_job.py` / `windows_appcontainer.py` / `windows_regression.py` / `windows_cli_catalog.py` | Native Windows Job Object supervision, disposable offline AppContainer Python regression (experimental, not yet in task routing), and non-sandboxed local CLI catalog discovery |
+| `csv_coding.py` / `csv_regression.py` / `csv_scope.py` / `repo_execution.py` / `project_inspector.py` | Fixed CSV and general-repo candidate generation, isolated baseline/candidate regression evidence collection, and read-only pinned Git tree inspection / path validation |
+| `wsl_codex_worker.py` / `wsl_claude_worker.py` / `wsl_repo_worker.py` / `wsl_external_review.py` / `wsl_supervisor.py` / `wsl_artifacts.py` / `wsl_csv_tests.py` | Linux-side zipapp worker (`scripts/build_m3_worker.py`), `unshare` PID supervisor, `dir_fd` output verification, `bwrap` tool-free review, and test runner |
+| `windows_job.py` / `windows_appcontainer.py` / `windows_regression.py` / `windows_cli_catalog.py` | Native Job Object supervision, offline AppContainer CPython regression connected to common candidate evidence and explicit project `regression_runtime`, and non-sandboxed local CLI catalog discovery; native Coding remains experimental and unrouted |
 | `github_metadata.py` | Read-only GitHub API metadata client for administrator-registered repositories |
 
 `TaskManager` is synchronous. The worker loops call it through `asyncio.to_thread`, and the endpoints are plain `def` handlers.
+
+The workbench UI under `frontend/src/` is a React 19 + TypeScript + Vite SPA built into `frontend/dist` and served directly by `core/api.py` (when present) without auth on `/`, `/index.html`, `/favicon.ico`, and `/assets/*`. `api.ts` wraps the authenticated HTTP/SSE API; `App.tsx` coordinates projects, chat, tasks, and live streams alongside `PlanComposerDrawer.tsx`, `OrchestrationGraph.tsx`, `NodeDetailPanel.tsx`, `ApprovalPanel.tsx`, and `ChatModelSettings.tsx`.
 
 ### How a task moves
 
@@ -104,7 +121,7 @@ Worker loops wake on committed events or timeout. `TaskManager.claim()` opens a 
 - **Pause and cancel are requests.** On a running task they are stored in `pending_action` and take effect at the worker's next `advance()`: cancel at the next heartbeat, pause when the current step ends. Terminal states win over late requests.
 - **Model output is data.** Structured outputs are validated with pydantic models with `extra="forbid"` and `Literal` fields (`PlanParameters`, `ModelDraft`, `RESULT_TYPES`), Main template planning is restricted to template fields. The editable plan generator can suggest nodes, which are subject to server-side DAG and path validation. `evidence_problem()` downgrades a Review `pass` to `revise` when the candidate's digest or test evidence does not hold up.
 - **Migrations are a ladder.** `TaskManager.migrate()` steps `PRAGMA user_version` from 0 to the current version. Add a new step instead of editing an old one; a test upgrades a version 1 database.
-- **Loopback only.** The service binds 127.0.0.1, authenticates API requests and serves the workbench entry and assets locally, validates `Host` and `Origin`, and serves no OpenAPI or docs routes.
+- **Loopback only.** The service binds `127.0.0.1`, authenticates API requests with `PA_SESSION_TOKEN` (and optionally `PA_MCP_TOKEN`, strictly scoped to project/approval reads, bounded task observation, plan generation, and task submission), serves the workbench entry and assets locally, validates `Host` and `Origin`, and serves no OpenAPI or docs routes.
 
 ## Decisions in the plan that later code must follow
 

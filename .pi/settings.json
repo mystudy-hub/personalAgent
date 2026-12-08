@@ -1,0 +1,9 @@
+{
+  "enableSkillCommands": true,
+  "extensions": [
+    "./extensions/mini-trellis/index.ts"
+  ],
+  "prompts": [
+    "./prompts"
+  ]
+}

@@ -11,6 +11,9 @@ export interface ProjectConfig {
   allowed_paths: string[];
   coding_engine: string | null;
   review_engine: string | null;
+  allow_cross_runtime_fallback?: boolean;
+  allowed_runtimes?: Array<"wsl" | "windows"> | null;
+  regression_runtime?: "wsl" | "windows";
   updated_at?: string;
 }
 
@@ -51,6 +54,9 @@ export interface PreflightNodeRoute {
   merge_candidates: boolean;
   engine_mode: "auto" | "prefer" | "lock";
   planned_engine: string | null;
+  planned_runtime?: string | null;
+  planned_cli?: string | null;
+  regression_runtime?: string | null;
   candidate_engines: string[];
   model_label: string;
   effort_hint: string | null;
@@ -72,6 +78,7 @@ export interface PreflightReport {
     base_ref: string | null;
     base_commit: string | null;
     review_limit: number;
+    regression_runtime?: string | null;
   } | null;
 }
 
@@ -150,6 +157,11 @@ export interface TaskNodeExecution {
   engine_mode: "auto" | "prefer" | "lock" | null;
   planned_engine: string | null;
   actual_engine: string | null;
+  planned_runtime?: string | null;
+  actual_runtime?: string | null;
+  planned_cli?: string | null;
+  actual_cli?: string | null;
+  regression_runtime?: string | null;
   model_label: string | null;
   effort_hint: string | null;
   fallback_reason: string | null;
@@ -187,12 +199,84 @@ export interface TaskNodeState {
   attempts?: TaskNodeAttempt[];
 }
 
+export interface EngineHealth {
+  roles: string[];
+  status: "ready" | "cooling_down";
+  coding_cooling_down: boolean;
+  coding_cooldown_remaining: number;
+  review_cooling_down: boolean;
+  review_cooldown_remaining: number;
+  runtime?: string;
+  cli_family?: string;
+  display_name?: string;
+}
+
+export interface ExecutionOption {
+  id: string;
+  runtime: string;
+  cli_family: string;
+  display_name: string;
+  roles: string[];
+  version: string | null;
+  execution_mode: string;
+  available: boolean;
+  status: "ready" | "cooling_down" | "unavailable" | "unauthorized";
+  unavailable_reason: string | null;
+  authorized_projects: string[] | null;
+  coding_authorized_projects?: string[] | null;
+  review_authorized_projects?: string[] | null;
+  coding_cooling_down?: boolean;
+  coding_cooldown_remaining?: number;
+  review_cooling_down?: boolean;
+  review_cooldown_remaining?: number;
+}
+
+export interface WorkerProbeEntry {
+  engine: string;
+  runtime?: string | null;
+  cli_family?: string | null;
+  ok: boolean;
+  uid: number | null;
+  version: string | null;
+  protocol: string | null;
+  error: string | null;
+}
+
+export interface WorkerProbeReport {
+  worker_configured: boolean;
+  results: WorkerProbeEntry[];
+}
+
+export interface PlanProfile {
+  id: string;
+  project_id: string;
+  name: string;
+  preset: "standard" | "parallel";
+  include_research: boolean;
+  coding_engine: string | null;
+  coding_mode: "auto" | "prefer" | "lock";
+  review_engine: string | null;
+  review_mode: "auto" | "prefer" | "lock";
+  require_failing_baseline: boolean;
+  default_target_files: string[];
+  default_parallel_groups: string[][];
+  updated_at?: string;
+}
+
 export interface SystemCapabilities {
   worker_configured: boolean;
+  windows_trusted_direct?: boolean;
   available_engines: string[];
   coding_engines: string[];
   review_engines: string[];
+  engine_health?: Record<string, EngineHealth>;
+  execution_options?: ExecutionOption[];
+  supported_runtimes?: string[];
+  regression_runtimes?: string[];
+  coding_cli_projects?: Record<string, string[]>;
   review_cli_projects?: Record<string, string[]>;
+  review_readonly_tools?: boolean;
+  review_readonly_engines?: string[];
   default_coding_order: string[];
   default_review_order: string[];
   require_cross_engine_review: boolean;
@@ -441,6 +525,42 @@ export class ApiClient {
     return this.request<SystemCapabilities>("/system/capabilities");
   }
 
+  probeWorkers() {
+    return this.request<WorkerProbeReport>("/system/workers/probe", { method: "POST" });
+  }
+
+  listPlanProfiles(projectId: string) {
+    return this.request<PlanProfile[]>(`/projects/${projectId}/plan-profiles`);
+  }
+
+  savePlanProfile(
+    projectId: string,
+    body: {
+      name: string;
+      preset: "standard" | "parallel";
+      include_research: boolean;
+      coding_engine: string | null;
+      coding_mode: "auto" | "prefer" | "lock";
+      review_engine: string | null;
+      review_mode: "auto" | "prefer" | "lock";
+      require_failing_baseline: boolean;
+      default_target_files: string[];
+      default_parallel_groups: string[][];
+    },
+  ) {
+    return this.request<PlanProfile>(`/projects/${projectId}/plan-profiles`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  deletePlanProfile(projectId: string, profileId: string) {
+    return this.request<{ deleted: boolean; id: string }>(
+      `/projects/${projectId}/plan-profiles/${profileId}`,
+      { method: "DELETE" },
+    );
+  }
+
   getWindowsCliModels(engine: "codex" | "claude_code" | "agy") {
     return this.request<{ status: string; models: string[] }>(`/system/windows-cli/${engine}/models`);
   }
@@ -490,6 +610,9 @@ export class ApiClient {
     allowed_paths: string[];
     coding_engine?: string | null;
     review_engine?: string | null;
+    allow_cross_runtime_fallback?: boolean;
+    allowed_runtimes?: Array<"wsl" | "windows"> | null;
+    regression_runtime?: "wsl" | "windows";
   }) {
     return this.request<ProjectConfig>(`/projects/${projectId}/config`, {
       method: "PUT",
@@ -497,8 +620,13 @@ export class ApiClient {
     });
   }
 
-  getProjectStructure(projectId: string) {
-    return this.request<ProjectStructure>(`/projects/${projectId}/structure`);
+  getProjectStructure(projectId: string, ref: string) {
+    const query = new URLSearchParams({ ref });
+    return this.request<ProjectStructure>(`/projects/${projectId}/structure?${query}`);
+  }
+
+  getAuthorizedFiles(projectId: string, signal: AbortSignal) {
+    return this.request<string[]>(`/projects/${projectId}/authorized-files`, { signal });
   }
 
   listTasks(projectId = "") {
@@ -600,7 +728,12 @@ export class ApiClient {
   }
 
   chat(message: string, mode: "answer" | "task", projectId?: string, modelName?: string) {
-    return this.request<{ kind: string; answer?: string; draft?: Record<string, unknown> }>("/chat", {
+    return this.request<{
+      kind: string;
+      plan_mode?: "editable_dag" | "legacy_model_plan";
+      answer?: string;
+      draft?: Record<string, unknown>;
+    }>("/chat", {
       method: "POST",
       body: JSON.stringify({ message, mode, project_id: projectId || null, model_name: modelName || null }),
     });

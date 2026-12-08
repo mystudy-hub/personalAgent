@@ -575,6 +575,115 @@ class OrchestrationUpgradeTests(unittest.TestCase):
                     self.assertFalse(row["needs_attention"])
                     self.assertEqual(row["engines_used"], [])
 
+    def test_plan_profiles_engine_health_and_worker_probe_endpoints(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            _init_repo(repo)
+            db = root / "pa.sqlite3"
+
+            now = [100.0]
+            codex = AsyncMock()
+            codex.engine_id = "codex"
+            codex.probe = AsyncMock(return_value={"uid": 1000, "version": "codex-1.0", "protocol": "pa-csv-v1"})
+            claude = AsyncMock()
+            claude.engine_id = "claude_code"
+            claude.probe = AsyncMock(side_effect=RuntimeError("claude offline"))
+            router = AgentRouter([codex, claude], clock=lambda: now[0])
+            router.report("coding", "codex", available=False)
+            health = router.engine_health()
+            self.assertEqual(health["codex"]["status"], "cooling_down")
+            self.assertEqual(health["codex"]["coding_cooldown_remaining"], 30.0)
+            self.assertEqual(health["claude_code"]["status"], "ready")
+
+            env_patch = {
+                "PA_SESSION_TOKEN": "tok-prof",
+                "PA_MCP_TOKEN": "mcp-prof",
+                "PA_PORT": "18203",
+                "PA_DB_PATH": str(db),
+                "PA_WSL_WORKER_DISTRO": "pa-worker",
+                "PA_WSL_WORKER_USER": "paworker",
+                "PA_WSL_CLAUDE_ENABLED": "1",
+            }
+            with patch("os.environ", dict(os.environ) | env_patch), \
+                 patch("core.api.CodexAdapter", return_value=codex), \
+                 patch("core.api.ClaudeCodeAdapter", return_value=claude), \
+                 patch("core.repo_execution.WslRepoAdapter.probe", new_callable=AsyncMock,
+                       return_value={"uid": 1000, "version": "repo-v1", "protocol": "pa-repo-v1"}):
+                app = create_app()
+                with TestClient(app, base_url="http://127.0.0.1:18203") as client:
+                    hdr = {"Authorization": "Bearer tok-prof", "Origin": "http://127.0.0.1:18203"}
+                    mcp_hdr = {"Authorization": "Bearer mcp-prof", "Origin": "http://127.0.0.1:18203"}
+                    proj = client.post("/projects", headers=hdr, json={"name": "Demo", "path": str(repo)}).json()
+
+                    # Capabilities include live engine_health.
+                    caps = client.get("/system/capabilities", headers=hdr).json()
+                    self.assertEqual(caps["engine_health"]["codex"]["status"], "ready")
+                    self.assertEqual(caps["engine_health"]["claude_code"]["status"], "ready")
+
+                    # MCP token is forbidden from probing workers or mutating plan profiles.
+                    self.assertEqual(client.post("/system/workers/probe", headers=mcp_hdr).status_code, 403)
+                    self.assertEqual(
+                        client.post(f"/projects/{proj['id']}/plan-profiles", headers=mcp_hdr,
+                                    json={"name": "Std"}).status_code,
+                        403,
+                    )
+
+                    # One-click worker probe runs all adapters and refreshes healthy adapter cooldown.
+                    probe = client.post("/system/workers/probe", headers=hdr)
+                    self.assertEqual(probe.status_code, 200, probe.text)
+                    probe_body = probe.json()
+                    self.assertTrue(probe_body["worker_configured"])
+                    by_eng = {item["engine"]: item for item in probe_body["results"]}
+                    self.assertTrue(by_eng["repo"]["ok"])
+                    self.assertTrue(by_eng["codex"]["ok"])
+                    self.assertFalse(by_eng["claude_code"]["ok"])
+                    self.assertIn("claude offline", by_eng["claude_code"]["error"])
+                    # Codex succeeded probe -> cooldown cleared!
+                    caps_after = client.get("/system/capabilities", headers=hdr).json()
+                    self.assertEqual(caps_after["engine_health"]["codex"]["status"], "ready")
+
+                    # Plan profiles CRUD + upsert + path validation
+                    bad_prof = client.post(f"/projects/{proj['id']}/plan-profiles", headers=hdr, json={
+                        "name": "BadPath",
+                        "default_target_files": ["../escape.py"],
+                    })
+                    self.assertEqual(bad_prof.status_code, 422)
+
+                    created = client.post(f"/projects/{proj['id']}/plan-profiles", headers=hdr, json={
+                        "name": "双分组并行",
+                        "preset": "parallel",
+                        "include_research": False,
+                        "coding_mode": "prefer",
+                        "coding_engine": "codex",
+                        "review_mode": "lock",
+                        "review_engine": "claude_code",
+                        "require_failing_baseline": True,
+                        "default_parallel_groups": [["src/a.py"], ["src/b.py"]],
+                    })
+                    self.assertEqual(created.status_code, 201, created.text)
+                    prof_id = created.json()["id"]
+
+                    # Upsert same name updates in-place with same id
+                    updated = client.post(f"/projects/{proj['id']}/plan-profiles", headers=hdr, json={
+                        "name": "双分组并行",
+                        "preset": "standard",
+                        "include_research": True,
+                        "default_target_files": ["src/a.py"],
+                    })
+                    self.assertEqual(updated.status_code, 201)
+                    self.assertEqual(updated.json()["id"], prof_id)
+                    self.assertEqual(updated.json()["preset"], "standard")
+                    self.assertTrue(updated.json()["include_research"])
+
+                    listed = client.get(f"/projects/{proj['id']}/plan-profiles", headers=hdr).json()
+                    self.assertEqual(len(listed), 1)
+                    self.assertEqual(listed[0]["default_target_files"], ["src/a.py"])
+
+                    deleted = client.delete(f"/projects/{proj['id']}/plan-profiles/{prof_id}", headers=hdr)
+                    self.assertEqual(deleted.status_code, 200)
+                    self.assertEqual(client.get(f"/projects/{proj['id']}/plan-profiles", headers=hdr).json(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

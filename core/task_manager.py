@@ -15,6 +15,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core.db_migrations import migrate_database
+from core.delivery_service import DEFAULT_DELIVERY_LEASE_SECONDS, deliver_next_approval
+from core.execution_options import REGRESSION_RUNTIMES, RUNTIMES, infer_cli_family, infer_runtime, normalize_target_id
 
 from core.worker_protocol import CodingResult, RESULT_TYPES, evidence_problem
 from core.git_delivery import DeliveryConflict, check_delivery_digest, create_delivery_ref, delivery_diff, delivery_paths, read_delivery_ref
@@ -44,12 +46,23 @@ class _Connection(sqlite3.Connection):
 
 class TaskManager:
     def __init__(self, database: Path, *, clock=time.time, review_limit=2, on_change=None,
-                 project_max_active=16):
+                 project_max_active=16, wal_mode: bool | None = None):
         self.database = database
         self.clock = clock
         self.review_limit = review_limit
         self.on_change = on_change
         self.project_max_active = project_max_active
+        self.wal_mode = wal_mode
+
+    def _effective_wal_mode(self) -> bool | None:
+        if self.wal_mode is not None:
+            return self.wal_mode
+        raw = os.environ.get("PA_SQLITE_WAL", "").strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+        if raw in {"0", "false", "no", "off"}:
+            return False
+        return None
 
     @contextmanager
     def connection(self, *, write=False):
@@ -72,66 +85,34 @@ class TaskManager:
 
     def migrate(self):
         self.database.parent.mkdir(parents=True, exist_ok=True)
+        wal = self._effective_wal_mode()
+        if wal is not None:
+            conn = sqlite3.connect(self.database, timeout=5, isolation_level=None)
+            try:
+                if wal:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute("PRAGMA synchronous = NORMAL")
+                else:
+                    conn.execute("PRAGMA journal_mode = DELETE")
+                    conn.execute("PRAGMA synchronous = FULL")
+            finally:
+                conn.close()
         with self.connection(write=True) as db:
             migrate_database(db, self._backfill_task_nodes)
 
     def _backfill_task_nodes(self, db, row):
         self._sync_task_nodes(db, self._task(row))
 
-    def deliver_next(self, project_ids=None):
-        query = """SELECT a.*, p.path FROM delivery_approvals a
-                   JOIN tasks t ON a.task_id=t.id AND a.project_id=t.project_id
-                   JOIN projects p ON p.id=t.project_id
-                   WHERE a.decision='approve' AND a.receipt IS NULL AND t.status='RUNNING'
-                   AND (? IS NULL OR t.project_id IN (SELECT value FROM json_each(?)))
-                   ORDER BY a.rowid LIMIT 1"""
-        scope = json.dumps(sorted(project_ids)) if project_ids is not None else None
-        with self.connection() as db:
-            pending = db.execute(query, (scope, scope)).fetchone()
-        if pending is None:
-            return False
-        with self.connection(write=True) as db:
-            approval = db.execute(query, (scope, scope)).fetchone()
-            if approval is None:
-                return False
-            repo = Path(approval["path"])
-            task = self._load(db, approval["task_id"])
-            try:
-                actual = read_delivery_ref(repo, approval["target"])
-                if actual is not None:
-                    if not approval["operation_id"] or actual != approval["candidate"]:
-                        raise DeliveryConflict(f"Delivery target already points to {actual}")
-                elif task["pending_action"]:
-                    paused = task["pending_action"] == "pause"
-                    self._transition(db, task, "delivery.interrupted",
-                                     status="PAUSED" if paused else "CANCELLED",
-                                     resume_status="RUNNING" if paused else None, pending_action=None)
-                    return True
-                elif self.clock() >= approval["expires_at"]:
-                    raise DeliveryConflict("Delivery approval expired")
-                else:
-                    if read_delivery_ref(repo, approval["base_ref"]) != approval["base"]:
-                        raise DeliveryConflict("Approved baseline has changed")
-                    store = Path(approval["candidate_store"]) if approval["candidate_store"] else repo
-                    check_delivery_digest(store, approval["base"], approval["candidate"], approval["diff_digest"])
-                    if not approval["operation_id"]:
-                        db.execute("UPDATE delivery_approvals SET operation_id=? WHERE id=?",
-                                   (uuid4().hex, approval["id"]))
-                        return True
-                    if approval["candidate_store"]:
-                        import_reviewed_candidate(store, repo, approval["base"], approval["candidate"],
-                                                  approval["diff_digest"])
-                    actual = create_delivery_ref(repo, approval["base_ref"], approval["base"],
-                                                 approval["target"], approval["candidate"])
-            except (ValueError, DeliveryConflict, subprocess.SubprocessError, OSError) as error:
-                self._transition(db, task, "delivery.blocked", status="BLOCKED",
-                                 pending_action=None, blocked_reason=str(error))
-                return True
-            db.execute("UPDATE delivery_approvals SET receipt=? WHERE id=?", (actual, approval["id"]))
-            self._transition(db, task, "delivery.completed", status="SUCCEEDED", pending_action=None,
-                             detail={"operation_id": approval["operation_id"], "ref": approval["target"],
-                                     "commit": actual})
-            return True
+    def deliver_next(self, project_ids=None, *, lease_seconds: float = DEFAULT_DELIVERY_LEASE_SECONDS):
+        return deliver_next_approval(
+            self,
+            project_ids=project_ids,
+            lease_seconds=lease_seconds,
+            read_ref=read_delivery_ref,
+            check_digest=check_delivery_digest,
+            import_candidate=import_reviewed_candidate,
+            create_ref=create_delivery_ref,
+        )
 
     def list_approvals(self, limit: int = 100, *, include_evidence: bool = True) -> list[dict]:
         if not include_evidence:
@@ -343,35 +324,64 @@ class TaskManager:
 
     def set_project_config(self, project_id: str, *, base_ref: str, test_command: list[str],
                            allowed_paths: list[str], coding_engine: str | None = None,
-                           review_engine: str | None = None) -> dict:
+                           review_engine: str | None = None,
+                           allow_cross_runtime_fallback: bool = False,
+                           allowed_runtimes: list[str] | None = None,
+                           regression_runtime: str = "wsl") -> dict:
         if not base_ref.startswith("refs/heads/"):
             raise ValueError("base_ref must be a full local branch reference (refs/heads/...)")
         if not test_command or not all(isinstance(part, str) and part.strip() for part in test_command):
             raise ValueError("test_command must be a non-empty list of command arguments")
+        if test_command[0].strip().startswith("-"):
+            raise ValueError("test_command executable must not start with '-'")
         if not allowed_paths:
             raise ValueError("allowed_paths must contain at least one repository relative path")
+        if regression_runtime not in REGRESSION_RUNTIMES:
+            raise ValueError(f"regression_runtime must be one of {REGRESSION_RUNTIMES}")
+        cleaned_runtimes: list[str] | None = None
+        if allowed_runtimes is not None:
+            cleaned_runtimes = list(dict.fromkeys(str(item).strip() for item in allowed_runtimes if str(item).strip()))
+            if not cleaned_runtimes or not set(cleaned_runtimes) <= set(RUNTIMES):
+                raise ValueError(f"allowed_runtimes must be a non-empty subset of {RUNTIMES}")
+        norm_coding = normalize_target_id(coding_engine)
+        norm_review = normalize_target_id(review_engine)
         with self.connection(write=True) as db:
             if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
                 raise KeyError("Project not found")
             db.execute(
                 """INSERT INTO project_configs
-                   (project_id, base_ref, test_command, allowed_paths, coding_engine, review_engine)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                   (project_id, base_ref, test_command, allowed_paths, coding_engine, review_engine,
+                    allow_cross_runtime_fallback, allowed_runtimes, regression_runtime)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(project_id) DO UPDATE SET
                      base_ref=excluded.base_ref,
                      test_command=excluded.test_command,
                      allowed_paths=excluded.allowed_paths,
                      coding_engine=excluded.coding_engine,
                      review_engine=excluded.review_engine,
+                     allow_cross_runtime_fallback=excluded.allow_cross_runtime_fallback,
+                     allowed_runtimes=excluded.allowed_runtimes,
+                     regression_runtime=excluded.regression_runtime,
                      updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
                 (project_id, base_ref, json.dumps(test_command, ensure_ascii=False),
-                 json.dumps(allowed_paths, ensure_ascii=False), coding_engine, review_engine),
+                 json.dumps(allowed_paths, ensure_ascii=False), norm_coding, norm_review,
+                 int(bool(allow_cross_runtime_fallback)),
+                 json.dumps(cleaned_runtimes) if cleaned_runtimes is not None else None,
+                 regression_runtime),
             )
             row = db.execute("SELECT * FROM project_configs WHERE project_id = ?", (project_id,)).fetchone()
-            return dict(row) | {
-                "test_command": json.loads(row["test_command"]),
-                "allowed_paths": json.loads(row["allowed_paths"]),
-            }
+            return self._project_config_dict(row)
+
+    @staticmethod
+    def _project_config_dict(row) -> dict:
+        raw_runtimes = row["allowed_runtimes"] if "allowed_runtimes" in row.keys() else None
+        return dict(row) | {
+            "test_command": json.loads(row["test_command"]),
+            "allowed_paths": json.loads(row["allowed_paths"]),
+            "allow_cross_runtime_fallback": bool(row["allow_cross_runtime_fallback"]) if "allow_cross_runtime_fallback" in row.keys() else False,
+            "allowed_runtimes": json.loads(raw_runtimes) if raw_runtimes else None,
+            "regression_runtime": (row["regression_runtime"] if "regression_runtime" in row.keys() and row["regression_runtime"] else "wsl"),
+        }
 
     def get_project_config(self, project_id: str) -> dict | None:
         with self.connection() as db:
@@ -380,10 +390,104 @@ class TaskManager:
             row = db.execute("SELECT * FROM project_configs WHERE project_id = ?", (project_id,)).fetchone()
             if row is None:
                 return None
-            return dict(row) | {
-                "test_command": json.loads(row["test_command"]),
-                "allowed_paths": json.loads(row["allowed_paths"]),
-            }
+            return self._project_config_dict(row)
+
+    @staticmethod
+    def _plan_profile(row) -> dict:
+        return dict(row) | {
+            "include_research": bool(row["include_research"]),
+            "require_failing_baseline": bool(row["require_failing_baseline"]),
+            "default_target_files": json.loads(row["default_target_files"]),
+            "default_parallel_groups": json.loads(row["default_parallel_groups"]),
+        }
+
+    def list_plan_profiles(self, project_id: str) -> list[dict]:
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            rows = db.execute(
+                "SELECT * FROM project_plan_profiles WHERE project_id = ? ORDER BY updated_at DESC, name ASC",
+                (project_id,),
+            ).fetchall()
+            return [self._plan_profile(row) for row in rows]
+
+    def save_plan_profile(
+        self,
+        project_id: str,
+        *,
+        name: str,
+        preset: str,
+        include_research: bool = False,
+        coding_engine: str | None = None,
+        coding_mode: str = "auto",
+        review_engine: str | None = None,
+        review_mode: str = "auto",
+        require_failing_baseline: bool = True,
+        default_target_files: list[str] | None = None,
+        default_parallel_groups: list[list[str]] | None = None,
+    ) -> dict:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Profile name is required")
+        if preset not in {"standard", "parallel"}:
+            raise ValueError("Profile preset must be 'standard' or 'parallel'")
+        if coding_mode not in {"auto", "prefer", "lock"} or review_mode not in {"auto", "prefer", "lock"}:
+            raise ValueError("Invalid engine mode")
+        coding_engine = normalize_target_id(coding_engine)
+        review_engine = normalize_target_id(review_engine)
+        if coding_mode != "auto" and not coding_engine:
+            raise ValueError("coding_engine is required when coding_mode is prefer or lock")
+        if review_mode != "auto" and not review_engine:
+            raise ValueError("review_engine is required when review_mode is prefer or lock")
+        targets = list(default_target_files or [])
+        groups = [list(g) for g in (default_parallel_groups or []) if g]
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            existing = db.execute(
+                "SELECT id FROM project_plan_profiles WHERE project_id = ? AND name = ?",
+                (project_id, clean_name),
+            ).fetchone()
+            profile_id = existing["id"] if existing is not None else uuid4().hex
+            db.execute(
+                """INSERT INTO project_plan_profiles (
+                       id, project_id, name, preset, include_research,
+                       coding_engine, coding_mode, review_engine, review_mode,
+                       require_failing_baseline, default_target_files, default_parallel_groups
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(project_id, name) DO UPDATE SET
+                       preset=excluded.preset,
+                       include_research=excluded.include_research,
+                       coding_engine=excluded.coding_engine,
+                       coding_mode=excluded.coding_mode,
+                       review_engine=excluded.review_engine,
+                       review_mode=excluded.review_mode,
+                       require_failing_baseline=excluded.require_failing_baseline,
+                       default_target_files=excluded.default_target_files,
+                       default_parallel_groups=excluded.default_parallel_groups,
+                       updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
+                (
+                    profile_id, project_id, clean_name, preset, int(bool(include_research)),
+                    coding_engine if coding_mode != "auto" else None, coding_mode,
+                    review_engine if review_mode != "auto" else None, review_mode,
+                    int(bool(require_failing_baseline)),
+                    json.dumps(targets, ensure_ascii=False),
+                    json.dumps(groups, ensure_ascii=False),
+                ),
+            )
+            row = db.execute("SELECT * FROM project_plan_profiles WHERE id = ?", (profile_id,)).fetchone()
+            return self._plan_profile(row)
+
+    def delete_plan_profile(self, project_id: str, profile_id: str) -> None:
+        with self.connection(write=True) as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+                raise KeyError("Project not found")
+            deleted = db.execute(
+                "DELETE FROM project_plan_profiles WHERE id = ? AND project_id = ?",
+                (profile_id, project_id),
+            )
+            if deleted.rowcount != 1:
+                raise KeyError("Plan profile not found")
 
     def submit(self, project_id: str, key: str, title: str, goal: str, *,
                plan=None, model_plan: bool = False) -> tuple[dict, bool]:
@@ -945,8 +1049,17 @@ class TaskManager:
         effort_hint: str | None = None,
         fallback_reason: str | None = None,
         handoff: dict | None = None,
+        planned_runtime: str | None = None,
+        actual_runtime: str | None = None,
+        planned_cli: str | None = None,
+        actual_cli: str | None = None,
+        regression_runtime: str | None = None,
     ) -> None:
         now = self.clock()
+        eff_planned_rt = planned_runtime or infer_runtime(planned_engine)
+        eff_actual_rt = actual_runtime or infer_runtime(actual_engine)
+        eff_planned_cli = planned_cli or infer_cli_family(planned_engine)
+        eff_actual_cli = actual_cli or infer_cli_family(actual_engine)
         with self.connection(write=True) as db:
             task = self._load(db, attempt.task_id)
             if db.execute("SELECT 1 FROM attempts WHERE id=? AND task_id=?", (attempt.id, attempt.task_id)).fetchone() is None:
@@ -956,8 +1069,10 @@ class TaskManager:
             db.execute(
                 """INSERT INTO attempt_executions
                    (attempt_id, task_id, node_id, role, engine_mode, planned_engine,
-                    actual_engine, model_label, effort_hint, fallback_reason, handoff_json, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    actual_engine, model_label, effort_hint, fallback_reason, handoff_json,
+                    planned_runtime, actual_runtime, planned_cli, actual_cli, regression_runtime,
+                    updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(attempt_id) DO UPDATE SET
                      engine_mode=excluded.engine_mode,
                      planned_engine=excluded.planned_engine,
@@ -966,11 +1081,17 @@ class TaskManager:
                      effort_hint=excluded.effort_hint,
                      fallback_reason=excluded.fallback_reason,
                      handoff_json=excluded.handoff_json,
+                     planned_runtime=excluded.planned_runtime,
+                     actual_runtime=excluded.actual_runtime,
+                     planned_cli=excluded.planned_cli,
+                     actual_cli=excluded.actual_cli,
+                     regression_runtime=excluded.regression_runtime,
                      updated_at=excluded.updated_at""",
                 (
                     attempt.id, attempt.task_id, node_id, role, engine_mode,
                     planned_engine, actual_engine, model_label, effort_hint,
-                    fallback_reason, handoff_json, now,
+                    fallback_reason, handoff_json, eff_planned_rt, eff_actual_rt,
+                    eff_planned_cli, eff_actual_cli, regression_runtime, now,
                 ),
             )
             self._event(
@@ -983,6 +1104,11 @@ class TaskManager:
                 engine_mode=engine_mode,
                 planned_engine=planned_engine,
                 actual_engine=actual_engine,
+                planned_runtime=eff_planned_rt,
+                actual_runtime=eff_actual_rt,
+                planned_cli=eff_planned_cli,
+                actual_cli=eff_actual_cli,
+                regression_runtime=regression_runtime,
                 fallback_reason=fallback_reason,
             )
 
@@ -1067,6 +1193,31 @@ class TaskManager:
                     "engine_mode": row["engine_mode"],
                     "planned_engine": row["planned_engine"],
                     "actual_engine": row["actual_engine"],
+                    "planned_runtime": (
+                        row["planned_runtime"]
+                        if "planned_runtime" in row.keys() and row["planned_runtime"]
+                        else infer_runtime(row["planned_engine"])
+                    ),
+                    "actual_runtime": (
+                        row["actual_runtime"]
+                        if "actual_runtime" in row.keys() and row["actual_runtime"]
+                        else infer_runtime(row["actual_engine"])
+                    ),
+                    "planned_cli": (
+                        row["planned_cli"]
+                        if "planned_cli" in row.keys() and row["planned_cli"]
+                        else infer_cli_family(row["planned_engine"])
+                    ),
+                    "actual_cli": (
+                        row["actual_cli"]
+                        if "actual_cli" in row.keys() and row["actual_cli"]
+                        else infer_cli_family(row["actual_engine"])
+                    ),
+                    "regression_runtime": (
+                        row["regression_runtime"]
+                        if "regression_runtime" in row.keys()
+                        else None
+                    ),
                     "model_label": row["model_label"],
                     "effort_hint": row["effort_hint"],
                     "fallback_reason": row["fallback_reason"],
@@ -1490,18 +1641,30 @@ class TaskManager:
     def record_tested_candidate(self, attempt, *, store, base_ref, base, candidate, target,
                                 executor, baseline_log, candidate_log, baseline_exit, candidate_exit,
                                 usage=None, command: str = "python -B -m unittest -v",
-                                require_failing_baseline: bool = True, sources=None):
+                                require_failing_baseline: bool = True, sources=None,
+                                baseline_status: str = "exited", candidate_status: str = "exited",
+                                regression_runtime: str | None = None,
+                                regression_isolation: str | None = None):
         """Called by the host after isolated regressions; no public candidate submission API."""
         diff = delivery_diff(store, base, candidate)
         payload = {
             "kind": "tested_git_candidate", "candidate_store": str(store.resolve(strict=True)),
             "base_ref": base_ref, "base": base, "candidate": candidate, "target": target,
-            "executor": executor, "diff_digest": hashlib.sha256(diff).hexdigest(),
+            "executor": executor,
+            "executor_runtime": infer_runtime(executor),
+            "executor_cli": infer_cli_family(executor),
+            "diff_digest": hashlib.sha256(diff).hexdigest(),
             "diff": diff.decode("utf-8", errors="backslashreplace"),
             "command": command, "baseline_exit": baseline_exit,
-            "candidate_exit": candidate_exit, "baseline_log": baseline_log, "candidate_log": candidate_log,
+            "candidate_exit": candidate_exit, "baseline_status": baseline_status,
+            "candidate_status": candidate_status, "baseline_log": baseline_log,
+            "candidate_log": candidate_log,
             "usage": usage, "require_failing_baseline": require_failing_baseline,
         }
+        if regression_runtime is not None:
+            payload["regression_runtime"] = regression_runtime
+        if regression_isolation is not None:
+            payload["regression_isolation"] = regression_isolation
         if sources is not None:
             payload["sources"] = sources
         self._record_coding_artifact(attempt, payload)
@@ -1534,98 +1697,151 @@ class TaskManager:
 
     def finish_git_review(self, attempt, review, *, ttl, review_executor: str | None = None):
         """Atomically fence the review lease and bind the operator decision to host evidence."""
-        output = RESULT_TYPES["review"].model_validate(review)
+        base_output = RESULT_TYPES["review"].model_validate(review)
         if not 0 < ttl <= 86400:
             raise ValueError("Invalid approval lifetime")
-        with self.connection(write=True) as db:
-            now = self.clock()
-            task = self._live_task(db, attempt, now)
-            if task is None or self._node_role(task) != "review" or task["pending_action"]:
-                raise Conflict("Review attempt cannot sign off")
-            artifact = self._bound_review_candidate(db, task, self._bound_inputs(db, attempt))
-            if (not artifact or artifact["attempt_id"] != output.candidate_id
-                    or artifact["payload"].get("kind") != "tested_git_candidate"):
-                raise Conflict("Review must identify the current tested Git candidate")
-            evidence = artifact["payload"]
-            require_fail = evidence.get("require_failing_baseline", True)
-            if (require_fail and evidence["baseline_exit"] == 0) or evidence["candidate_exit"] != 0:
-                output = output.model_copy(update={"verdict": "revise", "reason": "Regression evidence failed"})
-            if output.verdict == "pass":
-                from core.memory_gateway import MemoryGateway
-                from core.memory_guard import evaluate_delivery_guards
+        from core.memory_gateway import MemoryGateway
+        from core.memory_guard import evaluate_delivery_guards
 
-                guards = MemoryGateway(self.database).active_guards(task["project_id"])
-                if guards:
-                    raw_log = evidence.get("candidate_log")
-                    if isinstance(raw_log, dict) and raw_log.get("encoding") == "base64":
-                        candidate_log_text = base64.b64decode(raw_log.get("data", "")).decode("utf-8", errors="replace")
-                    elif isinstance(raw_log, str):
-                        candidate_log_text = raw_log
+        cached_paths_key: tuple[str, str, str] | None = None
+        cached_paths: list[str] | None = None
+        cached_paths_error = False
+
+        def _preload_paths(store_path: str, base_oid: str, candidate_oid: str) -> None:
+            nonlocal cached_paths_key, cached_paths, cached_paths_error
+            cached_paths_key = (store_path, base_oid, candidate_oid)
+            try:
+                cached_paths = delivery_paths(Path(store_path), base_oid, candidate_oid)
+                cached_paths_error = False
+            except (OSError, ValueError, subprocess.SubprocessError):
+                cached_paths = None
+                cached_paths_error = True
+
+        # Pre-compute Git diff paths outside the SQLite write lock when active guards exist.
+        if base_output.verdict == "pass":
+            preload_target: tuple[str, str, str] | None = None
+            with self.connection() as ro_db:
+                ro_task = self._live_task(ro_db, attempt, self.clock())
+                if ro_task is not None and self._node_role(ro_task) == "review" and not ro_task["pending_action"]:
+                    ro_art = self._bound_review_candidate(ro_db, ro_task, self._bound_inputs(ro_db, attempt))
+                    if (ro_art and ro_art["attempt_id"] == base_output.candidate_id
+                            and ro_art["payload"].get("kind") == "tested_git_candidate"):
+                        if MemoryGateway.active_guards_on(ro_db, ro_task["project_id"]):
+                            ev = ro_art["payload"]
+                            preload_target = (ev["candidate_store"], ev["base"], ev["candidate"])
+            if preload_target is not None:
+                _preload_paths(*preload_target)
+
+        for _ in range(2):
+            missing_paths_target: tuple[str, str, str] | None = None
+            with self.connection(write=True) as db:
+                now = self.clock()
+                task = self._live_task(db, attempt, now)
+                if task is None or self._node_role(task) != "review" or task["pending_action"]:
+                    raise Conflict("Review attempt cannot sign off")
+                artifact = self._bound_review_candidate(db, task, self._bound_inputs(db, attempt))
+                if (not artifact or artifact["attempt_id"] != base_output.candidate_id
+                        or artifact["payload"].get("kind") != "tested_git_candidate"):
+                    raise Conflict("Review must identify the current tested Git candidate")
+                evidence = artifact["payload"]
+                output = base_output
+                require_fail = evidence.get("require_failing_baseline", True)
+                baseline_status = evidence.get("baseline_status", "exited")
+                candidate_status = evidence.get("candidate_status", "exited")
+                baseline_exit = evidence["baseline_exit"]
+                candidate_exit = evidence["candidate_exit"]
+                baseline_supervision_failed = (
+                    baseline_status != "exited"
+                    or (require_fail and baseline_exit in (124, 125))
+                )
+                baseline_invalid = baseline_supervision_failed or (require_fail and baseline_exit == 0)
+                candidate_invalid = candidate_status != "exited" or candidate_exit != 0
+                if baseline_invalid or candidate_invalid:
+                    if baseline_supervision_failed:
+                        reason = "Baseline regression timed out or failed supervision"
+                    elif candidate_status != "exited":
+                        reason = "Candidate regression timed out or failed supervision"
                     else:
-                        candidate_log_text = ""
-                    diff_text = evidence.get("diff", "")
-                    try:
-                        changed_paths = delivery_paths(Path(evidence["candidate_store"]),
-                                                       evidence["base"], evidence["candidate"])
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
-                                            blocked_reason="Cannot verify candidate paths for memory guards")
+                        reason = "Regression evidence failed"
+                    output = output.model_copy(update={"verdict": "revise", "reason": reason})
+                if output.verdict == "pass":
+                    guards = MemoryGateway.active_guards_on(db, task["project_id"])
+                    if guards:
+                        paths_key = (evidence["candidate_store"], evidence["base"], evidence["candidate"])
+                        if cached_paths_key != paths_key:
+                            missing_paths_target = paths_key
+                        elif cached_paths_error or cached_paths is None:
+                            self._close_attempt(db, task, attempt.id, "blocked", now, status="BLOCKED",
+                                                blocked_reason="Cannot verify candidate paths for memory guards")
+                            return None
+                        else:
+                            raw_log = evidence.get("candidate_log")
+                            if isinstance(raw_log, dict) and raw_log.get("encoding") == "base64":
+                                candidate_log_text = base64.b64decode(raw_log.get("data", "")).decode("utf-8", errors="replace")
+                            elif isinstance(raw_log, str):
+                                candidate_log_text = raw_log
+                            else:
+                                candidate_log_text = ""
+                            diff_text = evidence.get("diff", "")
+                            violations = evaluate_delivery_guards(
+                                guards,
+                                changed_paths=cached_paths,
+                                diff_text=diff_text,
+                                baseline_exit=evidence["baseline_exit"],
+                                candidate_exit=evidence["candidate_exit"],
+                                candidate_log_text=candidate_log_text,
+                            )
+                            if violations:
+                                parts = [
+                                    f"{v['title']} (memory={v['memory_id'][:8]}): {v['message']} [missing: {', '.join(v['missing'])}]"
+                                    for v in violations
+                                ]
+                                guard_reason = "; ".join(parts)[:1000]
+                                self._event(db, task, "memory.guard_blocked", violations=violations,
+                                            attempt_id=attempt.id)
+                                output = output.model_copy(update={"verdict": "revise", "reason": guard_reason})
+                if missing_paths_target is None:
+                    review_node_id = self._node_id(task) or "review"
+                    db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
+                               (attempt.id, task["id"], review_node_id, output.model_dump_json()))
+                    if output.verdict == "revise":
+                        rounds = task["review_round"] + 1
+                        exhausted = rounds >= self.review_limit
+                        retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_retry_checkpoint(
+                            task, self._candidate_position(task, artifact))
+                        rerun_nodes = None
+                        if not exhausted:
+                            task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
+                        self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
+                                            review_round=rounds,
+                                            status="BLOCKED" if exhausted else "READY",
+                                            blocked_reason=output.reason if exhausted else None,
+                                            detail_extra={"rerun_nodes": rerun_nodes} if rerun_nodes else None)
                         return None
-                    violations = evaluate_delivery_guards(
-                        guards,
-                        changed_paths=changed_paths,
-                        diff_text=diff_text,
-                        baseline_exit=evidence["baseline_exit"],
-                        candidate_exit=evidence["candidate_exit"],
-                        candidate_log_text=candidate_log_text,
-                    )
-                    if violations:
-                        parts = [
-                            f"{v['title']} (memory={v['memory_id'][:8]}): {v['message']} [missing: {', '.join(v['missing'])}]"
-                            for v in violations
-                        ]
-                        guard_reason = "; ".join(parts)[:1000]
-                        self._event(db, task, "memory.guard_blocked", violations=violations,
-                                    attempt_id=attempt.id)
-                        output = output.model_copy(update={"verdict": "revise", "reason": guard_reason})
-            review_node_id = self._node_id(task) or "review"
-            db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
-                       (attempt.id, task["id"], review_node_id, output.model_dump_json()))
-            if output.verdict == "revise":
-                rounds = task["review_round"] + 1
-                exhausted = rounds >= self.review_limit
-                retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_retry_checkpoint(
-                    task, self._candidate_position(task, artifact))
-                rerun_nodes = None
-                if not exhausted:
-                    task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
-                self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
-                                    review_round=rounds,
-                                    status="BLOCKED" if exhausted else "READY",
-                                    blocked_reason=output.reason if exhausted else None,
-                                    detail_extra={"rerun_nodes": rerun_nodes} if rerun_nodes else None)
-                return None
-            approval_id = uuid4().hex
-            evidence_doc = {
-                **{k: evidence[k] for k in ("command", "diff", "baseline_exit", "candidate_exit",
-                                            "baseline_log", "candidate_log")},
-                "coding_attempt": artifact["attempt_id"], "review_attempt": attempt.id,
-                "coding_executor": evidence.get("executor"),
-                "usage": evidence.get("usage"),
-                "review": output.model_dump(),
-            }
-            if evidence.get("sources"):
-                evidence_doc["sources"] = evidence["sources"]
-            if review_executor is not None:
-                evidence_doc["review_executor"] = review_executor
-            binding = dict(evidence, id=approval_id, task_id=task["id"], project_id=task["project_id"],
-                           expires_at=now + ttl, evidence=json.dumps(evidence_doc))
-            db.execute("""INSERT INTO delivery_approvals
-                (id,task_id,project_id,executor,base_ref,base,target,candidate,diff_digest,evidence,expires_at,candidate_store)
-                VALUES (:id,:task_id,:project_id,:executor,:base_ref,:base,:target,:candidate,:diff_digest,
-                        :evidence,:expires_at,:candidate_store)""", binding)
-            self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
-            return approval_id
+                    approval_id = uuid4().hex
+                    evidence_doc = {
+                        **{k: evidence[k] for k in ("command", "diff", "baseline_exit", "candidate_exit",
+                                                    "baseline_log", "candidate_log")},
+                        "coding_attempt": artifact["attempt_id"], "review_attempt": attempt.id,
+                        "coding_executor": evidence.get("executor"),
+                        "usage": evidence.get("usage"),
+                        "review": output.model_dump(),
+                    }
+                    if evidence.get("sources"):
+                        evidence_doc["sources"] = evidence["sources"]
+                    if review_executor is not None:
+                        evidence_doc["review_executor"] = review_executor
+                    binding = dict(evidence, id=approval_id, task_id=task["id"], project_id=task["project_id"],
+                                   expires_at=now + ttl, evidence=json.dumps(evidence_doc))
+                    db.execute("""INSERT INTO delivery_approvals
+                        (id,task_id,project_id,executor,base_ref,base,target,candidate,diff_digest,evidence,expires_at,candidate_store)
+                        VALUES (:id,:task_id,:project_id,:executor,:base_ref,:base,:target,:candidate,:diff_digest,
+                                :evidence,:expires_at,:candidate_store)""", binding)
+                    self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)
+                    return approval_id
+            if missing_paths_target is not None:
+                _preload_paths(*missing_paths_target)
+        raise Conflict("Review guard paths could not be verified")
 
     def _finish_role(self, db, task, attempt, result, now):
         node_id = self._node_id(task)

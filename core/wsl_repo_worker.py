@@ -4,7 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path, PurePosixPath
-import resource
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,9 +16,28 @@ from core.wsl_claude_worker import (
     _extract_result_text as _claude_result_text,
     _worker_env as _claude_env,
     deployment_config as claude_deployment_config,
+    require_wsl_isolation,
 )
 from core.wsl_codex_worker import deployment_config as codex_deployment_config
-from core.wsl_supervisor import supervise
+from core.wsl_supervisor import supervise, supervise_status
+
+PROTOCOL = "pa-repo-v1"
+VERSION = "repo-v1"
+IGNORED_CACHE_DIRS = frozenset({
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".hypothesis",
+})
+CACHE_ISOLATION_ENV = {
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "TMPDIR": "/tmp",
+    "PYTEST_ADDOPTS": "-o cache_dir=/tmp/pytest_cache",
+    "RUFF_CACHE_DIR": "/tmp/ruff_cache",
+    "MYPY_CACHE_DIR": "/tmp/mypy_cache",
+    "XDG_CACHE_HOME": "/tmp/xdg_cache",
+}
 
 
 def _read_exact(stream, size: int) -> bytes:
@@ -41,6 +60,8 @@ def _safe_rel(path: str) -> str:
 
 
 def _limit_fsize(limit: int = 16 << 20):
+    import resource
+
     _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     actual = min(limit, hard) if hard != resource.RLIM_INFINITY else limit
     resource.setrlimit(resource.RLIMIT_FSIZE, (actual, actual))
@@ -72,7 +93,7 @@ def _collect_repo_outputs(work: Path, baseline: dict[str, tuple[str, bytes]],
             full_d = Path(dirpath) / dname
             if full_d.is_symlink():
                 raise ValueError(f"symlink directory created: {dname}")
-            if dname == "__pycache__":
+            if dname in IGNORED_CACHE_DIRS:
                 dirnames.remove(dname)
         for fname in filenames:
             full_f = Path(dirpath) / fname
@@ -113,34 +134,48 @@ def _collect_repo_outputs(work: Path, baseline: dict[str, tuple[str, bytes]],
 
 
 def _run_test(payload: dict) -> int:
-    if os.getuid() == 0:
-        raise ValueError("non-root worker required")
+    require_wsl_isolation()
     test_command = payload.get("test_command")
-    if not isinstance(test_command, list) or not test_command or not all(isinstance(x, str) and x for x in test_command):
+    if (not isinstance(test_command, list) or not test_command
+            or not all(isinstance(x, str) and x for x in test_command)
+            or test_command[0].startswith("-")):
         raise ValueError("invalid test_command")
+    files = payload.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("invalid test files payload")
     with tempfile.TemporaryDirectory(dir="/tmp") as directory, tempfile.TemporaryFile() as log:
         work = Path(directory) / "work"
         work.mkdir()
-        _materialize(work, payload["files"])
+        _materialize(work, files)
         command = [
             "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--bind", str(work), "/work", "--chdir", "/work",
+            "--",
             *test_command,
         ]
-        try:
-            res = subprocess.run(
-                command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                timeout=60, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
-                preexec_fn=lambda: _limit_fsize(4 << 20),
-            )
-            exit_code = res.returncode
-        except subprocess.TimeoutExpired:
-            exit_code = 124
+        _limit_fsize(8 << 20)
+        status, exit_code = supervise_status(
+            command,
+            60,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+        if status == "cancelled":
+            return 125
         log.seek(0)
-        json.dump({"exit": exit_code, "output": base64.b64encode(log.read(4 << 20)).decode("ascii")}, sys.stdout)
+        json.dump(
+            {
+                "status": status,
+                "timed_out": status == "timeout",
+                "exit": exit_code,
+                "output": base64.b64encode(log.read(4 << 20)).decode("ascii"),
+            },
+            sys.stdout,
+        )
     return 0
 
 
@@ -179,17 +214,23 @@ def _run_coding(payload: dict, engine: str) -> int:
                 "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                 "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 "--bind", str(home), "/home/worker", "--bind", str(work), "/work", "--chdir", "/work",
+                "--",
                 "/usr/local/bin/codex", "-a", "never", "exec", "--ephemeral",
                 "--skip-git-repo-check", "--ignore-rules", "--disable", "hooks", "--json", prompt,
             ]
-            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/worker",
-                   "CODEX_HOME": "/home/worker/.codex", "LANG": "C.UTF-8"}
+            env = {
+                **CACHE_ISOLATION_ENV,
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": "/home/worker",
+                "CODEX_HOME": "/home/worker/.codex",
+                "LANG": "C.UTF-8",
+            }
             if "PA_WORKER_API_KEY" in os.environ:
                 env["PA_WORKER_API_KEY"] = os.environ["PA_WORKER_API_KEY"]
         elif engine == "claude_code":
             settings = claude_deployment_config()
             (home / ".claude").mkdir(parents=True)
-            env = _claude_env(settings)
+            env = {**CACHE_ISOLATION_ENV, **_claude_env(settings)}
             model_args = ["--model", settings["model"]] if settings.get("model") else []
             command = [
                 *_claude_bwrap(home, work), CLAUDE_BIN, "-p", "--bare",
@@ -223,7 +264,13 @@ def _run_coding(payload: dict, engine: str) -> int:
 
 
 def main(argv=None) -> int:
+    require_wsl_isolation()
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--probe"]:
+        if not Path("/usr/bin/bwrap").is_file() or not shutil.which("unshare"):
+            raise ValueError("repo worker requires bwrap and unshare")
+        json.dump({"uid": os.getuid(), "version": VERSION, "protocol": PROTOCOL}, sys.stdout)
+        return 0
     mode = "coding"
     engine = "codex"
     i = 0

@@ -11,6 +11,7 @@ from core.codex_adapter import CleanupUnconfirmed
 class WslFramedAdapter:
     engine_id: str
     worker_protocol: str
+    max_frame_bytes: int = 4 << 20
 
     def __init__(self, distro: str, user: str, *, expected_version: str | None = None):
         self.expected_version = expected_version
@@ -47,8 +48,10 @@ class WslFramedAdapter:
             raise ValueError(f"Worker {self.engine_id} version does not match the configured version")
         return report
 
-    async def _run_framed(self, extra_args: tuple[str, ...], frame: bytes, timeout: float = 120.0):
-        if len(frame) > 4 << 20:
+    async def _run_framed(self, extra_args: tuple[str, ...], frame: bytes, timeout: float = 120.0,
+                          *, max_frame_bytes: int | None = None):
+        limit = self.max_frame_bytes if max_frame_bytes is None else max_frame_bytes
+        if len(frame) > limit:
             raise ValueError(f"{self.engine_id} input exceeds worker frame size")
         with TemporaryFile() as stdout, TemporaryFile() as stderr:
             starting = asyncio.create_task(asyncio.create_subprocess_exec(
@@ -63,8 +66,11 @@ class WslFramedAdapter:
                 raise
             try:
                 async with asyncio.timeout(timeout):
-                    process.stdin.write(len(frame).to_bytes(8, "big") + frame)
-                    await process.stdin.drain()
+                    try:
+                        process.stdin.write(len(frame).to_bytes(8, "big") + frame)
+                        await process.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     code = await process.wait()
             finally:
                 await self.terminate_attempt(process)
@@ -80,7 +86,8 @@ class WslFramedAdapter:
 
     @staticmethod
     async def terminate_attempt(process):
-        process.stdin.close()
+        if process.stdin is not None:
+            process.stdin.close()
         if process.returncode is not None:
             return
         try:

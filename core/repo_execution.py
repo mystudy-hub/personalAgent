@@ -2,22 +2,62 @@
 
 import asyncio
 import base64
+from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
-import subprocess
-from tempfile import TemporaryFile
 from threading import Event
 
 from core.claude_adapter import ClaudeCodeAdapter
-from core.codex_adapter import CleanupUnconfirmed, CodexAdapter
+from core.codex_adapter import CodexAdapter
 from core.csv_coding import CsvCandidate
+from core.execution_options import infer_cli_family
 from core.git_candidate import build_candidate
 from core.git_snapshot import SourceFile, read_source_files
+from core.wsl_framed_adapter import WslFramedAdapter
 
 
-def _clean_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k.upper() != "WSLENV"}
+RESERVED_SUPERVISION_EXITS = frozenset({124, 125})
+
+
+@dataclass(frozen=True)
+class RepoTestResult:
+    exit_code: int
+    output: bytes
+    status: str = "exited"
+
+
+class WslRepoAdapter(WslFramedAdapter):
+    engine_id = "repo"
+    worker_protocol = "pa-repo-v1"
+    max_frame_bytes = 8 << 20
+
+    async def run_coding(self, engine: str, frame: bytes, *, timeout: float = 140.0) -> tuple[dict, bytes]:
+        return await self._run_framed(("--mode", "coding", "--cli", engine), frame, timeout=timeout)
+
+    async def run_test(self, frame: bytes, *, timeout: float = 75.0) -> tuple[dict, bytes]:
+        return await self._run_framed(("--mode", "test"), frame, timeout=timeout)
+
+
+def _parse_repo_test_report(report: dict) -> RepoTestResult:
+    if not isinstance(report, dict) or "exit" not in report or "output" not in report:
+        raise ValueError("Invalid repo test worker report")
+    raw_exit = report["exit"]
+    if type(raw_exit) is not int:
+        raise ValueError("Invalid repo test exit code")
+    raw_output = report["output"]
+    if not isinstance(raw_output, str):
+        raise ValueError("Invalid repo test output payload")
+    output = base64.b64decode(raw_output, validate=True)
+    raw_status = report.get("status")
+    if raw_status is None:
+        status = "timeout" if report.get("timed_out") is True else "exited"
+    elif raw_status in ("exited", "timeout"):
+        status = raw_status
+    else:
+        raise ValueError(f"Invalid repo test status: {raw_status!r}")
+    if report.get("timed_out") is True:
+        status = "timeout"
+    return RepoTestResult(exit_code=raw_exit, output=output, status=status)
 
 
 async def generate_repo_candidate(
@@ -43,79 +83,115 @@ async def generate_repo_candidate(
         "goal": goal,
         "test_command": test_command,
     }).encode("utf-8")
-    if len(frame) > 8 << 20:
-        raise ValueError("Repository input exceeds worker frame size")
-    command = (
-        "wsl.exe", "-d", distro, "-u", user, "--cd", "/tmp", "--exec",
-        "/usr/bin/python3.11", "-I", "/opt/personal-agent/worker.pyz",
-        "--engine", "repo", "--mode", "coding", "--cli", engine,
-    )
-    with TemporaryFile() as stdout, TemporaryFile() as stderr:
-        starting = asyncio.create_task(asyncio.create_subprocess_exec(
-            *command, stdin=asyncio.subprocess.PIPE, stdout=stdout, stderr=stderr, env=_clean_env(),
-        ))
-        try:
-            process = await asyncio.shield(starting)
-        except asyncio.CancelledError:
-            process = await starting
-            await CodexAdapter.terminate_attempt(process)
-            raise
-        try:
-            async with asyncio.timeout(140):
-                process.stdin.write(len(frame).to_bytes(8, "big") + frame)
-                await process.stdin.drain()
-                code = await process.wait()
-        finally:
-            await CodexAdapter.terminate_attempt(process)
-        if code:
-            raise RuntimeError(f"Repo worker ({engine}) exited with status {code}")
-        stdout.seek(0)
-        stderr.seek(0)
-        raw = stdout.read((13 << 20) + 1)
-        diagnostics = stderr.read((4 << 20) + 1)
-        if len(raw) > 13 << 20 or len(diagnostics) > 4 << 20:
-            raise ValueError("Repo worker response too large")
-        report = json.loads(raw)
-        events = base64.b64decode(report["events"], validate=True)
-        returned = [
-            SourceFile(path, modes[path], base64.b64decode(b64, validate=True))
-            for path, b64 in report["files"].items()
-        ]
-    usage = (ClaudeCodeAdapter.extract_usage(events) if engine == "claude_code"
+    cli_name = infer_cli_family(engine) or engine
+    adapter = WslRepoAdapter(distro, user)
+    report, diagnostics = await adapter.run_coding(cli_name, frame, timeout=140.0)
+    events = base64.b64decode(report["events"], validate=True)
+    returned = [
+        SourceFile(path, modes[path], base64.b64decode(b64, validate=True))
+        for path, b64 in report["files"].items()
+    ]
+    usage = (ClaudeCodeAdapter.extract_usage(events) if cli_name == "claude_code"
              else CodexAdapter.extract_usage(events))
     commit = await asyncio.to_thread(build_candidate, repo, store, base, set(target_files), returned)
     return CsvCandidate(commit, usage, events, diagnostics)
 
 
-def run_repo_test_revision(repo: Path, commit: str, allowed_paths: list[str],
-                           test_command: list[str], distro: str, user: str) -> tuple[int, bytes]:
+def run_repo_test_revision(
+    repo: Path,
+    commit: str,
+    allowed_paths: list[str],
+    test_command: list[str],
+    distro: str,
+    user: str,
+    *,
+    cancel: Event | None = None,
+    timeout: float = 75.0,
+) -> RepoTestResult:
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("WSL regression cancelled")
     files = read_source_files(repo, commit, set(allowed_paths))
     frame = json.dumps({
         "files": {item.path: {"mode": item.mode, "data": base64.b64encode(item.data).decode("ascii")}
                   for item in files},
         "test_command": test_command,
     }).encode("utf-8")
-    result = subprocess.run(
-        ["wsl.exe", "-d", distro, "-u", user, "--cd", "/tmp", "--exec",
-         "/usr/bin/python3.11", "-I", "/opt/personal-agent/worker.pyz",
-         "--engine", "repo", "--mode", "test"],
-        input=len(frame).to_bytes(8, "big") + frame,
-        capture_output=True, timeout=75, check=True, env=_clean_env(),
-    )
-    report = json.loads(result.stdout)
-    return int(report["exit"]), base64.b64decode(report["output"], validate=True)
+    if len(frame) > WslRepoAdapter.max_frame_bytes:
+        raise ValueError("Repository test input exceeds worker frame size")
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("WSL regression cancelled")
+
+    async def _execute() -> dict:
+        adapter = WslRepoAdapter(distro, user)
+        task = asyncio.create_task(adapter.run_test(frame, timeout=timeout))
+        if cancel is None:
+            report, _ = await task
+            return report
+        while not task.done():
+            if cancel.is_set():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError as error:
+                    raise InterruptedError("WSL regression cancelled") from error
+                raise InterruptedError("WSL regression cancelled")
+            await asyncio.wait({task}, timeout=0.05)
+        report, _ = await task
+        return report
+
+    return _parse_repo_test_report(asyncio.run(_execute()))
+
+
+def _validate_baseline_result(result: RepoTestResult, *, require_failing_baseline: bool) -> None:
+    if result.status != "exited":
+        raise ValueError(
+            f"Baseline regression did not complete normally ({result.status}, exit {result.exit_code})"
+        )
+    if require_failing_baseline and result.exit_code in RESERVED_SUPERVISION_EXITS:
+        raise ValueError(
+            f"Baseline regression exited with reserved supervision status {result.exit_code}"
+        )
+    if require_failing_baseline and result.exit_code == 0:
+        raise ValueError("Baseline unexpectedly passed when require_failing_baseline=True")
 
 
 def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
                           allowed_paths: list[str], test_command: list[str],
                           distro: str | None = None, user: str | None = None,
-                          windows_python: Path | None = None, cancel: Event | None = None,
+                          windows_python: Path | None = None,
+                          windows_trusted_direct: bool = False,
+                          cancel: Event | None = None,
                           require_failing_baseline: bool = False) -> dict:
-    if windows_python is None:
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("Repository regression cancelled")
+    if windows_trusted_direct:
+        if distro or user:
+            raise ValueError("Select one regression backend")
+        from core.windows_regression import run_windows_trusted_test_revision
+
+        base_exit, base_out = run_windows_trusted_test_revision(
+            repo, base, allowed_paths, test_command, cancel=cancel,
+        )
+        baseline_res = RepoTestResult(exit_code=base_exit, output=base_out, status="exited")
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("Windows trusted regression cancelled")
+        _validate_baseline_result(baseline_res, require_failing_baseline=require_failing_baseline)
+        cand_exit, cand_out = run_windows_trusted_test_revision(
+            store, candidate, allowed_paths, test_command, cancel=cancel,
+        )
+        candidate_res = RepoTestResult(exit_code=cand_exit, output=cand_out, status="exited")
+    elif windows_python is None:
         if not distro or not user:
             raise ValueError("WSL regression requires a distro and user")
-        baseline_exit, baseline = run_repo_test_revision(repo, base, allowed_paths, test_command, distro, user)
-        candidate_exit, regression = run_repo_test_revision(store, candidate, allowed_paths, test_command, distro, user)
+        baseline_res = run_repo_test_revision(
+            repo, base, allowed_paths, test_command, distro, user, cancel=cancel,
+        )
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("WSL regression cancelled")
+        _validate_baseline_result(baseline_res, require_failing_baseline=require_failing_baseline)
+        candidate_res = run_repo_test_revision(
+            store, candidate, allowed_paths, test_command, distro, user, cancel=cancel,
+        )
     else:
         if distro or user:
             raise ValueError("Select one regression backend")
@@ -124,23 +200,32 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
 
         with TemporaryDirectory(prefix="pa-win-runtime-") as runtime_temp:
             staged_python = stage_python_runtime(windows_python, Path(runtime_temp) / "python")
-            baseline_exit, baseline = run_windows_test_revision(
+            base_exit, base_out = run_windows_test_revision(
                 repo, base, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
             )
-            candidate_exit, regression = run_windows_test_revision(
+            baseline_res = RepoTestResult(exit_code=base_exit, output=base_out, status="exited")
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("Windows regression cancelled")
+            _validate_baseline_result(baseline_res, require_failing_baseline=require_failing_baseline)
+            cand_exit, cand_out = run_windows_test_revision(
                 store, candidate, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
             )
-    if require_failing_baseline and baseline_exit == 0:
-        raise ValueError("Baseline unexpectedly passed when require_failing_baseline=True")
+            candidate_res = RepoTestResult(exit_code=cand_exit, output=cand_out, status="exited")
 
     def log_payload(raw: bytes) -> dict:
         return {"encoding": "base64", "data": base64.b64encode(raw).decode("ascii")}
 
-    return {
+    result = {
         "command": " ".join(test_command),
-        "baseline_log": log_payload(baseline),
-        "candidate_log": log_payload(regression),
-        "baseline_exit": baseline_exit,
-        "candidate_exit": candidate_exit,
+        "baseline_log": log_payload(baseline_res.output),
+        "candidate_log": log_payload(candidate_res.output),
+        "baseline_exit": baseline_res.exit_code,
+        "candidate_exit": candidate_res.exit_code,
+        "baseline_status": baseline_res.status,
+        "candidate_status": candidate_res.status,
         "require_failing_baseline": require_failing_baseline,
+        "regression_runtime": "windows" if (windows_trusted_direct or windows_python is not None) else "wsl",
     }
+    if windows_trusted_direct:
+        result["regression_isolation"] = "trusted_direct"
+    return result

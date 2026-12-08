@@ -1,4 +1,4 @@
-"""Host client for the dedicated WSL2 Claude Code worker (Coding and tool-free Review)."""
+"""Host client for the dedicated WSL2 Claude Code worker (Coding, evidence-only Review, and opt-in read-only-tool Review)."""
 
 import base64
 from dataclasses import dataclass
@@ -11,6 +11,7 @@ from core.git_snapshot import SourceFile
 from core.wsl_framed_adapter import WslFramedAdapter
 
 DEFAULT_CLAUDE_VERSION = "2.1.227 (Claude Code)"
+CLAUDE_READONLY_TOOL_NAMES = ("Read", "Grep", "Glob")
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,11 @@ class ReviewOutput:
 class ClaudeCodeAdapter(WslFramedAdapter):
     engine_id = "claude_code"
     worker_protocol = "pa-claude-v1"
+
+    def __init__(self, distro: str, user: str, *, expected_version: str | None = None,
+                 readonly_tools: bool = False):
+        self.readonly_tools = bool(readonly_tools)
+        super().__init__(distro, user, expected_version=expected_version)
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -69,8 +75,17 @@ class ClaudeCodeAdapter(WslFramedAdapter):
             raise ValueError("Claude artifact too large")
         return CodexOutput(SourceFile(CSV_SOURCE, modes[CSV_SOURCE], source), events, diagnostics)
 
-    async def review_candidate(self, evidence: dict) -> ReviewOutput:
-        frame = json.dumps(evidence, ensure_ascii=False).encode("utf-8")
-        report, _ = await self._run_framed(("--review",), frame, timeout=90.0)
+    async def review_candidate(self, evidence: dict, *,
+                               readonly_files: list[SourceFile] | None = None) -> ReviewOutput:
+        use_readonly = self.readonly_tools
+        payload = dict(evidence)
+        if use_readonly and readonly_files:
+            payload["readonly_files"] = {
+                item.path: {"mode": item.mode, "data": base64.b64encode(item.data).decode("ascii")}
+                for item in readonly_files
+            }
+        frame = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        extra_args = ("--review", "--readonly-tools") if use_readonly else ("--review",)
+        report, _ = await self._run_framed(extra_args, frame, timeout=120.0 if use_readonly else 90.0)
         events = base64.b64decode(report["events"], validate=True)
         return ReviewOutput(text=report["text"], events=events, usage=self.extract_usage(events))

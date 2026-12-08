@@ -2,6 +2,33 @@
 
 > SessionStart orients from journal, spec indexes, and research. It does not create or drive tasks.
 
+## Installed project hosts
+
+Project-local wiring in `D:/pa` was extended on 2026-12-07 using the existing **mini-trellis 0.4.2** CLI. Official source: [Tiger-zzZ/mini-trellis](https://github.com/Tiger-zzZ/mini-trellis); the GitHub README and agent setup guide were checked. The latest npm release was 0.4.5 at lookup time; this operation added hosts without upgrading the existing Codex/shared assets or the global CLI.
+
+| Host | Project assets | Recording entry |
+|---|---|---|
+| Codex | Existing `.codex/hooks.json`, `.codex/config.toml`, `.codex/hooks/`, shared `.agents/skills/`; preserved byte-for-byte | `$mini-trellis-remember` |
+| Claude Code | `.claude/settings.json` SessionStart for `startup` / `clear` / `compact`, `.claude/hooks/session-start.py`, `.claude/commands/mini-trellis/remember.md`, `.claude/skills/` | `/mini-trellis:remember` |
+| Pi | `.pi/settings.json`, `.pi/extensions/mini-trellis/index.ts`, `.pi/prompts/mini-trellis-remember.md`, existing shared `.agents/skills/` | `/mini-trellis-remember` |
+| Google Antigravity (`agy`) | `.agents/hooks.json` SessionStart, `.agents/hooks/mini-trellis/session-start.py`, existing shared `.agents/skills/` | `/mini-trellis-remember` (or `mini-trellis-remember` skill) |
+
+The incremental install commands, run at the project root, were:
+
+```bash
+mini-trellis init --claude --pi -y
+mini-trellis init --antigravity -y --skip-existing
+mini-trellis platforms --json
+mini-trellis doctor
+mini-trellis refresh --claude --pi --antigravity --dry-run
+```
+
+All four hosts are detected and `doctor` passes. Pre/post SHA-256 checks confirmed protected files unchanged, including Codex, Claude, Pi, shared scripts/skills, the existing journal and developer identity, `AGENTS.md`, `CLAUDE.md`, and `.claude/settings.local.json` permissions. No model/provider configuration, global host trust, commit, or push was changed.
+
+Verification is deliberately layered: Claude `startup` / `clear` / `compact` callbacks emitted valid, bounded SessionStart JSON with the expected journal and command in synthetic checks; Pi's module loaded and its callback preserved the base prompt, added the journal, avoided duplicate context, and skipped child agents; Antigravity's `.agents/hooks/mini-trellis/session-start.py` emitted valid `injectSteps` JSON (1539 chars with `journal-1.md`) in a synthetic check (synthetic runtime receipts removed afterwards). These checks did **not** create real-host execution receipts or send model requests. Open a new Claude session and review any hook prompt; use `/reload` or a fresh Pi launch from `D:/pa`; check `/hooks` in `agy` (or Customizations in the desktop host) and start a new session to confirm live loading. Existing Codex host trust is left alone.
+
+These are development-host memory integrations, independent of the PA application's WSL/Windows task CLI routing.
+
 ## Layers
 
 | Layer | Path | Role |

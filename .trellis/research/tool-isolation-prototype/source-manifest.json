@@ -1,0 +1,34 @@
+{
+  "core/execution_grant.py": {
+    "before_sha256": null,
+    "after_sha256": "e43b6eccaad8c93eb0709ecfeabdff1c01f5735dbe076386683c861193ac6424"
+  },
+  "core/tool_prototype.py": {
+    "before_sha256": null,
+    "after_sha256": "195dfbf8be4eeb3278da2179f6df9eb26423369a78ff30e2020307e12e05d9bf"
+  },
+  "core/wsl_tool_prototype.py": {
+    "before_sha256": null,
+    "after_sha256": "aa03243cda835fd0a51a33ebbf5cf6a9c37bf82e8f146d1e55aefaf10ac97d21"
+  },
+  "core/git_candidate.py": {
+    "before_sha256": "d300077860cf1981299601c4cb5022ce0f3cc92ddc9764e88b42236504b297b5",
+    "after_sha256": "cc5660c9a581f6f189b8102bd96184d02a733ca2d02df0a414ae575a228aa995"
+  },
+  "core/model_proxy.py": {
+    "before_sha256": "fd41575fbf83a33ed637adb85f0868035da627308b495b7107d29cc8cc044fe1",
+    "after_sha256": "e692b4c67a8bd4c892a755171c0b941d5a82c7d67800e99bee4490e692344a60"
+  },
+  "core/wsl_supervisor.py": {
+    "before_sha256": "c05ccec16175cadf2a0e69146976a49d7019e36476d57c2ee5cdd4b260062de0",
+    "after_sha256": "f203e5c3f57d8d6b9be28c9400ca0a32688365212bb850a58675e876c6abe1e4"
+  },
+  "scripts/verify_tool_prototype.py": {
+    "before_sha256": null,
+    "after_sha256": "6815d12535432b6a841521a3ef79c3c335d7a11dcdaad91b3b1263ede37fbf7f"
+  },
+  "tests/test_tool_prototype.py": {
+    "before_sha256": null,
+    "after_sha256": "7c456ff40b9f1e9634716ddfb721d06ba0b76cc67d3579dae52b5e82e511b5d7"
+  }
+}

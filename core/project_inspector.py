@@ -28,9 +28,26 @@ def _git(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
-def inspect_project_structure(repo: Path, ref: str = "HEAD", *, limit: int = 300) -> dict:
+def normalize_allowed_path(path: str) -> str:
+    """A trailing slash denotes a recursive directory grant."""
+    clean = validate_repo_relative_path(path)
+    return clean + "/" if path.strip().endswith("/") else clean
+
+
+def expand_allowed_paths(repo: Path, ref: str, rules: list[str]) -> list[str]:
+    """Materialize directory grants from ordinary files in one Git revision."""
+    files = dict.fromkeys(path for path in rules if not path.endswith("/"))
+    directories = tuple(path for path in rules if path.endswith("/"))
+    if directories:
+        for path in inspect_project_structure(repo, ref, limit=None)["files"]:
+            if path.startswith(directories):
+                files[path] = None
+    return list(files)
+
+
+def inspect_project_structure(repo: Path, ref: str = "HEAD", *, limit: int | None = 300) -> dict:
     """Return pinned Git commit, tracked file listing, and extension counts without reading dirty checkout."""
-    commit = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").decode("ascii").strip()
+    commit = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("ascii").strip()
     try:
         branch = _git(repo, "symbolic-ref", "--quiet", "HEAD").decode("ascii").strip()
     except subprocess.CalledProcessError:
@@ -45,7 +62,12 @@ def inspect_project_structure(repo: Path, ref: str = "HEAD", *, limit: int = 300
         mode, kind, _oid = header.decode("ascii").split()
         if kind != "blob" or mode not in {"100644", "100755"}:
             continue
-        rel = path_bytes.decode("utf-8", errors="replace")
+        try:
+            rel = path_bytes.decode("utf-8")
+            if validate_repo_relative_path(rel) != rel:
+                continue
+        except ValueError:
+            continue
         files.append(rel)
         suffix = PurePosixPath(rel).suffix.lower() or "(no ext)"
         ext_counts[suffix] += 1
@@ -54,7 +76,7 @@ def inspect_project_structure(repo: Path, ref: str = "HEAD", *, limit: int = 300
         "branch": branch,
         "commit": commit,
         "file_count": len(files),
-        "truncated": len(files) > limit,
+        "truncated": limit is not None and len(files) > limit,
         "extensions": dict(ext_counts.most_common(12)),
         "files": files[:limit],
     }

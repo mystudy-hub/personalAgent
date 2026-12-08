@@ -331,9 +331,13 @@ class V20CospanFusionTests(unittest.TestCase):
             repo = root / "mcp-repo"
             _init_sample_repo(repo)
             db = root / "mcp.sqlite3"
+            async def idle_worker(_manager, stop, **_kwargs):
+                await stop.wait()
+
             env_patch = {"PA_SESSION_TOKEN": "operator-fixture", "PA_MCP_TOKEN": "mcp-fixture",
                          "PA_PORT": "18102", "PA_DB_PATH": str(db)}
-            with patch("os.environ", dict(os.environ) | env_patch):
+            with patch("os.environ", dict(os.environ) | env_patch), \
+                 patch("core.worker_pool.run_worker", side_effect=idle_worker):
                 app = create_app()
                 with TestClient(app, base_url="http://127.0.0.1:18102") as client:
                     hdr = {"Authorization": "Bearer operator-fixture", "Origin": "http://127.0.0.1:18102"}

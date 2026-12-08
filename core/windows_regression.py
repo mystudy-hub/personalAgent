@@ -4,12 +4,15 @@ import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import shutil
-from tempfile import TemporaryDirectory
+import subprocess
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 
 from core.git_snapshot import read_source_files
 from core.project_inspector import validate_repo_relative_path
 from core.windows_appcontainer import run_offline_appcontainer
+from core.windows_cli_discovery import host_trusted_env, resolve_windows_command
+from core.windows_job import supervise_windows
 
 
 _RUNTIME_DIR = ".pa-python"
@@ -86,3 +89,55 @@ def run_windows_test_revision(repo: Path, commit: str, allowed_paths: list[str],
                     work, timeout=60, cancel=cancel, readonly_dirs=(python.parent,),
                 )
         return result.exit_code, result.output
+
+
+def run_windows_trusted_test_revision(
+    repo: Path,
+    commit: str,
+    allowed_paths: list[str],
+    test_command: list[str],
+    *,
+    cancel: Event | None = None,
+    timeout: float = 60.0,
+    max_output_bytes: int = 1 << 20,
+) -> tuple[int, bytes]:
+    """Run an arbitrary local Windows test command in an isolated temp copy under Job Object supervision (non-sandboxed)."""
+    if os.name != "nt":
+        raise OSError("Windows trusted regression requires Windows")
+    if not test_command or not all(isinstance(part, str) and part for part in test_command) or test_command[0].startswith("-"):
+        raise ValueError("Windows trusted regression requires a valid non-empty test_command")
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("Windows trusted regression cancelled")
+    unique = {_windows_path(path) for path in allowed_paths}
+    if len(unique) != len(allowed_paths):
+        raise ValueError("Approved paths collide on Windows")
+    env = host_trusted_env()
+    resolved_cmd = resolve_windows_command(list(test_command), env=env)
+    files = read_source_files(repo, commit, set(allowed_paths))
+
+    with TemporaryDirectory(prefix="pa-win-trusted-reg-") as temp, TemporaryFile() as output:
+        work = Path(temp)
+        for item in files:
+            target = work / item.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                stream.write(item.data)
+        code = supervise_windows(
+            resolved_cmd,
+            timeout=timeout,
+            cwd=work,
+            env=env,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            cancel=cancel,
+            active_process_limit=128,
+        )
+        output.seek(0)
+        raw = output.read(max_output_bytes + 1)
+    if code == 124:
+        raise TimeoutError("Windows trusted regression timed out")
+    if code == 125 and cancel is not None and cancel.is_set():
+        raise InterruptedError("Windows trusted regression cancelled")
+    if len(raw) > max_output_bytes:
+        raw = raw[:max_output_bytes]
+    return code, raw

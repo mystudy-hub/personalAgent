@@ -13,6 +13,9 @@ class AdapterCapabilities:
     readonly_supported: bool = False
     usage_reporting: bool = True
     builtin_subprocess_network_isolation: bool = False
+    runtime: str = "wsl"
+    cli_family: str | None = None
+    execution_mode: str = "sandboxed_agent"
 
 
 @runtime_checkable

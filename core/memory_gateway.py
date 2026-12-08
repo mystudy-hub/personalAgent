@@ -337,17 +337,22 @@ class MemoryGateway:
         scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
         return [entry[2] for entry in scored[:max(1, min(limit, 50))]]
 
+    @classmethod
+    def active_guards_on(cls, db, project_id: str) -> list[dict]:
+        """List active confirmed memories with guard_spec using an already open SQLite connection."""
+        if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+            raise KeyError("Project not found")
+        rows = db.execute(
+            """SELECT * FROM memories
+               WHERE project_id = ? AND status = 'active'
+                 AND credibility IN ('confirmed_fact', 'current_design')
+                 AND guard_spec IS NOT NULL
+               ORDER BY updated_at DESC, rowid DESC""",
+            (project_id,),
+        ).fetchall()
+        return [cls._row(row) for row in rows]
+
     def active_guards(self, project_id: str) -> list[dict]:
         """List active confirmed memories that carry a host-enforced guard_spec for a project."""
         with self.connection() as db:
-            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
-                raise KeyError("Project not found")
-            rows = db.execute(
-                """SELECT * FROM memories
-                   WHERE project_id = ? AND status = 'active'
-                     AND credibility IN ('confirmed_fact', 'current_design')
-                     AND guard_spec IS NOT NULL
-                   ORDER BY updated_at DESC, rowid DESC""",
-                (project_id,),
-            ).fetchall()
-            return [self._row(row) for row in rows]
+            return self.active_guards_on(db, project_id)

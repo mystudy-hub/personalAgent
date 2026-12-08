@@ -99,7 +99,7 @@ def main():
             "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
             "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", str(home), "/home/worker",
-            "--bind", str(work), "/work", "--chdir", "/work", "/usr/local/bin/codex", "-a", "never",
+            "--bind", str(work), "/work", "--chdir", "/work", "--", "/usr/local/bin/codex", "-a", "never",
             "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--disable", "hooks",
             "--json", "Fix the extra empty record produced by a physically empty CSV line by editing "
             "csv_import.py on disk. Preserve delimited empty fields and quoted multiline values. "

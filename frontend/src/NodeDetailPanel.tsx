@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ApiClient, ApprovalRecord, TaskEvent, TaskNodeState, TaskSummary } from "./api";
+import { DiffViewer, EvidenceLogViewer, ExpiryLabel, formatUsage } from "./DiffViewer";
+import { formatExecutionTarget, formatRuntimeName } from "./ExecutionTargetSelect";
 import { HUMAN_APPROVAL_NODE_ID } from "./OrchestrationGraph";
+import { GitFollowupBox, artifactKindLabel, statusLabel, verdictLabel } from "./uiLabels";
 
 interface Props {
   client: ApiClient | null;
@@ -8,12 +11,15 @@ interface Props {
   selectedNodeId: string;
   taskEvents: TaskEvent[];
   approvalDetails: ApprovalRecord | null;
+  approvalLoading: boolean;
   approvalError: string;
+  approvalBusy: "approve" | "return" | "reject" | null;
   onLoadApproval: (approvalId: string) => void;
   approvalComment: string;
   setApprovalComment: (comment: string) => void;
   onDecision: (approval: ApprovalRecord, decision: "approve" | "return" | "reject") => Promise<void>;
   onJumpToApprovalsTab: (approvalId: string) => void;
+  onClose?: () => void;
 }
 
 function decodeLogPayload(raw: unknown): string {
@@ -33,27 +39,147 @@ function decodeLogPayload(raw: unknown): string {
   return JSON.stringify(raw);
 }
 
-function renderDiff(diffText: string) {
-  return diffText.split("\n").map((line, i) => {
-    const cls = line.startsWith("+") && !line.startsWith("+++")
-      ? "diff-add"
-      : line.startsWith("-") && !line.startsWith("---")
-        ? "diff-del"
-        : line.startsWith("@@") || line.startsWith("diff ")
-          ? "diff-hdr"
-          : "";
-    return (
-      <div key={i} className={cls}>
-        {line || " "}
-      </div>
-    );
-  });
+function modeText(mode?: string | null): string {
+  if (mode === "lock") return "锁定";
+  if (mode === "prefer") return "优先";
+  return "自动";
 }
 
-function modeText(mode?: string | null): string {
-  if (mode === "lock") return "锁定 (lock)";
-  if (mode === "prefer") return "优先 (prefer)";
-  return "自动 (auto)";
+function renderArtifactSummary(payload: Record<string, unknown>) {
+  const kind = typeof payload.kind === "string" ? payload.kind : "artifact";
+  const usageText = formatUsage(payload.usage as Record<string, number> | undefined);
+
+  if (kind === "findings") {
+    const sourceFile = typeof payload.source_file === "string" ? payload.source_file : "";
+    const finding = typeof payload.finding === "string" ? payload.finding : "";
+    return (
+      <div className="artifact-summary-box">
+        <div className="row row-between mb-xs">
+          <strong>调研结论</strong>
+          <span className="badge active">{artifactKindLabel(kind)}</span>
+        </div>
+        {sourceFile && (
+          <div className="muted mono mb-xs">
+            目标文件：{sourceFile}
+          </div>
+        )}
+        <div className="artifact-text">{finding || "（无摘要文本）"}</div>
+      </div>
+    );
+  }
+
+  if (kind === "review") {
+    const verdict = typeof payload.verdict === "string" ? payload.verdict : "";
+    const reason = typeof payload.reason === "string" ? payload.reason : "";
+    const candidateId = typeof payload.candidate_id === "string" ? payload.candidate_id : "";
+    return (
+      <div className="artifact-summary-box">
+        <div className="row row-between mb-xs">
+          <strong>独立审查结论</strong>
+          {verdict && (
+            <span className={`badge ${verdict === "pass" ? "SUCCEEDED" : "BLOCKED"}`}>
+              {verdictLabel(verdict)}
+            </span>
+          )}
+        </div>
+        {candidateId && (
+          <div className="muted mono mb-xs">
+            审查候选：{candidateId.slice(0, 12)}
+          </div>
+        )}
+        <div className="artifact-text">{reason || "（无审查意见）"}</div>
+      </div>
+    );
+  }
+
+  if (kind === "partial_git_candidate") {
+    const candidate = typeof payload.candidate === "string" ? payload.candidate : "";
+    const base = typeof payload.base === "string" ? payload.base : "";
+    const executor = typeof payload.executor === "string" ? payload.executor : "";
+    const diffDigest = typeof payload.diff_digest === "string" ? payload.diff_digest : "";
+    return (
+      <div className="artifact-summary-box">
+        <div className="row row-between mb-xs">
+          <strong>并行分支候选提交</strong>
+          <span className="badge active">{artifactKindLabel(kind)}</span>
+        </div>
+        <div className="detail-kv">
+          {executor && <div><span className="muted">执行引擎：</span><span className="mono">{executor}</span></div>}
+          {base && candidate && (
+            <div>
+              <span className="muted">提交区间：</span>
+              <span className="mono">{base.slice(0, 12)} → {candidate.slice(0, 12)}</span>
+            </div>
+          )}
+          {diffDigest && <div><span className="muted">Diff 摘要：</span><span className="mono">{diffDigest.slice(0, 16)}</span></div>}
+          {usageText && <div><span className="muted">用量：</span><span className="mono tabular-nums">{usageText}</span></div>}
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === "tested_git_candidate") {
+    const candidate = typeof payload.candidate === "string" ? payload.candidate : "";
+    const executor = typeof payload.executor === "string" ? payload.executor : "";
+    const command = typeof payload.command === "string" ? payload.command : "";
+    const baseExit = payload.baseline_exit;
+    const candExit = payload.candidate_exit;
+    const regRuntime = typeof payload.regression_runtime === "string" ? payload.regression_runtime : "";
+    const diffDigest = typeof payload.diff_digest === "string" ? payload.diff_digest : "";
+    return (
+      <div className="artifact-summary-box">
+        <div className="row row-between mb-xs">
+          <strong>已验证 Git 候选</strong>
+          <span className="badge SUCCEEDED">{artifactKindLabel(kind)}</span>
+        </div>
+        <div className="detail-kv">
+          {candidate && <div><span className="muted">候选提交：</span><span className="mono">{candidate.slice(0, 12)}</span></div>}
+          {executor && <div><span className="muted">执行目标：</span><span className="mono">{formatExecutionTarget(executor, typeof payload.executor_runtime === "string" ? payload.executor_runtime : undefined, typeof payload.executor_cli === "string" ? payload.executor_cli : undefined)}</span></div>}
+          <div>
+            <span className="muted">宿主测试{regRuntime ? `（${formatRuntimeName(regRuntime)}）` : ""}：</span>
+            <span className="mono tabular-nums">
+              基线 exit={baseExit !== undefined ? String(baseExit) : "-"} → 候选 exit={candExit !== undefined ? String(candExit) : "-"}
+            </span>
+          </div>
+          {command && <div><span className="muted">测试命令：</span><span className="mono">{command}</span></div>}
+          {diffDigest && <div><span className="muted">Diff 摘要：</span><span className="mono">{diffDigest.slice(0, 16)}</span></div>}
+          {usageText && <div><span className="muted">用量：</span><span className="mono tabular-nums">{usageText}</span></div>}
+        </div>
+      </div>
+    );
+  }
+
+  const text =
+    (typeof payload.finding === "string" && payload.finding)
+    || (typeof payload.summary === "string" && payload.summary)
+    || (typeof payload.reason === "string" && payload.reason)
+    || (typeof payload.change === "string" && payload.change)
+    || "";
+  const sourceFile = typeof payload.source_file === "string" ? payload.source_file : "";
+
+  return (
+    <div className="artifact-summary-box">
+      <div className="row row-between mb-xs">
+        <strong>节点产物摘要</strong>
+        <span className="badge">{artifactKindLabel(kind)}</span>
+      </div>
+      {sourceFile && (
+        <div className="muted mono mb-xs">
+          目标文件：{sourceFile}
+        </div>
+      )}
+      {text ? (
+        <div className="artifact-text">{text}</div>
+      ) : (
+        <div className="muted">可展开下方原始产物 JSON 查看完整字段。</div>
+      )}
+      {usageText && (
+        <div className="muted mono tabular-nums mt-xs">
+          用量：{usageText}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function NodeDetailPanel({
@@ -62,17 +188,21 @@ export default function NodeDetailPanel({
   selectedNodeId,
   taskEvents,
   approvalDetails,
+  approvalLoading,
   approvalError,
+  approvalBusy,
   onLoadApproval,
   approvalComment,
   setApprovalComment,
   onDecision,
   onJumpToApprovalsTab,
+  onClose,
 }: Props) {
   const [showEvents, setShowEvents] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
-  const [artifactDetails, setArtifactDetails] = useState<TaskSummary["artifacts"][number] | null>(null);
+  const [showRawArtifact, setShowRawArtifact] = useState(false);
+  const [artifactCache, setArtifactCache] = useState<Record<string, TaskSummary["artifacts"][number]>>({});
   const [artifactError, setArtifactError] = useState("");
 
   const selectedNode: TaskNodeState | null = useMemo(() => {
@@ -93,21 +223,27 @@ export default function NodeDetailPanel({
 
   const taskId = taskSummary?.id;
   const artifactId = nodeArtifact?.attempt_id;
-  useEffect(() => {
-    setShowEvents(false);
-    setShowLogs(false);
-    setShowDiff(false);
-    setArtifactError("");
-  }, [taskId, selectedNodeId]);
 
-  const evidenceVisible = showLogs || showDiff;
-  const loadedArtifact = artifactDetails?.attempt_id === artifactId ? artifactDetails : null;
+  useEffect(() => {
+    setArtifactError("");
+    setShowRawArtifact(false);
+    setShowDiff(false);
+    setShowLogs(false);
+    setShowEvents(false);
+  }, [selectedNodeId]);
+
+  const canHaveEvidence = nodeArtifact?.payload?.kind === "tested_git_candidate";
+  const evidenceVisible = canHaveEvidence && (showLogs || showDiff);
+  const loadedArtifact = artifactId ? artifactCache[artifactId] ?? null : null;
+
   useEffect(() => {
     if (!client || !taskId || !artifactId || !evidenceVisible || loadedArtifact) return;
     const request = new AbortController();
     setArtifactError("");
     void client.getTaskArtifact(taskId, artifactId, request.signal).then((artifact) => {
-      if (!request.signal.aborted) setArtifactDetails(artifact);
+      if (!request.signal.aborted) {
+        setArtifactCache((prev) => ({ ...prev, [artifact.attempt_id]: artifact }));
+      }
     }).catch((error) => {
       if (!request.signal.aborted) setArtifactError(String(error));
     });
@@ -115,7 +251,6 @@ export default function NodeDetailPanel({
   }, [client, taskId, artifactId, evidenceVisible, loadedArtifact]);
 
   const artifactPayload = loadedArtifact?.payload;
-  const canHaveEvidence = nodeArtifact?.payload?.kind === "tested_git_candidate";
   const evidenceNotice = evidenceVisible && artifactId && !artifactPayload
     ? <p className="muted">{artifactError || "正在读取证据…"}</p> : null;
 
@@ -134,8 +269,15 @@ export default function NodeDetailPanel({
   if (!taskSummary) {
     return (
       <section className="card detail-panel">
-        <h2>节点详情</h2>
-        <p className="muted">选择任务及中间编排图节点，查看执行目标、绑定产物与实际尝试。</p>
+        <div className="row row-between mb-sm">
+          <h2 className="panel-heading">节点检视</h2>
+          {onClose && (
+            <button type="button" className="btn sm" onClick={onClose}>
+              收起
+            </button>
+          )}
+        </div>
+        <p className="muted">选择任务及中间编排图节点，查看执行路由、绑定产物与实际尝试。</p>
       </section>
     );
   }
@@ -147,11 +289,22 @@ export default function NodeDetailPanel({
     const diffText = activeApproval?.evidence.diff || String(artifactPayload?.diff || "");
     const baselineLog = showLogs ? decodeLogPayload(artifactPayload?.baseline_log) : "";
     const candidateLog = showLogs ? decodeLogPayload(artifactPayload?.candidate_log) : "";
+    const reviewInfo = activeApproval?.evidence.review ?? latestDelivery?.evidence.review;
+    const usageText = activeApproval ? formatUsage(activeApproval.evidence.usage) : null;
+    const canReturn = Boolean(approvalComment.trim());
+
     return (
       <section className="card detail-panel">
-        <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-          <h2 style={{ margin: 0 }}>人工审批与最终候选</h2>
-          <span className={`badge ${taskSummary.status}`}>{taskSummary.status}</span>
+        <div className="row row-between mb-sm">
+          <h2 className="panel-heading">人工审批与最终候选</h2>
+          <div className="row row-tight">
+            <span className={`badge ${taskSummary.status}`}>{statusLabel(taskSummary.status)}</span>
+            {onClose && (
+              <button type="button" className="btn sm" onClick={onClose}>
+                收起
+              </button>
+            )}
+          </div>
         </div>
 
         {latestDelivery ? (
@@ -160,11 +313,15 @@ export default function NodeDetailPanel({
             <div><span className="muted">候选提交：</span><span className="mono">{latestDelivery.candidate.slice(0, 12)}</span></div>
             <div>
               <span className="muted">执行链路：</span>
-              Coding={latestDelivery.evidence.coding_executor || "-"} / Review={latestDelivery.evidence.review_executor || "-"}
+              <span className="mono">
+                {latestDelivery.evidence.coding_executor || "-"} / {latestDelivery.evidence.review_executor || "-"}
+              </span>
             </div>
             <div>
               <span className="muted">宿主测试：</span>
-              baseline exit={latestDelivery.evidence.baseline_exit ?? "-"} → candidate exit={latestDelivery.evidence.candidate_exit ?? "-"}
+              <span className="mono tabular-nums">
+                基线 exit={latestDelivery.evidence.baseline_exit ?? "-"} → 候选 exit={latestDelivery.evidence.candidate_exit ?? "-"}
+              </span>
             </div>
             {latestDelivery.evidence.sources && latestDelivery.evidence.sources.length > 0 && (
               <div>
@@ -172,34 +329,113 @@ export default function NodeDetailPanel({
                 {latestDelivery.evidence.sources.map((s) => `${s.node_id}(${s.executor})`).join(" + ")}
               </div>
             )}
+            {activeApproval && activeApproval.expires_at !== undefined && activeApproval.expires_at !== null && (
+              <div>
+                <span className="muted">审批有效期：</span>
+                <ExpiryLabel
+                  expiresAt={activeApproval.expires_at}
+                  pending={latestDelivery.decision === null}
+                />
+              </div>
+            )}
+            {usageText && (
+              <div><span className="muted">用量统计：</span><span className="mono tabular-nums">{usageText}</span></div>
+            )}
             {latestDelivery.receipt && (
               <div><span className="muted">交付回执：</span><span className="mono">{latestDelivery.receipt}</span></div>
             )}
           </div>
         ) : (
-          <p className="muted">最终候选尚未签发审批记录，等待上游 Coding 与 Review 完成。</p>
+          <p className="muted">最终候选尚未签发审批记录，等待上游编码与审查完成。</p>
+        )}
+
+        {latestDelivery?.receipt && (
+          <div className="detail-section">
+            <GitFollowupBox
+              target={latestDelivery.target}
+              baseRef={activeApproval?.base_ref}
+              baseCommit={latestDelivery.base}
+            />
+          </div>
+        )}
+
+        {reviewInfo && (reviewInfo.verdict || reviewInfo.reason) && (
+          <div className="detail-section">
+            <div className="artifact-summary-box">
+              <div className="row row-between mb-xs">
+                <strong>独立审查结论</strong>
+                {reviewInfo.verdict && (
+                  <span className={`badge ${reviewInfo.verdict === "pass" ? "SUCCEEDED" : "BLOCKED"}`}>
+                    {verdictLabel(reviewInfo.verdict)}
+                  </span>
+                )}
+              </div>
+              {reviewInfo.reason && <div className="artifact-text">{reviewInfo.reason}</div>}
+            </div>
+          </div>
+        )}
+
+        {approvalLoading && !activeApproval && (
+          <div className="detail-section">
+            <p className="muted mb-0">正在自动加载审批证据与决策表单…</p>
+          </div>
+        )}
+
+        {approvalError && (
+          <div className="detail-section">
+            <div className="error-banner mb-xs">
+              审批证据加载失败：{approvalError}
+            </div>
+            {latestDelivery && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => onLoadApproval(latestDelivery.id)}
+              >
+                重试加载审批证据
+              </button>
+            )}
+          </div>
         )}
 
         {activeApproval && activeApproval.decision === null && latestDelivery?.decision === null
           && taskSummary.status === "WAITING_APPROVAL" && (
           <div className="detail-section">
             <div className="field">
-              <label>审批意见（退回修改时必填）</label>
+              <label htmlFor="node-approval-comment">审批意见（退回修改时必填）</label>
               <input
+                id="node-approval-comment"
                 placeholder="输入批准、退回或拒绝说明..."
                 value={approvalComment}
+                disabled={approvalBusy !== null}
                 onChange={(e) => setApprovalComment(e.target.value)}
               />
             </div>
-            <div className="row">
-              <button className="btn ok sm" type="button" onClick={() => void onDecision(activeApproval, "approve")}>
-                批准并创建分支
+            <div className="row row-tight">
+              <button
+                className="btn ok sm"
+                type="button"
+                disabled={approvalBusy !== null}
+                onClick={() => void onDecision(activeApproval, "approve")}
+              >
+                {approvalBusy === "approve" ? "提交中..." : "批准并创建分支"}
               </button>
-              <button className="btn sm" type="button" onClick={() => void onDecision(activeApproval, "return")}>
-                退回修改
+              <button
+                className="btn sm"
+                type="button"
+                disabled={approvalBusy !== null || !canReturn}
+                title={!canReturn ? "请先填写退回意见" : undefined}
+                onClick={() => void onDecision(activeApproval, "return")}
+              >
+                {approvalBusy === "return" ? "提交中..." : "退回修改"}
               </button>
-              <button className="btn danger sm" type="button" onClick={() => void onDecision(activeApproval, "reject")}>
-                拒绝交付
+              <button
+                className="btn danger sm"
+                type="button"
+                disabled={approvalBusy !== null}
+                onClick={() => void onDecision(activeApproval, "reject")}
+              >
+                {approvalBusy === "reject" ? "提交中..." : "拒绝交付"}
               </button>
             </div>
           </div>
@@ -207,8 +443,8 @@ export default function NodeDetailPanel({
 
         {latestDelivery && (
           <div className="detail-section">
-            <div className="row" style={{ gap: 6 }}>
-              {latestDelivery.decision === null && !activeApproval && (
+            <div className="row row-tight">
+              {latestDelivery.decision === null && !activeApproval && !approvalLoading && (
                 <button type="button" className="btn sm" onClick={() => onLoadApproval(latestDelivery.id)}>
                   加载审批证据
                 </button>
@@ -227,28 +463,23 @@ export default function NodeDetailPanel({
                 在审批中心打开
               </button>
             </div>
-            {approvalError && <p className="muted">{approvalError}</p>}
             {evidenceNotice}
             {showDiff && (
-              <div className="diff-view" style={{ marginTop: 8 }}>
-                {diffText ? renderDiff(diffText) : "暂无 Diff 文本"}
+              <div className="mt-sm">
+                <DiffViewer
+                  diffText={diffText}
+                  title={`最终候选 Diff · ${latestDelivery.target}`}
+                  emptyText="暂无 Diff 文本"
+                  compactMaxHeight={300}
+                />
               </div>
             )}
-            {showLogs && (
-              <div className="detail-log-box" style={{ marginTop: 8 }}>
-                {baselineLog && (
-                  <>
-                    <div className="muted">基线测试日志：</div>
-                    <pre className="mono">{baselineLog.slice(0, 4000)}</pre>
-                  </>
-                )}
-                {candidateLog && (
-                  <>
-                    <div className="muted">候选测试日志：</div>
-                    <pre className="mono">{candidateLog.slice(0, 4000)}</pre>
-                  </>
-                )}
-              </div>
+            {showLogs && (baselineLog || candidateLog) && (
+              <EvidenceLogViewer
+                baselineLog={baselineLog}
+                candidateLog={candidateLog}
+                title={`宿主回归测试日志 · ${latestDelivery.target}`}
+              />
             )}
           </div>
         )}
@@ -259,7 +490,14 @@ export default function NodeDetailPanel({
   if (!selectedNode) {
     return (
       <section className="card detail-panel">
-        <h2>节点详情</h2>
+        <div className="row row-between mb-sm">
+          <h2 className="panel-heading">节点检视</h2>
+          {onClose && (
+            <button type="button" className="btn sm" onClick={onClose}>
+              收起
+            </button>
+          )}
+        </div>
         <p className="muted">点击中间编排图中的任意节点查看配置、依赖产物与实际尝试。</p>
       </section>
     );
@@ -268,6 +506,7 @@ export default function NodeDetailPanel({
   const exec = selectedNode.execution;
   const handoff = exec?.handoff;
   const payload = artifactPayload ?? nodeArtifact?.payload ?? {};
+  const hasArtifactPayload = Boolean(nodeArtifact);
   const diffText = typeof payload.diff === "string" ? payload.diff : "";
   const baselineLog = showLogs ? decodeLogPayload(payload.baseline_log) : "";
   const candidateLog = showLogs ? decodeLogPayload(payload.candidate_log) : "";
@@ -276,16 +515,23 @@ export default function NodeDetailPanel({
 
   return (
     <section className="card detail-panel">
-      <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
-        <div>
-          <h2 className="mono" style={{ margin: 0 }}>{selectedNode.node_id}</h2>
+      <div className="row row-between mb-sm">
+        <div className="min-w-0">
+          <h2 className="mono panel-heading truncate">{selectedNode.node_id}</h2>
           <div className="muted">
-            角色={selectedNode.role}
+            {selectedNode.role}
             {selectedNode.merge_candidates ? "（宿主汇聚）" : ""}
             {selectedNode.waiting_reason ? ` · ${selectedNode.waiting_reason}` : ""}
           </div>
         </div>
-        <span className={`badge ${selectedNode.status}`}>{selectedNode.status}</span>
+        <div className="row row-tight">
+          <span className={`badge ${selectedNode.status}`}>{statusLabel(selectedNode.status)}</span>
+          {onClose && (
+            <button type="button" className="btn sm" onClick={onClose}>
+              收起
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="detail-section">
@@ -296,14 +542,34 @@ export default function NodeDetailPanel({
             {modeText(exec?.engine_mode ?? selectedNode.engine_mode)}
           </div>
           <div>
-            <span className="muted">计划 CLI：</span>
-            <span className="mono">{exec?.planned_engine ?? selectedNode.preferred_engine ?? (selectedNode.merge_candidates ? "host_merge" : "自动路由")}</span>
+            <span className="muted">计划环境 / CLI：</span>
+            <span className="mono">
+              {selectedNode.merge_candidates
+                ? "宿主合并"
+                : formatExecutionTarget(
+                    exec?.planned_engine ?? selectedNode.preferred_engine,
+                    exec?.planned_runtime,
+                    exec?.planned_cli,
+                  )}
+            </span>
             {" · "}
-            <span className="muted">实际 CLI：</span>
-            <span className="mono">{exec?.actual_engine ?? "-"}</span>
+            <span className="muted">实际环境 / CLI：</span>
+            <span className="mono">
+              {exec?.actual_engine
+                ? formatExecutionTarget(exec.actual_engine, exec.actual_runtime, exec.actual_cli)
+                : "-"}
+            </span>
           </div>
+          {(exec?.regression_runtime || (hasArtifactPayload && typeof payload.regression_runtime === "string")) && (
+            <div>
+              <span className="muted">回归环境：</span>
+              <span className="mono">
+                {formatRuntimeName(exec?.regression_runtime ?? (payload.regression_runtime as string))}
+              </span>
+            </div>
+          )}
           <div>
-            <span className="muted">模型说明：</span>
+            <span className="muted">模型映射：</span>
             {exec?.model_label ?? (selectedNode.merge_candidates ? "宿主合并" : selectedNode.role === "Research" ? "宿主模型/模拟" : "继承 CLI 模型")}
             {(exec?.effort_hint || selectedNode.effort) && (
               <span> · 推理提示={exec?.effort_hint ?? `${selectedNode.effort} (prompt hint)`}</span>
@@ -335,36 +601,57 @@ export default function NodeDetailPanel({
         </div>
       </div>
 
+      {hasArtifactPayload && (
+        <div className="detail-section">
+          <h3>本节点产出</h3>
+          {renderArtifactSummary(payload)}
+          <div className="row row-tight mt-xs">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setShowRawArtifact((v) => !v)}
+            >
+              {showRawArtifact ? "收起原始产物 JSON" : "查看原始产物 JSON"}
+            </button>
+          </div>
+          {showRawArtifact && (
+            <div className="detail-log-box mt-xs">
+              <pre className="mono">{JSON.stringify(payload, null, 2)}</pre>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="detail-section">
         <h3>依赖与绑定产物交接</h3>
         {upstreamList.length > 0 ? (
           upstreamList.map((item) => (
             <div key={item.attempt_id} className="timeline-row">
               <strong className="mono">{item.node_id}</strong>
-              <span className="muted mono"> · attempt={item.attempt_id.slice(0, 8)} · {item.kind}</span>
+              <span className="muted mono"> · #{item.attempt_id.slice(0, 8)} · {artifactKindLabel(item.kind)}</span>
               {item.executor && <span className="muted"> · {item.executor}</span>}
-              <div className="muted mono" style={{ marginTop: 2 }}>{item.summary}</div>
+              <div className="muted mono mt-2xs">{item.summary}</div>
             </div>
           ))
         ) : Object.keys(selectedNode.input_attempts).length > 0 ? (
           Object.entries(selectedNode.input_attempts).map(([dep, aid]) => (
             <div key={dep} className="muted mono">
-              {dep} ← attempt={aid.slice(0, 8)}
+              {dep} ← #{aid.slice(0, 8)}
             </div>
           ))
         ) : (
           <div className="muted">无上游绑定产物</div>
         )}
         {revision && (
-          <div className="error-banner" style={{ marginTop: 8, marginBottom: 0 }}>
+          <div className="error-banner mt-sm mb-0">
             <div><strong>退回续作上下文（{revision.source}）：</strong>{revision.reason}</div>
             {revision.missing_evidence.length > 0 && (
-              <div className="muted" style={{ marginTop: 3 }}>
+              <div className="muted mt-2xs">
                 需补证据：{revision.missing_evidence.join("；")}
               </div>
             )}
             {revision.rerun_nodes.length > 0 && (
-              <div className="muted mono" style={{ marginTop: 3 }}>
+              <div className="muted mono mt-2xs">
                 需重跑节点：{revision.rerun_nodes.join(", ")}
               </div>
             )}
@@ -373,17 +660,19 @@ export default function NodeDetailPanel({
       </div>
 
       <div className="detail-section">
-        <h3>实际尝试记录（{selectedNode.attempts?.length ?? 0} 次）</h3>
+        <h3 className="tabular-nums">实际尝试记录（{selectedNode.attempts?.length ?? 0} 次）</h3>
         {selectedNode.attempts && selectedNode.attempts.length > 0 ? (
           selectedNode.attempts.map((att, idx) => (
             <div key={att.attempt_id} className="timeline-row">
-              <div className="row" style={{ justifyContent: "space-between" }}>
+              <div className="row row-between">
                 <span className="mono">
                   #{idx + 1} {att.attempt_id.slice(0, 8)}
-                  {att.execution?.actual_engine ? ` · ${att.execution.actual_engine}` : ""}
+                  {att.execution?.actual_engine
+                    ? ` · ${formatExecutionTarget(att.execution.actual_engine, att.execution.actual_runtime, att.execution.actual_cli)}`
+                    : ""}
                 </span>
-                <span className="muted mono">
-                  {att.outcome || "active"} · {att.elapsed_seconds.toFixed(1)}s
+                <span className="muted mono tabular-nums">
+                  {att.outcome || "执行中"} · {att.elapsed_seconds.toFixed(1)}s
                 </span>
               </div>
             </div>
@@ -394,7 +683,7 @@ export default function NodeDetailPanel({
       </div>
 
       <div className="detail-section">
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row row-tight">
           <button type="button" className="btn sm" onClick={() => setShowEvents((v) => !v)}>
             {showEvents ? "收起节点事件" : `展开事件 (${nodeEvents.length})`}
           </button>
@@ -412,7 +701,7 @@ export default function NodeDetailPanel({
         {evidenceNotice}
 
         {showEvents && (
-          <div className="timeline" style={{ marginTop: 8 }}>
+          <div className="timeline mt-sm">
             {nodeEvents.length === 0 ? (
               <p className="muted">暂无关联事件。</p>
             ) : (
@@ -426,26 +715,21 @@ export default function NodeDetailPanel({
           </div>
         )}
 
-        {showLogs && (
-          <div className="detail-log-box" style={{ marginTop: 8 }}>
-            {baselineLog && (
-              <>
-                <div className="muted">基线测试日志：</div>
-                <pre className="mono">{baselineLog.slice(0, 4000)}</pre>
-              </>
-            )}
-            {candidateLog && (
-              <>
-                <div className="muted">候选测试日志：</div>
-                <pre className="mono">{candidateLog.slice(0, 4000)}</pre>
-              </>
-            )}
-          </div>
+        {showLogs && (baselineLog || candidateLog) && (
+          <EvidenceLogViewer
+            baselineLog={baselineLog}
+            candidateLog={candidateLog}
+            title={`宿主测试日志 · ${selectedNode.node_id}`}
+          />
         )}
 
         {showDiff && diffText && (
-          <div className="diff-view" style={{ marginTop: 8 }}>
-            {renderDiff(diffText)}
+          <div className="mt-sm">
+            <DiffViewer
+              diffText={diffText}
+              title={`节点 Diff · ${selectedNode.node_id}`}
+              compactMaxHeight={300}
+            />
           </div>
         )}
       </div>

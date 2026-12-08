@@ -180,5 +180,48 @@ def migrate_database(db, backfill_task_nodes):
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS attempt_executions_by_task ON attempt_executions(task_id, node_id)")
         db.execute("PRAGMA user_version = 15")
-    elif version != 15:
+        version = 15
+    if version == 15:
+        existing_cols = {row[1] for row in db.execute("PRAGMA table_info(delivery_approvals)").fetchall()}
+        if "delivery_claim_token" not in existing_cols:
+            db.execute("ALTER TABLE delivery_approvals ADD COLUMN delivery_claim_token TEXT")
+        if "delivery_lease_until" not in existing_cols:
+            db.execute("ALTER TABLE delivery_approvals ADD COLUMN delivery_lease_until REAL")
+        db.execute("PRAGMA user_version = 16")
+        version = 16
+    if version == 16:
+        db.execute("""CREATE TABLE IF NOT EXISTS project_plan_profiles (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id),
+            name TEXT NOT NULL,
+            preset TEXT NOT NULL,
+            include_research INTEGER NOT NULL DEFAULT 0,
+            coding_engine TEXT,
+            coding_mode TEXT NOT NULL DEFAULT 'auto',
+            review_engine TEXT,
+            review_mode TEXT NOT NULL DEFAULT 'auto',
+            require_failing_baseline INTEGER NOT NULL DEFAULT 1,
+            default_target_files TEXT NOT NULL DEFAULT '[]',
+            default_parallel_groups TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            UNIQUE(project_id, name)
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS project_plan_profiles_by_project ON project_plan_profiles(project_id)")
+        db.execute("PRAGMA user_version = 17")
+        version = 17
+    if version == 17:
+        cfg_cols = {row[1] for row in db.execute("PRAGMA table_info(project_configs)").fetchall()}
+        if "allow_cross_runtime_fallback" not in cfg_cols:
+            db.execute("ALTER TABLE project_configs ADD COLUMN allow_cross_runtime_fallback INTEGER NOT NULL DEFAULT 0")
+        if "allowed_runtimes" not in cfg_cols:
+            db.execute("ALTER TABLE project_configs ADD COLUMN allowed_runtimes TEXT")
+        if "regression_runtime" not in cfg_cols:
+            db.execute("ALTER TABLE project_configs ADD COLUMN regression_runtime TEXT NOT NULL DEFAULT 'wsl'")
+        exec_cols = {row[1] for row in db.execute("PRAGMA table_info(attempt_executions)").fetchall()}
+        for col in ("planned_runtime", "actual_runtime", "planned_cli", "actual_cli", "regression_runtime"):
+            if col not in exec_cols:
+                db.execute(f"ALTER TABLE attempt_executions ADD COLUMN {col} TEXT")
+        db.execute("PRAGMA user_version = 18")
+        version = 18
+    elif version != 18:
         raise RuntimeError(f"Unsupported database schema version: {version}")

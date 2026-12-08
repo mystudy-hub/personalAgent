@@ -470,3 +470,189 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Git Commits
 
 (No associated commits)
+
+
+## Session 28: 重新核对项目状态与当前验收边界
+<!-- trellis-session: v=3 fp=fb728a159246ec1f -->
+
+**Date**: 2026-12-07
+**Task**: 重新核对项目状态与当前验收边界
+**Branch**: `main`
+
+### Summary
+
+以 main@8f1c1f0 加当前工作树核对项目状态，将唯一现状入口放在规划书首页，并同步部署、历史评审/验收、CLAUDE 与多 Provider 草稿。区分代码实现、合成测试、历史实机记录与待验收；当前 V2.0 后续集成未提交，通用 Research 有确定测试阻塞，未修改功能代码、部署、提交或推送。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md), [docs/13-项目架构与代码评审报告.md](../../../docs/13-%E9%A1%B9%E7%9B%AE%E6%9E%B6%E6%9E%84%E4%B8%8E%E4%BB%A3%E7%A0%81%E8%AF%84%E5%AE%A1%E6%8A%A5%E5%91%8A.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- unittest discover：113 项，110 通过、3 错误，210.726s；共同原因 core/worker_runtime.py:229 allowed_set 未定义。
+- npm run build --prefix frontend：TypeScript 与 Vite 构建通过；Ruff 未能执行（No module named ruff）；文档 UTF-8、围栏、状态链接与跟踪文档 diff --check 通过。
+
+### Next Steps
+
+- 先恢复通用 Research 的授权路径校验并重跑全套检查，再固定未提交集成基线和进行真实混合 Windows Review 验收；该顺序为建议而非新增实施承诺。
+
+
+## Session 29: 补装 Claude 与 Pi 的项目级 mini-trellis 接入
+<!-- trellis-session: v=3 fp=7cc33a2cddac48bf -->
+
+**Date**: 2026-12-07
+**Task**: 补装 Claude 与 Pi 的项目级 mini-trellis 接入
+**Branch**: `main`
+
+### Summary
+
+核对 GitHub 官方仓库 Tiger-zzZ/mini-trellis；沿用已装 CLI 0.4.2 执行 init --claude --pi -y，仅新增项目级 Claude/Pi 接入。Codex、原共享脚本/技能、开发身份与 Claude settings.local.json 均保持安装前字节；同步现有记忆指南及 CLAUDE.md 的过时 Codex-only 描述。未升级全局 CLI、改模型/信任配置、提交或推送。
+Topics: [.trellis/spec/guides/mini-memory.md](../../spec/guides/mini-memory.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- platforms 识别 Claude Code、Codex、Pi；doctor JSON ok=true；refresh --claude --pi --dry-run 无文件写入。
+- 35 个受保护文件 SHA-256 不变；Claude startup/clear/compact 合成 JSON、journal 与上下文上限通过；Pi 模块加载、提示保留/去重、journal、子代理保护与资源路径检查通过；文档 diff --check 通过。
+
+### Next Steps
+
+- 在 D:/pa 的新 Claude 会话确认 hook 加载；Pi 执行 /reload 或重新启动，若宿主提示则人工确认项目/Hook 信任。当前未产生真实 Claude/Pi 运行回执，合成检查不等同真实宿主加载。
+
+
+## Session 30: 完成原生 Windows CLI（Codex/Claude/Pi）全套编排接入与 P0 修复
+<!-- trellis-session: v=3 fp=94ca6e82ce72cb25 -->
+
+**Date**: 2026-12-07
+**Task**: 完成原生 Windows CLI（Codex/Claude/Pi）全套编排接入与 P0 修复
+**Branch**: `main`
+
+### Summary
+
+新增 core/windows_cli_adapter.py 统一实现 win-codex（AppContainer 提议编码 + 无工具审查）、win-claude-code 与 win-pi（AppContainer 隔离 cwd 受限盘上文件工具编码 + 无工具审查），重构 WindowsReviewAdapter 复用底座；增强 core/windows_appcontainer.py 支持独立 cwd、readonly_dirs ACE 回收与非提权系统目录二进制暂存；在 AgentRouter/api/worker_runtime/plan_preflight 与前端接入 PA_CODING_CLI_PROJECTS、allowed_runtimes 与纯 Windows 无 WSL2 编排闭环；修复 core/worker_runtime.py:229 通用 Research allowed_set 未定义 P0 阻塞。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- unittest discover 121 项全通过（225.219s）；npm run build --prefix frontend 通过；本机真实 codex.exe / claude.exe / node.exe+pi dist/cli.js 通过断网 AppContainer probe()；本地缺 ruff，Python AST 解析与 git diff --check 通过。
+
+### Next Steps
+
+- 按 CI 版本安装 ruff==0.14.14 复核静态检查，并在目标 PA 服务身份下使用真实模型凭据完成生产 AppContainer 端到端 Coding/Review 实机验收。
+
+
+## Session 31: 按 ACP 模式将 win-agy 接入 Windows 编排路由
+<!-- trellis-session: v=3 fp=f7c6d557282dd670 -->
+
+**Date**: 2026-12-07
+**Task**: 按 ACP 模式将 win-agy 接入 Windows 编排路由
+**Branch**: `main`
+
+### Summary
+
+在 core/windows_appcontainer.py 新增双向 stdio 隔离原语 appcontainer_stdio_process()；升级 core/acp_client.py 支持 session/request_permission 宿主 fail-closed 裁决、authenticate/set_model/set_mode 与 camelCase/snake_case 用量提取；新增 core/windows_acp_adapter.py 将 win-agy（agy.exe acp --stdio）接入 Coding（acp_coding，仅放行 read/edit 并校验盘上产物）与无工具证据 Review（acp_review，拒绝全部工具权限与 tool_call），接入 api/execution_options/前端标签与 PA_WIN_AGY_* 配置。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- unittest discover 126 项全通过（232.322s）；npm run build --prefix frontend 通过；本机真实 agy.exe acp --stdio 通过断网 AppContainer 双向 initialize 探测（1.5.22）；git diff --check 通过。
+
+### Next Steps
+
+- 在目标 PA 服务身份下使用真实模型端点与凭据，对 win-codex / win-claude-code / win-pi / win-agy 四款 Windows 原生 CLI 完成生产 AppContainer 端到端实机验收。
+
+
+## Session 32: 补装 Google Antigravity（agy）的项目级 mini-trellis 接入
+<!-- trellis-session: v=3 fp=4816a67c96f108c9 -->
+
+**Date**: 2026-12-07
+**Task**: 补装 Google Antigravity（agy）的项目级 mini-trellis 接入
+**Branch**: `main`
+
+### Summary
+
+通过 mini-trellis init --antigravity -y --skip-existing 为 agy 新增 .agents/hooks.json 与 .agents/hooks/mini-trellis/session-start.py，共用已有 .agents/skills/ 与 .trellis/workspace/keda/ 日志，保护文件 SHA-256 与开发者身份保持不变；同步更新 .trellis/spec/guides/mini-memory.md 与 CLAUDE.md。
+Topics: [.trellis/spec/guides/mini-memory.md](../../spec/guides/mini-memory.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- mini-trellis platforms --json 识别 4 平台（codex/claude-code/pi/antigravity）；mini-trellis doctor 通过；合成调用 session-start.py 输出合法 injectSteps JSON（1539 字符含 journal-1.md）后清理合成运行回执；mini-trellis refresh --antigravity --dry-run 通过。
+
+### Next Steps
+
+- 在 D:/pa 启动新的 agy 会话并检查 /hooks，确认真实宿主加载 SessionStart Hook。
+
+
+## Session 33: 确认进入完整工具隔离原型的验证性开发
+<!-- trellis-session: v=3 fp=08a302dc764d86a2 -->
+
+**Date**: 2026-12-07
+**Task**: 确认进入完整工具隔离原型的验证性开发
+**Branch**: `main`
+
+### Summary
+
+用户确认：不再扩大宏观方案讨论，先核验并保存当前集成基线，收敛执行域/数据释放/运行时能力三条契约，再开发一款真实 CLI 和一个运行时的隔离原型。规划书第 6.6 节已记录为已确认开发方向、尚未实现或验收；现有无工具/文件工具路径保持回退。此确认不授权自动提交、真实凭据读取、付费模型或生产部署。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 34: 完成首个 WSL Codex 工具隔离合成原型
+<!-- trellis-session: v=3 fp=1a273869e25edaa9 -->
+
+**Date**: 2026-12-08
+**Task**: 完成首个 WSL Codex 工具隔离合成原型
+**Branch**: `main`
+
+### Summary
+
+在保留原工作树及187个源文件恢复快照的前提下，完成不可变授权/单调时钟工作租约、私有推理网络与UnixSocket模型桥、Codex原生命令隔离、文件增删改与宿主Git候选、只读独立回归及取消/超时回收。真实Codex 0.172.0的正常、取消、超时和符号链接拒绝四项通过，模型仅合成服务；全套145项144通过1跳过，默认CI145项140通过5跳过，前端/Ruff通过。修复Windows/WSL共享墙钟假设；旧生产路线不变，窄写/内部服务/总资源配额及其他CLI尚未准入。WSL Python实际3.11.0rc1需稳定版复验。独立审查者服务403，用户授权内联，未提交、未部署、未使用真实凭据。
+Topics: [.trellis/research/tool-isolation-prototype.md](../../research/tool-isolation-prototype.md)
+
+### Git Commits
+
+(No associated commits)
+
+
+## Session 35: 新增 Windows 本机可信直连模式（opt-in PA_WIN_TRUSTED_DIRECT=1）
+<!-- trellis-session: v=3 fp=84085260375636f6 -->
+
+**Date**: 2026-12-08
+**Task**: 新增 Windows 本机可信直连模式（opt-in PA_WIN_TRUSTED_DIRECT=1）
+**Branch**: `main`
+
+### Summary
+
+新增显式 opt-in 的 Windows 本机可信直连模式（PA_WIN_TRUSTED_DIRECT=1，默认关闭不改变 6.6 隔离契约）：新增 core/windows_cli_discovery.py（自动发现本机 codex/claude/pi/agy、.cmd/.bat 命令解析、剥离 PA_* 令牌的 host_trusted_env）；扩展 WindowsCLIAdapter/WindowsReviewAdapter/WindowsACPAdapter 支持免专用 JSON 复用本机登录态与 Job Object 全工具盘上编码（仍校验只读文件与目标范围，Review 仍无工具且强制跨族异构）；新增 run_windows_trusted_test_revision 支持任意本机测试命令回归；打通 api/worker_runtime/plan_preflight/task_manager 与前端非沙箱警示徽章。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- unittest tests.test_windows_trusted_direct 6 项全通过（13.199s）；默认 CI 全套 unittest discover 151 项（146 通过、5 跳过，259.355s）；Ruff 0.14.14 与前端 build 通过；本机真实四款 CLI（codex 0.172.0 / claude 2.1.331 / pi 1.8.0 / agy ACP 1.5.25）全部通过自动发现与免配置 trusted_direct probe()。
+
+### Next Steps
+
+- 在个人 Windows 主机使用 PA_WIN_TRUSTED_DIRECT=1 启动服务，实际跑通一次真实模型驱动的多 CLI 编排与审批交付闭环。

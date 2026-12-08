@@ -14,7 +14,9 @@ from core.agent_router import AgentRouter, RoutePolicy
 from core.api import create_app
 from core.codex_adapter import CleanupUnconfirmed
 from core.external_review_adapter import ExternalReviewAdapter
-from core.wsl_external_review import agy_result, pi_result
+from core.git_snapshot import SourceFile
+from core.worker_runtime import _load_readonly_review_files
+from core.wsl_external_review import PI_READONLY_TOOLS, agy_result, pi_result, review_command
 
 
 def stream(*events):
@@ -150,3 +152,97 @@ else:
             with self.assertRaises(CleanupUnconfirmed):
                 with TestClient(create_app(), base_url="http://127.0.0.1:18208"):
                     pass
+
+    async def test_pi_readonly_tool_review_command_audit_and_agy_fail_closed(self):
+        # agy must fail closed for readonly_tools
+        with self.assertRaises(ValueError):
+            ExternalReviewAdapter("agy", "fixture", "fixture", readonly_tools=True)
+        with TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                review_command("agy", {"model": "gemini-2.5", "api_key": "k"}, Path(tmp), "p", readonly_tools=True)
+            cmd, _env, _req = review_command(
+                "pi",
+                {"model": "gpt-5", "api_key": "k", "base_url": "https://api.example.com/v1"},
+                Path(tmp),
+                "p",
+                readonly_tools=True,
+            )
+            self.assertNotIn("--no-tools", cmd)
+            self.assertEqual(cmd[cmd.index("--tools") + 1], "find,grep,ls,read")
+            self.assertIn("--no-mcp", cmd)
+            self.assertIn("--no-extensions", cmd)
+            self.assertIn("--no-approve", cmd)
+
+        # Pi stream audit in read-only tool mode
+        read_turn = {"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "toolUse",
+            "content": [{"type": "toolCall", "name": "read", "arguments": {"path": "calc.py"}}],
+            "usage": {"input": 10, "output": 5},
+        }}
+        exec_read = {"type": "tool_execution_start", "toolName": "read"}
+        tool_res = {"type": "message_end", "message": {"role": "toolResult", "toolName": "read", "content": []}}
+        final_turn = {"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "stop",
+            "content": [{"type": "text", "text": '{"verdict":"pass"}'}],
+            "usage": {"input": 20, "cacheRead": 4, "output": 6},
+        }}
+        end = {"type": "agent_end", "willRetry": False}
+
+        text, usage = pi_result(
+            stream(read_turn, exec_read, tool_res, final_turn, end),
+            allowed_tools=PI_READONLY_TOOLS,
+        )
+        self.assertEqual(text, '{"verdict":"pass"}')
+        self.assertEqual(usage, {"input_tokens": 30, "cached_input_tokens": 4, "output_tokens": 11})
+
+        # Unapproved tool (bash) must be rejected even in read-only tool mode
+        bash_turn = {"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "toolUse",
+            "content": [{"type": "toolCall", "name": "bash", "arguments": {"command": "id"}}],
+        }}
+        with self.assertRaises(ValueError):
+            pi_result(stream(bash_turn, final_turn, end), allowed_tools=PI_READONLY_TOOLS)
+        with self.assertRaises(ValueError):
+            pi_result(stream({"type": "tool_execution_start", "toolName": "edit"}, final_turn, end),
+                      allowed_tools=PI_READONLY_TOOLS)
+        with self.assertRaises(ValueError):
+            pi_result(stream(read_turn, read_turn, final_turn, end),
+                      allowed_tools=PI_READONLY_TOOLS, max_tool_calls=1)
+
+        # Synthetic verification sends --readonly-tools and readonly_files
+        adapter = ExternalReviewAdapter("pi", "fixture", "fixture", expected_version="1.5.0", readonly_tools=True)
+        adapter.command = (sys.executable, "-c", """
+import json, sys
+assert sys.argv[-2:] == ['--review', '--readonly-tools']
+size = int.from_bytes(sys.stdin.buffer.read(8), 'big')
+payload = json.loads(sys.stdin.buffer.read(size))
+assert 'calc.py' in payload['readonly_files']
+verdict = json.dumps({'candidate_id': payload['candidate_id'], 'verdict': 'pass', 'reason': 'ro ok'})
+print(json.dumps({'text': verdict, 'usage': {'input_tokens': 9}}))
+""")
+        out = await adapter.verify_synthetic_review()
+        self.assertEqual(out.usage, {"input_tokens": 9})
+
+    def test_load_readonly_review_files_exports_only_approved_candidate_files(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            (repo / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+            (repo / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "secret.env").write_text("KEY=supersecret\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, env=env)
+            commit = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            exported = _load_readonly_review_files(
+                {"candidate_store": str(repo), "candidate": commit},
+                {"allowed_paths": ["app.py", "helper.py"]},
+                {"target_files": ["app.py"]},
+            )
+            self.assertIsNotNone(exported)
+            self.assertEqual([f.path for f in exported], ["app.py", "helper.py"])
+            self.assertNotIn("secret.env", [f.path for f in exported])

@@ -28,7 +28,7 @@ def main(timeout=30):
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--bind", directory, "/work", "--chdir", "/work",
-            "/usr/bin/python3", "-B", "-m", "unittest", "-v",
+            "--", "/usr/bin/python3", "-B", "-m", "unittest", "-v",
         ]
         try:
             result = subprocess.run(

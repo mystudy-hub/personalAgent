@@ -128,7 +128,8 @@ def windows_job_guard(pid: int, *, active_process_limit: int = 32):
 
 
 @contextmanager
-def gated_windows_popen(command: list[str], *, cwd, env, active_process_limit: int = 32):
+def gated_windows_popen(command: list[str], *, cwd, env, active_process_limit: int = 32,
+                        binary: bool = False, capture_stderr: bool = False):
     """Launch a child behind _START_GATE so it cannot execute or spawn before Job attachment."""
     from contextlib import suppress
 
@@ -142,10 +143,19 @@ def gated_windows_popen(command: list[str], *, cwd, env, active_process_limit: i
         limits.BasicLimitInformation.LimitFlags = _JOB_BASE_FLAGS
         limits.BasicLimitInformation.ActiveProcessLimit = active_process_limit
         _check(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
+        popen_kwargs: dict = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
+            "cwd": cwd,
+            "env": env,
+        }
+        if not binary:
+            popen_kwargs["encoding"] = "utf-8"
+            popen_kwargs["errors"] = "replace"
         launcher = subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", _START_GATE, "", *command],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            encoding="utf-8", errors="replace", cwd=cwd, env=env,
+            **popen_kwargs,
         )
         process = _check(api.OpenProcess(0x101, False, launcher.pid))  # SET_QUOTA | TERMINATE
         try:
@@ -153,7 +163,8 @@ def gated_windows_popen(command: list[str], *, cwd, env, active_process_limit: i
         finally:
             api.CloseHandle(process)
         assigned = True
-        launcher.stdin.write("1")
+        launcher.terminate_job = lambda exit_code=125: api.TerminateJobObject(job, exit_code)
+        launcher.stdin.write(b"1" if binary else "1")
         launcher.stdin.flush()
         yield launcher
     except BaseException as exc:
@@ -180,18 +191,22 @@ def gated_windows_popen(command: list[str], *, cwd, env, active_process_limit: i
                 if launcher.stdout is not None:
                     with suppress(OSError, ValueError):
                         launcher.stdout.close()
+                if launcher.stderr is not None:
+                    with suppress(OSError, ValueError):
+                        launcher.stderr.close()
         finally:
             api.CloseHandle(job)
 
 
-def supervise_windows(command, *, timeout, cwd, env, stdout, stderr, stdin_path=None, cancel=None) -> int:
+def supervise_windows(command, *, timeout, cwd, env, stdout, stderr, stdin_path=None, cancel=None,
+                      active_process_limit: int = 64) -> int:
     """Run a trusted launch command. The caller supplies the filesystem and network isolation."""
     api = _kernel()
     job = _check(api.CreateJobObjectW(None, None))
     try:
         limits = _ExtendedLimit()
         limits.BasicLimitInformation.LimitFlags = _JOB_BASE_FLAGS
-        limits.BasicLimitInformation.ActiveProcessLimit = 64
+        limits.BasicLimitInformation.ActiveProcessLimit = active_process_limit
         _check(api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
         with subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", _START_GATE, str(stdin_path or ""), *command], cwd=cwd, env=env,

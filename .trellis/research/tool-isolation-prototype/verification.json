@@ -1,0 +1,56 @@
+{
+  "baseline": {
+    "tests": 126,
+    "passed": 126,
+    "seconds": 252.434
+  },
+  "full_with_real_cli": {
+    "tests": 145,
+    "passed": 144,
+    "skipped": 1,
+    "seconds": 271.66,
+    "exit": 0
+  },
+  "ci_default": {
+    "tests": 145,
+    "passed": 140,
+    "skipped": 5,
+    "seconds": 252.668,
+    "exit": 0
+  },
+  "focused_with_proxy": {
+    "tests": 23,
+    "passed": 22,
+    "skipped": 1,
+    "seconds": 38.429
+  },
+  "frontend": {
+    "exit": 0,
+    "modules": 39,
+    "seconds": 1.14
+  },
+  "ruff": {
+    "version": "0.14.14",
+    "select": [
+      "F821",
+      "F822",
+      "F823"
+    ],
+    "exit": 0
+  },
+  "runtime": {
+    "distro": "pa-worker",
+    "user": "paworker",
+    "python": "3.11.0rc1",
+    "cli": "codex-cli 0.172.0",
+    "codex_sha256": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d"
+  },
+  "review": {
+    "mode": "single-reviewer fallback",
+    "patch_sha256": "0bd859874a72abdbeef59bde6867ad555abda33a1dad9e5a8b365f028a273b82",
+    "patch_bytes": 76238,
+    "code_files": 8,
+    "independent_partner": false
+  },
+  "production_enabled": false
+}

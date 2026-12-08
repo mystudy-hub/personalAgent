@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 27
-- **Last Active**: 2026-12-01
+- **Total Sessions**: 35
+- **Last Active**: 2026-12-08
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~472 | Active |
+| `journal-1.md` | ~658 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,14 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 35 | 2026-12-08 | 新增 Windows 本机可信直连模式（opt-in PA_WIN_TRUSTED_DIRECT=1） | - | `main` |
+| 34 | 2026-12-08 | 完成首个 WSL Codex 工具隔离合成原型 | - | `main` |
+| 33 | 2026-12-07 | 确认进入完整工具隔离原型的验证性开发 | - | `main` |
+| 32 | 2026-12-07 | 补装 Google Antigravity（agy）的项目级 mini-trellis 接入 | - | `main` |
+| 31 | 2026-12-07 | 按 ACP 模式将 win-agy 接入 Windows 编排路由 | - | `main` |
+| 30 | 2026-12-07 | 完成原生 Windows CLI（Codex/Claude/Pi）全套编排接入与 P0 修复 | - | `main` |
+| 29 | 2026-12-07 | 补装 Claude 与 Pi 的项目级 mini-trellis 接入 | - | `main` |
+| 28 | 2026-12-07 | 重新核对项目状态与当前验收边界 | - | `main` |
 | 27 | 2026-12-01 | 验证 AISoulKeeper 合成记忆往返 | - | `main` |
 | 26 | 2026-12-01 | 确认云端记忆首轮验收范围 | - | `main` |
 | 25 | 2026-12-01 | 保留 Windows 原生 Worker | - | `main` |
