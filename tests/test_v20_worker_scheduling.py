@@ -48,7 +48,7 @@ class WorkerSchedulingTests(unittest.TestCase):
                 "PA_DB_PATH": str(manager.database), "PA_PORT": "18290", "PA_SESSION_TOKEN": "worker-test",
                 "PA_MCP_TOKEN": "worker-mcp", "PA_SIM_WORKERS": "1", "PA_SIM_STEP_SECONDS": "0.35",
                 "PA_WSL_WORKER_DISTRO": "", "PA_WSL_WORKER_USER": "", "PA_CSV_WORKER_PROJECTS": "{}",
-                "PA_MODEL_BASE_URL": "", "PA_MODEL_API_KEY": "",
+                "PA_MODEL_BASE_URL": "", "PA_MODEL_API_KEY": "", "PA_WIN_TRUSTED_DIRECT": "0",
             }
             with patch.dict(os.environ, environment), TestClient(
                 create_app(), base_url="http://127.0.0.1:18290", headers={"Authorization": "Bearer worker-test"}

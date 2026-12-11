@@ -1,4 +1,4 @@
-"""Tests for opt-in Windows Trusted Direct Mode (PA_WIN_TRUSTED_DIRECT=1)."""
+"""Tests for Windows Trusted Direct Mode (default on Windows; opt-out via PA_WIN_TRUSTED_DIRECT=0)."""
 
 import asyncio
 import json
@@ -110,18 +110,149 @@ class WindowsTrustedDirectUnitTests(unittest.TestCase):
         ).encode("utf-8")
         self.assertEqual(audit_pi_trusted_coding_events(pi_stream), {"input_tokens": 9, "output_tokens": 3})
 
-    def test_invalid_trusted_direct_env_rejected_and_default_stays_isolated(self):
+    def test_invalid_trusted_direct_env_rejected_and_windows_defaults_to_trusted_direct(self):
         with TemporaryDirectory() as temp:
             base_env = {k: v for k, v in os.environ.items() if not k.startswith("PA_")}
             base_env.update({"PA_SESSION_TOKEN": "tok", "PA_DB_PATH": str(Path(temp) / "pa.sqlite3")})
             with patch.dict(os.environ, {**base_env, "PA_WIN_TRUSTED_DIRECT": "yes"}, clear=True):
                 with self.assertRaises(ValueError):
                     create_app()
-            with patch.dict(os.environ, base_env, clear=True):
+            with (
+                patch.dict(os.environ, base_env, clear=True),
+                patch("core.api.discover_windows_cli", return_value=None),
+            ):
+                app = create_app()
+                with TestClient(app) as client:
+                    caps = client.get("/system/capabilities", headers={"Authorization": "Bearer tok", "Host": "127.0.0.1:8000"}).json()
+                    self.assertEqual(caps["windows_trusted_direct"], os.name == "nt")
+            with patch.dict(os.environ, {**base_env, "PA_WIN_TRUSTED_DIRECT": "0"}, clear=True):
                 app = create_app()
                 with TestClient(app) as client:
                     caps = client.get("/system/capabilities", headers={"Authorization": "Bearer tok", "Host": "127.0.0.1:8000"}).json()
                     self.assertFalse(caps["windows_trusted_direct"])
+
+    def test_session_token_is_optional_and_mcp_scope_preserved(self):
+        with TemporaryDirectory() as temp:
+            base_env = {k: v for k, v in os.environ.items() if not k.startswith("PA_")}
+            base_env.update({
+                "PA_DB_PATH": str(Path(temp) / "pa.sqlite3"),
+                "PA_WIN_TRUSTED_DIRECT": "0",
+                "PA_MCP_TOKEN": "mcp-only-tok",
+            })
+            # Without PA_SESSION_TOKEN: direct loopback requests succeed without Bearer header,
+            # while explicit MCP token requests remain restricted to the MCP scope.
+            with patch.dict(os.environ, base_env, clear=True):
+                app = create_app()
+                with TestClient(app) as client:
+                    hdr = {"Host": "127.0.0.1:8000"}
+                    health = client.get("/health", headers=hdr)
+                    self.assertEqual(health.status_code, 200)
+                    self.assertEqual(health.json(), {"status": "ok", "auth_required": False})
+                    caps = client.get("/system/capabilities", headers=hdr)
+                    self.assertEqual(caps.status_code, 200)
+                    # Bad Host header is still rejected.
+                    bad_host = client.get("/health", headers={"Host": "localhost:8000"})
+                    self.assertEqual(bad_host.status_code, 403)
+                    # MCP token stays scoped even when session token is omitted.
+                    mcp_caps = client.get("/system/capabilities", headers={**hdr, "Authorization": "Bearer mcp-only-tok"})
+                    self.assertEqual(mcp_caps.status_code, 403)
+                    mcp_projects = client.get("/projects", headers={**hdr, "Authorization": "Bearer mcp-only-tok"})
+                    self.assertEqual(mcp_projects.status_code, 200)
+
+            # With PA_SESSION_TOKEN configured: Bearer auth is still enforced.
+            with patch.dict(os.environ, {**base_env, "PA_SESSION_TOKEN": "sec-tok"}, clear=True):
+                app = create_app()
+                with TestClient(app) as client:
+                    hdr = {"Host": "127.0.0.1:8000"}
+                    self.assertEqual(client.get("/health", headers=hdr).status_code, 401)
+                    ok = client.get("/health", headers={**hdr, "Authorization": "Bearer sec-tok"})
+                    self.assertEqual(ok.status_code, 200)
+                    self.assertEqual(ok.json(), {"status": "ok", "auth_required": True})
+
+    def test_task_delete_prune_and_directory_scope_orchestration(self):
+        with TemporaryDirectory(prefix="pa-dir-del-") as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            _init_repo(repo, {
+                "frontend/src/App.tsx": b"export const x = 1;\n",
+                "core/api.py": b"x = 1\n",
+                "tests/test_x.py": b"assert True\n",
+            })
+            db = root / "pa.sqlite3"
+            base_env = {k: v for k, v in os.environ.items() if not k.startswith("PA_")}
+            base_env.update({
+                "PA_DB_PATH": str(db),
+                "PA_WIN_TRUSTED_DIRECT": "0",
+            })
+            async def idle_worker(_manager, stop, **_kwargs):
+                await stop.wait()
+
+            with patch.dict(os.environ, base_env, clear=True), patch("core.worker_pool.run_worker", side_effect=idle_worker):
+                app = create_app()
+                with TestClient(app) as client:
+                    hdr = {"Host": "127.0.0.1:8000"}
+                    proj = client.post("/projects", headers=hdr, json={"name": "Repo", "path": str(repo)}).json()
+                    pid = proj["id"]
+                    struct = client.get(f"/projects/{pid}/structure", headers=hdr).json()
+                    self.assertIn("frontend/src/", struct["directories"])
+                    self.assertIn("core/", struct["directories"])
+
+                    # Whole-repo './' grant + directory-level plan generation & parallel disjoint directories.
+                    cfg = client.put(f"/projects/{pid}/config", headers=hdr, json={
+                        "base_ref": "refs/heads/main",
+                        "test_command": ["python3", "-B", "-m", "unittest"],
+                        "allowed_paths": ["./"],
+                    })
+                    self.assertEqual(cfg.status_code, 200, cfg.text)
+                    self.assertEqual(cfg.json()["allowed_paths"], ["./"])
+
+                    gen_dir = client.post("/plans/generate", headers=hdr, json={
+                        "project_id": pid,
+                        "title": "Edit frontend",
+                        "goal": "Update UI",
+                        "target_files": ["frontend/src/"],
+                        "preset": "standard",
+                    })
+                    self.assertEqual(gen_dir.status_code, 200, gen_dir.text)
+                    self.assertEqual(gen_dir.json()["plan"]["target_files"], ["frontend/src/"])
+
+                    gen_par = client.post("/plans/generate", headers=hdr, json={
+                        "project_id": pid,
+                        "title": "Parallel dirs",
+                        "goal": "Update both",
+                        "preset": "parallel",
+                        "parallel_groups": [["core/"], ["frontend/"]],
+                    })
+                    self.assertEqual(gen_par.status_code, 200, gen_par.text)
+
+                    # Overlapping parent/child directories in parallel must be rejected.
+                    gen_overlap = client.post("/plans/generate", headers=hdr, json={
+                        "project_id": pid,
+                        "title": "Overlap dirs",
+                        "goal": "Bad overlap",
+                        "preset": "parallel",
+                        "parallel_groups": [["frontend/"], ["frontend/src/"]],
+                    })
+                    self.assertEqual(gen_overlap.status_code, 422)
+
+                    # Create two tasks: cancel one, delete it; verify active/created task cannot be deleted (409).
+                    t1 = client.post("/tasks", headers=hdr, json={
+                        "project_id": pid, "submission_key": "k1", "title": "T1", "goal": "G1",
+                    }).json()
+                    t2 = client.post("/tasks", headers=hdr, json={
+                        "project_id": pid, "submission_key": "k2", "title": "T2", "goal": "G2",
+                    }).json()
+                    self.assertEqual(client.delete(f"/tasks/{t1['id']}", headers=hdr).status_code, 409)
+                    client.post(f"/tasks/{t1['id']}/cancel", headers=hdr)
+                    self.assertEqual(client.delete(f"/tasks/{t1['id']}", headers=hdr).status_code, 200)
+                    self.assertEqual(client.get(f"/tasks/{t1['id']}", headers=hdr).status_code, 404)
+
+                    # Prune cancelled task while leaving active/created untouched.
+                    client.post(f"/tasks/{t2['id']}/cancel", headers=hdr)
+                    pruned = client.post("/tasks/prune", headers=hdr, json={"project_id": pid})
+                    self.assertEqual(pruned.status_code, 200)
+                    self.assertEqual(pruned.json()["deleted_count"], 1)
+                    self.assertEqual(client.get("/tasks", headers=hdr).json(), [])
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Trusted Direct tests require Windows")
@@ -360,13 +491,12 @@ class WindowsTrustedDirectExecutionTests(unittest.TestCase):
 
             token = "td-e2e-token"
             headers = {"Authorization": f"Bearer {token}", "Host": "127.0.0.1:8000"}
-            # ZERO WSL, ZERO PA_WIN_PYTHON_ROOT, ZERO PA_WIN_*_CONFIG, ZERO project grants!
+            # ZERO PA_WIN_TRUSTED_DIRECT, ZERO WSL, ZERO PA_WIN_PYTHON_ROOT, ZERO PA_WIN_*_CONFIG, ZERO project grants!
             clean_env = {k: v for k, v in os.environ.items() if not k.startswith("PA_")}
             clean_env.update({
                 "PA_SESSION_TOKEN": token,
                 "PA_DB_PATH": str(db),
                 "PA_WORKERS": "2",
-                "PA_WIN_TRUSTED_DIRECT": "1",
             })
 
             with (
@@ -390,7 +520,7 @@ class WindowsTrustedDirectExecutionTests(unittest.TestCase):
                     self.assertEqual(caps["coding_engines"], ["win-codex", "win-claude-code", "win-pi", "win-agy"])
                     self.assertEqual(caps["review_engines"], ["win-codex", "win-claude-code", "win-pi", "win-agy"])
 
-                    # Save project config with arbitrary .cmd test command (no PA_WIN_PYTHON_ROOT!).
+                    # Save project config with arbitrary .cmd test command (omitting regression_runtime defaults to windows).
                     cfg_res = client.put(
                         f"/projects/{pid}/config",
                         headers=headers,
@@ -400,10 +530,10 @@ class WindowsTrustedDirectExecutionTests(unittest.TestCase):
                             "allowed_paths": ["src/calc.py"],
                             "coding_engine": "win-codex",
                             "review_engine": "win-agy",
-                            "regression_runtime": "windows",
                         },
                     )
                     self.assertEqual(cfg_res.status_code, 200, cfg_res.text)
+                    self.assertEqual(cfg_res.json()["regression_runtime"], "windows")
 
                     plan = {
                         "project_id": pid,

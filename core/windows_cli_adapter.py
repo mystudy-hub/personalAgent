@@ -17,6 +17,7 @@ from core.claude_adapter import ClaudeCodeAdapter, ReviewOutput
 from core.cli_adapter import AdapterCapabilities
 from core.codex_adapter import CleanupUnconfirmed, CodexAdapter
 from core.csv_coding import CsvCandidate
+from core.execution_diagnostics import capture_engine_diagnostics
 from core.git_candidate import build_candidate
 from core.git_snapshot import SourceFile, read_source_files
 from core.windows_appcontainer import _has_all_app_packages_rx, _run_appcontainer
@@ -213,8 +214,12 @@ def audit_codex_events(data: bytes) -> dict[str, int]:
     completed = False
     for event in json_records(data):
         ev_type = event.get("type")
-        if ev_type in {"error", "turn.failed"}:
+        if ev_type == "turn.failed":
             raise ValueError(f"Codex execution failed ({ev_type})")
+        if ev_type == "error":
+            msg = str(event.get("message") or "")
+            if not msg.startswith("Reconnecting..."):
+                raise ValueError(f"Codex execution failed ({ev_type})")
         if ev_type in _CODEX_DISALLOWED_ITEM_TYPES:
             raise ValueError(f"Codex attempted disallowed action: {ev_type!r}")
         item = event.get("item")
@@ -232,8 +237,12 @@ def audit_codex_trusted_events(data: bytes) -> dict[str, int]:
     completed = False
     for event in json_records(data):
         ev_type = event.get("type")
-        if ev_type in {"error", "turn.failed"}:
+        if ev_type == "turn.failed":
             raise ValueError(f"Codex execution failed ({ev_type})")
+        if ev_type == "error":
+            msg = str(event.get("message") or "")
+            if not msg.startswith("Reconnecting..."):
+                raise ValueError(f"Codex execution failed ({ev_type})")
         if ev_type == "turn.completed":
             completed = True
     if not completed:
@@ -452,6 +461,9 @@ def _configure_codex_home(home: Path, config: dict) -> None:
 
 def _codex_toolfree_flags(schema_path: Path, answer_path: Path) -> list[str]:
     return [
+        "-c", "features.hooks=false",
+        "-c", "mcp_servers={}",
+        "-c", "notify=[]",
         "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check",
         "--ignore-rules", "--sandbox", "read-only",
         "--disable", "shell_tool", "--disable", "unified_exec",
@@ -593,6 +605,7 @@ class WindowsCLIAdapter:
         cancel: ThreadEvent | None = None,
     ) -> tuple[int, bytes, bytes]:
         command, ro_dirs = self._prepare_command_and_ro_dirs(work, flags)
+        env = {**env, "TRELLIS_HOOKS": "0", "TRELLIS_DISABLE_HOOKS": "1"}
         run_cwd = work if cwd is None else cwd
         if self.use_appcontainer:
             res = self._call_appcontainer(
@@ -641,7 +654,8 @@ class WindowsCLIAdapter:
             out_bytes = stdout.read((8 << 20) + 1)
             err_bytes = stderr.read((1 << 20) + 1)
         if code == 124:
-            raise TimeoutError(f"Windows {self.engine_id} execution timed out")
+            with capture_engine_diagnostics(err_bytes):
+                raise TimeoutError(f"Windows {self.engine_id} execution timed out")
         if code == 125 and cancel is not None and cancel.is_set():
             raise InterruptedError(f"Windows {self.engine_id} execution cancelled")
         if len(out_bytes) > (8 << 20):
@@ -812,6 +826,7 @@ class WindowsCLIAdapter:
             f"Goal: {goal}\n"
             f"Edit ONLY these authorized files on disk inside the current working directory: {', '.join(sorted(target_set))}.\n"
             "Do not modify any other files and do not create or delete files.\n"
+            "You MUST apply your edits directly to the authorized files on disk using file edit/write tools before finishing; do not merely describe edits.\n"
             + test_hint
             + "Ensure all edits are written to disk before finishing.\n"
         )
@@ -827,6 +842,9 @@ class WindowsCLIAdapter:
             env: dict[str, str] = {}
             if self.cli_family == "codex":
                 flags = [
+                    "-c", "features.hooks=false",
+                    "-c", "mcp_servers={}",
+                    "-c", "notify=[]",
                     "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check",
                     "--dangerously-bypass-approvals-and-sandbox", "--json", "-",
                 ]
@@ -874,16 +892,18 @@ class WindowsCLIAdapter:
                 cwd=workspace,
                 timeout=140.0,
             )
-            if code != 0:
-                raise RuntimeError(f"{self.engine_id} trusted-direct coding exited with status {code}")
-            if self.cli_family == "codex":
-                usage = audit_codex_trusted_events(stdout)
-            elif self.cli_family == "claude_code":
-                usage = audit_claude_trusted_coding_events(stdout)
-            else:
-                usage = audit_pi_trusted_coding_events(stdout)
-            returned = await asyncio.to_thread(_collect_windows_outputs, workspace, baseline, target_set)
-        commit = await asyncio.to_thread(build_candidate, repo, store, base, target_set, returned)
+            with capture_engine_diagnostics(stderr):
+                if code != 0:
+                    raise RuntimeError(f"{self.engine_id} trusted-direct coding exited with status {code}")
+                if self.cli_family == "codex":
+                    usage = audit_codex_trusted_events(stdout)
+                elif self.cli_family == "claude_code":
+                    usage = audit_claude_trusted_coding_events(stdout)
+                else:
+                    usage = audit_pi_trusted_coding_events(stdout)
+                returned = await asyncio.to_thread(_collect_windows_outputs, workspace, baseline, target_set)
+        with capture_engine_diagnostics(stderr):
+            commit = await asyncio.to_thread(build_candidate, repo, store, base, target_set, returned)
         return CsvCandidate(commit, usage, stdout, stderr)
 
     async def _coding_codex_proposal(
@@ -1131,28 +1151,29 @@ class WindowsCLIAdapter:
                     env["PA_WIN_CODEX_API_KEY"] = config["api_key"]
                 flags = _codex_toolfree_flags(schema_file, answer_file)
 
-            code, stdout, _stderr = await self._run_isolated(
+            code, stdout, stderr = await self._run_isolated(
                 flags,
                 work,
                 internet_client=True,
                 env=env,
                 stdin_path=prompt_file,
-                timeout=90.0,
+                timeout=120.0,
             )
-            if code != 0:
-                raise RuntimeError(f"{self.engine_id} review exited with status {code}")
-            if self.cli_family == "pi":
-                text, usage = pi_result(stdout, allowed_tools=frozenset())
-            elif self.cli_family == "claude_code":
-                text, usage = claude_review_result(stdout)
-            else:
-                usage = audit_codex_events(stdout)
-                if answer_file is None or not answer_file.is_file():
-                    raise ValueError("Codex review did not produce an output file")
-                ans_info = os.lstat(answer_file)
-                if _is_symlink_or_reparse(ans_info) or not stat.S_ISREG(ans_info.st_mode) or ans_info.st_size > 65536:
-                    raise ValueError("Invalid Codex review output file")
-                text = answer_file.read_text(encoding="utf-8")
+            with capture_engine_diagnostics(stderr):
+                if code != 0:
+                    raise RuntimeError(f"{self.engine_id} review exited with status {code}")
+                if self.cli_family == "pi":
+                    text, usage = pi_result(stdout, allowed_tools=frozenset())
+                elif self.cli_family == "claude_code":
+                    text, usage = claude_review_result(stdout)
+                else:
+                    usage = audit_codex_events(stdout)
+                    if answer_file is None or not answer_file.is_file():
+                        raise ValueError("Codex review did not produce an output file")
+                    ans_info = os.lstat(answer_file)
+                    if _is_symlink_or_reparse(ans_info) or not stat.S_ISREG(ans_info.st_mode) or ans_info.st_size > 65536:
+                        raise ValueError("Invalid Codex review output file")
+                    text = answer_file.read_text(encoding="utf-8")
         return ReviewOutput(text=text, events=stdout, usage=usage)
 
     async def verify_synthetic_review(self) -> ReviewOutput:

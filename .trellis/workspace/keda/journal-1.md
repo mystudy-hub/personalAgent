@@ -656,3 +656,115 @@ Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E
 ### Next Steps
 
 - 在个人 Windows 主机使用 PA_WIN_TRUSTED_DIRECT=1 启动服务，实际跑通一次真实模型驱动的多 CLI 编排与审批交付闭环。
+
+
+## Session 36: Windows 默认启用本机可信直连模式并优化工作台编排与 CLI 设置
+<!-- trellis-session: v=3 fp=9787ad1c4a7c8381 -->
+
+**Date**: 2026-12-09
+**Task**: Windows 默认启用本机可信直连模式并优化工作台编排与 CLI 设置
+**Branch**: `main`
+
+### Summary
+
+用户确认 Windows 默认启用本机可信直连模式（PA_WIN_TRUSTED_DIRECT 在 Windows 默认 1、非 Windows 默认 0，显式 0 切回 AppContainer/WSL2 隔离模式）；无 WSL Worker 时项目 regression_runtime 默认 windows；同步完成工作台编排/请求性能/CLI 能力矩阵优化与文档更新。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md), [docs/12-部署与运维手册.md](../../../docs/12-%E9%83%A8%E7%BD%B2%E4%B8%8E%E8%BF%90%E7%BB%B4%E6%89%8B%E5%86%8C.md)
+
+### Main Changes
+
+- core/api.py：PA_WIN_TRUSTED_DIRECT 在 os.name=='nt' 默认 '1'（非 Windows 默认 '0'）；PUT /projects/{id}/config 缺省 regression_runtime 在无 WSL Worker 且 Windows 回归可用时默认 'windows'。
+- tests/：更新 test_windows_trusted_direct 验证 Windows 零配置默认开启与 PA_WIN_TRUSTED_DIRECT=0 切回隔离；为隔离/模拟/无 Worker 断言测试显式设置 PA_WIN_TRUSTED_DIRECT=0。
+- frontend/：修复重复初始化与 summary 拉取、修改后重投覆盖与状态残留、预检闪烁、新项目回归环境闭包过期；升级 CLI Worker 能力状态矩阵、顶栏可信直连警示徽标、项目配置冲突联动校验与暗色滚动条/移动端适配。
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- API 相关单测 64 项 + test_api_lifecycle 9 项全通过；Ruff (F821,F822,F823) 通过；npm run build --prefix frontend (tsc --noEmit && vite build) 通过。
+
+### Next Steps
+
+- 重启后端服务即可默认自动发现本机 Codex/Claude Code/Pi/Agy 并刷新浏览器体验。
+
+
+## Session 37: PA_SESSION_TOKEN 改为可选（默认免令牌直进本机工作台）
+<!-- trellis-session: v=3 fp=23920beb97dc1a0f -->
+
+**Date**: 2026-12-09
+**Task**: PA_SESSION_TOKEN 改为可选（默认免令牌直进本机工作台）
+**Branch**: `main`
+
+### Summary
+
+用户确认采用方案 B：未设置 PA_SESSION_TOKEN 时服务直接启动且免令牌访问回环 API，前端自动探测 /health 直接进入工作台；仍保留 127.0.0.1 绑定、Host/Origin 校验与 PA_MCP_TOKEN 作用域限制；显式设置 PA_SESSION_TOKEN 时继续强制 Bearer 认证与登录页。
+Topics: [docs/01-项目建设规划书.md](../../../docs/01-%E9%A1%B9%E7%9B%AE%E5%BB%BA%E8%AE%BE%E8%A7%84%E5%88%92%E4%B9%A6.md), [docs/12-部署与运维手册.md](../../../docs/12-%E9%83%A8%E7%BD%B2%E4%B8%8E%E8%BF%90%E7%BB%B4%E6%89%8B%E5%86%8C.md)
+
+### Main Changes
+
+- core/api.py：PA_SESSION_TOKEN 留空时不再抛出 RuntimeError，跳过 Bearer 校验（仍校验 Host/Origin 与 PA_MCP_TOKEN 作用域）；/health 返回 auth_required 标志。
+- frontend/src/api.ts、App.tsx：ApiClient 仅在有 token 时发送 Authorization 头；启动自动探活 /health，无令牌模式直接进入工作台并隐藏退出按钮，显式配置令牌时按需显示登录页。
+- tests/test_windows_trusted_direct.py：新增 test_session_token_is_optional_and_mcp_scope_preserved 覆盖免令牌、Host 校验、MCP 作用域与显式令牌鉴权。
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- Ruff (F821,F822,F823) 通过；tests.test_windows_trusted_direct (7项) + tests.test_api_lifecycle (9项) 共 16 项全通过；npm run build --prefix frontend 通过。
+
+### Next Steps
+
+- 直接运行 .venv/Scripts/python.exe -B -m core.api 并访问 http://127.0.0.1:8000/ 即可免令牌直进工作台。
+
+
+## Session 38: 编排失败恢复：只读分析、子进程钩子与失败事件
+<!-- trellis-session: v=3 fp=c29903dfa115971a -->
+
+**Date**: 2026-12-10
+**Task**: 编排失败恢复：只读分析、子进程钩子与失败事件
+**Branch**: `main`
+
+### Summary
+
+按用户确认的顺序完成优化：单路计划生成识别纯分析目标并生成 Research-only，显式 research_only 可用，实施目标与自定义计划保持编码语义；Windows CLI/ACP 子进程禁用 mini-trellis 钩子；Coding/CLI Review 每次引擎失败持久化脱敏摘要和耗时，全部 Coding 失败汇总原因。旧失败任务未改写，也未触发真实模型重跑。
+Topics: [docs/12-部署与运维手册.md](../../../docs/12-%E9%83%A8%E7%BD%B2%E4%B8%8E%E8%BF%90%E7%BB%B4%E6%89%8B%E5%86%8C.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- 相关 49 项回归通过；识别边界最终调整后新增 7 项再次通过；TypeScript/Vite 构建、Ruff F821/F822/F823 与 diff whitespace 检查通过。回归进程清除了继承的 GIT_*，避免 patch.dict 恢复空值后出现 GIT_CONFIG_VALUE_0 缺失。
+
+### Next Steps
+
+- 重启服务后重新生成‘分析当前项目’计划；Research 需要宿主 Responses 模型与 PA_REVIEW_DIFF_ENDPOINTS 项目授权。真实模型端到端重跑未执行。
+
+
+## Session 39: 实时编排跟踪与网页耗时同步
+<!-- trellis-session: v=3 fp=75baf7b5c0ee98ba -->
+
+**Date**: 2026-12-10
+**Task**: 实时编排跟踪与网页耗时同步
+**Branch**: `main`
+
+### Summary
+
+跟踪实际任务 e0590c67 到终态：13:45:51 因 candidate contains no changes 阻塞，耗时 489.6 秒。确认 8000 后端仍是 12 月 9 日启动的旧进程，实际任务保留旧 Coding→Review，不能算新 Research 优化验收。修复四处网页耗时：API 接收时锚定快照，单调时钟每秒推进，终态冻结；新前端已在用户现有网页加载验证。
+Topics: [docs/12-部署与运维手册.md](../../../docs/12-%E9%83%A8%E7%BD%B2%E4%B8%8E%E8%BF%90%E7%BB%B4%E6%89%8B%E5%86%8C.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- 6 项前端计时测试、TypeScript/Vite 构建与 diff 检查通过；真实 Chrome 无新事件时列表/详情 7m17s→7m24s，节点/尝试同步；阻塞后 8m10s/489.6s 保持不变。
+
+### Next Steps
+
+- 重启实际 8000 服务并重新生成分析计划后，才能验收后端优化；Research 需要宿主模型与项目源码授权。旧进程未重启，未自动重跑真实模型。

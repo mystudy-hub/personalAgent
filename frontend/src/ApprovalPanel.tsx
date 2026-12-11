@@ -260,7 +260,15 @@ export default function ApprovalPanel({
           </>
         ) : (
           <p className="muted">
-            {approvalError || (approvalRow ? "正在读取审批证据…" : "选择左侧审批项查看候选差异与回归证据。")}
+            {approvalError || (
+              approvalRow
+                ? "正在读取审批证据…"
+                : approvals.length === 0
+                  ? "暂无审批记录。提交包含编码节点的任务并通过审查后，审批项会自动出现在列表中。"
+                  : visibleApprovals.length === 0
+                    ? "当前筛选条件下没有待审批项，可切换到「全部」查看历史记录。"
+                    : "从列表中选择审批项，查看候选差异与回归证据。"
+            )}
           </p>
         )}
       </section>

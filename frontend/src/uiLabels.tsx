@@ -35,6 +35,23 @@ const ARTIFACT_KIND_LABELS: Record<string, string> = {
   tested_git_candidate: "已验证候选",
 };
 
+const OUTCOME_LABELS: Record<string, string> = {
+  succeeded: "成功",
+  failed: "失败",
+  blocked: "已阻塞",
+  cancelled: "已取消",
+  revise: "退回修改",
+  expired: "已超时",
+  paused: "已暂停",
+};
+
+const ROLE_LABELS: Record<string, string> = {
+  Research: "调研",
+  Coding: "编码",
+  Review: "独立审查",
+  Approval: "人工审批",
+};
+
 export function statusLabel(status: string | null | undefined): string {
   if (!status) return "-";
   return TASK_STATUS_LABELS[status] ?? status;
@@ -53,6 +70,45 @@ export function verdictLabel(verdict: string | null | undefined): string {
 export function artifactKindLabel(kind: string | null | undefined): string {
   if (!kind) return "产物";
   return ARTIFACT_KIND_LABELS[kind] ?? kind;
+}
+
+export function outcomeLabel(outcome: string | null | undefined): string {
+  if (!outcome) return "执行中";
+  return OUTCOME_LABELS[outcome.toLowerCase()] ?? outcome;
+}
+
+export function roleDisplayLabel(role: string | null | undefined): string {
+  if (!role) return "-";
+  return ROLE_LABELS[role] ?? role;
+}
+
+export function formatAuthError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const lower = raw.toLowerCase();
+  if (lower.includes("invalid session token") || lower.includes("missing bearer token") || lower.includes("401")) {
+    return "会话令牌无效，请检查服务启动时的 PA_SESSION_TOKEN。";
+  }
+  if (lower.includes("403") || lower.includes("forbidden") || lower.includes("invalid host")) {
+    return "请求被拒绝（403），请确认通过 http://127.0.0.1:<端口> 访问而非 localhost。";
+  }
+  if (lower.includes("failed to fetch") || lower.includes("networkerror") || lower.includes("load failed")) {
+    return "无法连接本地服务，请确认 PA 后端已在 127.0.0.1 正常运行。";
+  }
+  return raw || "会话令牌无效或服务不可达";
+}
+
+export function isWorkerConfigReason(reason: string | null | undefined): boolean {
+  if (!reason) return false;
+  const lower = reason.toLowerCase();
+  return (
+    lower.includes("worker")
+    || lower.includes("wsl2")
+    || lower.includes("cli")
+    || lower.includes("no coding engine")
+    || lower.includes("no review engine")
+    || lower.includes("not configured")
+    || reason.includes("未配置")
+  );
 }
 
 export function sseStatusLabel(sseStatus: string): { text: string; tone: "ok" | "warn" | "muted" } {

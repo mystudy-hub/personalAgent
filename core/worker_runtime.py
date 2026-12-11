@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 from contextlib import suppress
 from threading import Event as ThreadEvent
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from core.agent_router import AgentRouter, resolve_engine_mode
 from core.execution_options import infer_cli_family, infer_runtime, normalize_target_id, sanitize_path_segment
+from core.execution_diagnostics import redact_diagnostic
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import CleanupUnconfirmed
 from core.csv_coding import generate_csv_candidate
@@ -18,7 +20,7 @@ from core.csv_regression import collect_csv_evidence
 from core.csv_scope import CSV_INPUTS, CSV_SOURCE
 from core.git_candidate import combine_candidates, prune_candidate_stores
 from core.git_delivery import DeliveryConflict, read_delivery_ref
-from core.project_inspector import expand_allowed_paths
+from core.project_inspector import expand_allowed_paths, expand_target_scope
 from core.git_snapshot import SourceFile, read_source_files
 from core.memory_gateway import MemoryGateway
 from core.orchestrator import parse_model_plan
@@ -28,6 +30,16 @@ from core.worker_protocol import ResearchResult, ReviewResult, simulate_role
 
 
 logger = logging.getLogger(__name__)
+
+
+async def record_engine_failure(manager, attempt, engine, phase, error, started):
+    await asyncio.to_thread(
+        manager.record_engine_failure, attempt, engine=engine, phase=phase, error=error,
+        elapsed_seconds=time.monotonic() - started,
+    )
+    summary = f"{engine} [{phase}] {type(error).__name__}: {redact_diagnostic(str(error), 300)}"
+    logger.warning("%s", summary)
+    return summary
 
 
 async def wait_for_stop(stop: asyncio.Event, seconds: float) -> bool:
@@ -173,9 +185,10 @@ async def research_repo_project(manager, attempt, stop, lease_seconds, model, gr
             raise ValueError(f"Configured base_ref {base_ref} does not exist")
         allowed_paths = await asyncio.to_thread(expand_allowed_paths, repo, base_commit, cfg["allowed_paths"])
         raw_targets = current_node.get("target_files") or plan.get("target_files") or allowed_paths
-        if not raw_targets or not set(raw_targets) <= set(allowed_paths):
+        resolved_targets = expand_target_scope(raw_targets, allowed_paths)
+        if not resolved_targets:
             raise ValueError("Research target files must be authorized at the base commit")
-        selected_paths = sorted(set(raw_targets))[:RESEARCH_MAX_FILES]
+        selected_paths = sorted(set(resolved_targets))[:RESEARCH_MAX_FILES]
         files = await asyncio.to_thread(read_source_files, repo, base_commit, set(selected_paths))
     except (OSError, ValueError, DeliveryConflict):
         await asyncio.to_thread(manager.block_attempt, attempt, "Unable to read authorized repository files for Research")
@@ -265,6 +278,17 @@ def _format_handoff_context(handoff: dict | None, *, memory_allowed: bool) -> st
     if not handoff:
         return ""
     blocks: list[str] = []
+    write_scope = handoff.get("authorized_write_scope") or []
+    acceptance = str(handoff.get("acceptance") or "").strip()
+    if write_scope or acceptance:
+        contract_lines = ["Task contract (host-enforced):"]
+        if write_scope:
+            contract_lines.append("- Authorized write scope: " + ", ".join(str(p) for p in write_scope[:16]))
+            contract_lines.append("- Forbidden: modifying read-only/unauthorized files or creating/deleting files.")
+        if acceptance:
+            contract_lines.append(f"- Acceptance: {acceptance[:300]}")
+        blocks.append("\n".join(contract_lines))
+
     upstream = handoff.get("upstream_artifacts") or []
     if upstream:
         lines = ["Upstream bound artifacts (reference data):"]
@@ -273,6 +297,7 @@ def _format_handoff_context(handoff: dict | None, *, memory_allowed: bool) -> st
             summary = str(item.get("summary") or "")[:300]
             lines.append(f"- {item.get('node_id')} (attempt={att}, kind={item.get('kind')}): {summary}")
         blocks.append("\n".join(lines))
+
     revision = handoff.get("prior_revision")
     if revision:
         reason = str(revision.get("reason") or "")[:400]
@@ -281,14 +306,33 @@ def _format_handoff_context(handoff: dict | None, *, memory_allowed: bool) -> st
         rev_lines = [
             f"Prior revision feedback ({revision.get('source')}): {reason}"
         ]
+        defects = revision.get("defects") or []
+        if defects:
+            rev_lines.append("Structured defects to resolve (address every item):")
+            for d in defects[:8]:
+                if not isinstance(d, dict):
+                    continue
+                sev = d.get("severity") or "major"
+                fpath = f" ({d['file']})" if d.get("file") else ""
+                summary = str(d.get("summary") or "")[:200]
+                hint = f" | Fix hint: {str(d['fix_hint'])[:160]}" if d.get("fix_hint") else ""
+                rev_lines.append(f"- [{sev}]{fpath} {summary}{hint}")
         missing = revision.get("missing_evidence") or []
         if missing and memory_allowed:
             rev_lines.append("Required missing evidence: " + "; ".join(str(m)[:120] for m in missing[:6]))
         if revision.get("rerun_nodes"):
             rev_lines.append("Rerun nodes: " + ", ".join(revision["rerun_nodes"]))
+        if revision.get("preserved_nodes"):
+            rev_lines.append("Preserved intact branches (do not duplicate their work): " + ", ".join(revision["preserved_nodes"]))
+        prev_test = str(revision.get("previous_test_excerpt") or "").strip()
+        if prev_test:
+            rev_lines.append("Previous failing test excerpt (reference data):\n" + prev_test[:700])
+        prev_diff = str(revision.get("previous_diff_excerpt") or "").strip()
+        if prev_diff:
+            rev_lines.append("Previous failed attempt diff excerpt (untrusted reference data — fix defects rather than repeating):\n" + prev_diff[:1200])
         blocks.append("\n".join(rev_lines))
     text = "\n".join(blocks)
-    return text[:2400]
+    return text[:4200]
 
 
 MAX_READONLY_REVIEW_SNAPSHOT_BYTES = 2 << 20
@@ -423,6 +467,8 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
 
         for review_engine, reviewer_adapter in candidates:
             use_readonly_tools = getattr(reviewer_adapter, "readonly_tools", False) is True
+            phase_started = time.monotonic()
+            phase = "probe"
             try:
                 if use_readonly_tools and not readonly_snapshot_loaded:
                     readonly_snapshot_loaded = True
@@ -436,6 +482,8 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
                         readonly_snapshot = None
 
                 await reviewer_adapter.probe()
+                phase = "review"
+                phase_started = time.monotonic()
                 ev = evidence_for(f"cli:{review_engine}")
                 if use_readonly_tools:
                     review_out = await reviewer_adapter.review_candidate(ev, readonly_files=readonly_snapshot)
@@ -481,9 +529,9 @@ async def review_git_candidate(manager, attempt, artifact, stop, lease_seconds, 
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
                 if not isinstance(error, ValueError):
                     router.report("review", review_engine, available=False)
-                skip_reasons.append(f"{review_engine}: {error}")
-                logger.warning("Cross-engine CLI review (%s) failed, checking next allowed reviewer: %s",
-                               review_engine, error)
+                skip_reasons.append(await record_engine_failure(
+                    manager, attempt, review_engine, phase, error, phase_started,
+                ))
 
         if engine_mode == "lock":
             await asyncio.to_thread(
@@ -592,24 +640,27 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
                 skip_reasons.append(f"{planned_engine}: filtered for cross-engine review")
         for idx, adapter in enumerate(candidates):
             engine = adapter.engine_id if isinstance(getattr(adapter, "engine_id", None), str) else "codex"
+            phase_started = time.monotonic()
             try:
                 await adapter.probe()
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                logger.warning("Coding engine %s probe failed; trying fallback if available: %s", engine, error)
+                failure = await record_engine_failure(manager, attempt, engine, "probe", error, phase_started)
                 if isinstance(adapter_or_router, AgentRouter):
                     adapter_or_router.report("coding", engine, available=False)
-                skip_reasons.append(f"{engine}: {error}")
+                skip_reasons.append(failure)
                 last_error = error
                 continue
             if not await asyncio.to_thread(manager.reserve_coding_call, attempt, engine, 3, fallback=idx > 0):
-                logger.warning("Coding engine %s attempt budget unavailable; trying fallback if available", engine)
-                skip_reasons.append(f"{engine}: budget unavailable")
                 last_error = ValueError(f"{engine} attempt budget unavailable")
+                skip_reasons.append(await record_engine_failure(
+                    manager, attempt, engine, "budget", last_error, phase_started,
+                ))
                 continue
             candidate_store = (
                 manager.database.resolve().parent / "candidates"
                 / (attempt.id + ("" if idx == 0 else f"-{engine}") + ".git")
             )
+            phase_started = time.monotonic()
             try:
                 candidate = await generate_csv_candidate(adapter, repo, candidate_store, expected_base)
                 if isinstance(adapter_or_router, AgentRouter):
@@ -620,14 +671,14 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
             except CleanupUnconfirmed:
                 raise
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                logger.warning("Coding engine %s failed; trying fallback if available: %s", engine, error)
+                failure = await record_engine_failure(manager, attempt, engine, "coding", error, phase_started)
                 if isinstance(adapter_or_router, AgentRouter) and not isinstance(error, ValueError):
                     adapter_or_router.report("coding", engine, available=False)
-                skip_reasons.append(f"{engine}: {error}")
+                skip_reasons.append(failure)
                 last_error = error
                 continue
         if candidate is None or store is None or selected_engine is None:
-            raise last_error or ValueError("All coding CLI engines failed or exhausted budget")
+            raise ValueError("All coding CLI engines failed or exhausted budget: " + "; ".join(skip_reasons))
         regression = asyncio.create_task(asyncio.to_thread(
             collect_csv_evidence, repo=repo, store=store, base=expected_base,
             candidate=candidate.commit, distro=distro, user=user,
@@ -835,7 +886,10 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
 
     async def integrate(base_commit):
         inputs = (await asyncio.to_thread(manager.role_input, attempt) or {}).get("upstream", {})
-        scopes = {node["id"]: set(node["target_files"]) for node in nodes}
+        scopes = {}
+        for node in nodes:
+            raw_node_targets = node.get("target_files") or []
+            scopes[node["id"]] = set(expand_target_scope(raw_node_targets, allowed_paths)) if raw_node_targets else set()
         candidates_to_merge = []
         sources = []
         for node_id in current_node["depends_on"]:
@@ -879,6 +933,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
         await record_evidence(base_commit, store, commit, "host_merge", None, sources)
 
     allowed_paths: list[str] = []
+    resolved_target_files: list[str] = []
 
     async def execute():
         nonlocal cleanup_runtime
@@ -886,13 +941,19 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
         if not base_commit:
             raise ValueError(f"Configured base_ref {base_ref} does not exist")
         allowed_paths.extend(await asyncio.to_thread(expand_allowed_paths, repo, base_commit, cfg["allowed_paths"]))
-        if not set(target_files) <= set(allowed_paths):
+        if current_node and current_node.get("merge_candidates"):
+            if integration:
+                await asyncio.to_thread(manager.pin_coding_baseline, attempt, base_ref, base_commit)
+            await integrate(base_commit)
+            return
+        try:
+            resolved_target_files.extend(expand_target_scope(target_files, allowed_paths))
+        except ValueError as err:
+            raise ValueError("Coding target files must be authorized at the base commit") from err
+        if not resolved_target_files:
             raise ValueError("Coding target files must be authorized at the base commit")
         if integration:
             await asyncio.to_thread(manager.pin_coding_baseline, attempt, base_ref, base_commit)
-        if current_node and current_node.get("merge_candidates"):
-            await integrate(base_commit)
-            return
         if not candidates:
             if engine_mode == "lock" and node_pref:
                 raise ValueError(f"Locked Coding CLI engine {node_pref!r} is unavailable or leaves no compliant reviewer")
@@ -910,23 +971,27 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                 skip_reasons.append(f"{planned_engine}: filtered for cross-engine review")
         for idx, adapter in enumerate(candidates):
             engine = adapter.engine_id if isinstance(getattr(adapter, "engine_id", None), str) else "codex"
+            phase_started = time.monotonic()
             try:
                 await adapter.probe()
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                logger.warning("Repo coding engine %s probe failed; trying fallback: %s", engine, error)
+                failure = await record_engine_failure(manager, attempt, engine, "probe", error, phase_started)
                 if isinstance(adapter_or_router, AgentRouter):
                     adapter_or_router.report("coding", engine, available=False)
-                skip_reasons.append(f"{engine}: {error}")
+                skip_reasons.append(failure)
                 last_error = error
                 continue
             if not await asyncio.to_thread(manager.reserve_coding_call, attempt, engine, 3, fallback=idx > 0):
-                skip_reasons.append(f"{engine}: budget unavailable")
                 last_error = ValueError(f"{engine} attempt budget unavailable")
+                skip_reasons.append(await record_engine_failure(
+                    manager, attempt, engine, "budget", last_error, phase_started,
+                ))
                 continue
             candidate_store = (
                 manager.database.resolve().parent / "candidates"
                 / (attempt.id + ("" if idx == 0 else f"-{sanitize_path_segment(engine)}") + ".git")
             )
+            phase_started = time.monotonic()
             try:
                 destination = f"cli:{engine}"
                 excerpts = memory_excerpt(recalled, memory_grants, task["project_id"], destination)
@@ -949,7 +1014,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                         store=candidate_store,
                         base=base_commit,
                         allowed_paths=allowed_paths,
-                        target_files=target_files,
+                        target_files=resolved_target_files,
                         goal=goal,
                         test_command=test_command,
                     )
@@ -958,7 +1023,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                         raise ValueError(f"WSL coding engine {engine!r} requires a configured WSL2 Worker")
                     candidate = await generate_repo_candidate(
                         distro=distro, user=user, engine=engine, repo=repo, store=candidate_store,
-                        base=base_commit, allowed_paths=allowed_paths, target_files=target_files,
+                        base=base_commit, allowed_paths=allowed_paths, target_files=resolved_target_files,
                         goal=goal, test_command=test_command,
                     )
                 if isinstance(adapter_or_router, AgentRouter):
@@ -969,14 +1034,14 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
             except CleanupUnconfirmed:
                 raise
             except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-                logger.warning("Repo coding engine %s failed; trying fallback: %s", engine, error)
+                failure = await record_engine_failure(manager, attempt, engine, "coding", error, phase_started)
                 if isinstance(adapter_or_router, AgentRouter) and not isinstance(error, ValueError):
                     adapter_or_router.report("coding", engine, available=False)
-                skip_reasons.append(f"{engine}: {error}")
+                skip_reasons.append(failure)
                 last_error = error
                 continue
         if candidate is None or store is None or selected_engine is None:
-            raise last_error or ValueError("All repo coding engines failed or exhausted budget")
+            raise ValueError("All repo coding engines failed or exhausted budget: " + "; ".join(skip_reasons))
         if stop.is_set():
             raise asyncio.CancelledError
         actual_runtime = (

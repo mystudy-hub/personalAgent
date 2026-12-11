@@ -4,7 +4,9 @@ import {
   PreflightIssue,
   PreflightNodeRoute,
   TaskNodeState,
+  TaskNodeAttempt,
 } from "./api";
+import ElapsedTime from "./ElapsedTime";
 import { formatExecutionTarget } from "./ExecutionTargetSelect";
 import { statusLabel } from "./uiLabels";
 
@@ -25,6 +27,7 @@ export interface GraphNodeItem {
   targetFiles: string[];
   waitingReason?: string | null;
   elapsedSeconds?: number | null;
+  elapsedSample?: TaskNodeAttempt;
   isApprovalNode?: boolean;
 }
 
@@ -98,6 +101,7 @@ export function buildGraphItemsFromTask(
       targetFiles: node.target_files ?? p?.target_files ?? [],
       waitingReason: node.waiting_reason ?? null,
       elapsedSeconds: latestAttempt?.elapsed_seconds ?? null,
+      elapsedSample: latestAttempt,
     };
   });
 
@@ -561,6 +565,9 @@ export default function OrchestrationGraph({
                       ? `${actualLabel} ← ${plannedLabel}`
                       : actualLabel
                     : (plannedLabel || "自动路由");
+                  const showModeLabel = Boolean(
+                    modeLabel && !(modeLabel === "自动" && !actualLabel && (engineText === "自动路由" || engineText === "默认路由")),
+                  );
                   const metaParts: string[] = [];
                   if (item.targetFiles.length > 0) {
                     metaParts.push(`${item.targetFiles.length} 个文件`);
@@ -570,7 +577,7 @@ export default function OrchestrationGraph({
                   } else if (item.isApprovalNode && item.modelLabel) {
                     metaParts.push(item.modelLabel);
                   }
-                  if (item.elapsedSeconds !== undefined && item.elapsedSeconds !== null) {
+                  if (!item.elapsedSample && item.elapsedSeconds !== undefined && item.elapsedSeconds !== null) {
                     metaParts.push(`${item.elapsedSeconds.toFixed(1)}s`);
                   }
 
@@ -613,7 +620,7 @@ export default function OrchestrationGraph({
                             <span className="dag-degraded-tag">返工</span>
                           )}
                         </span>
-                        {modeLabel && <span className="muted mono dag-mode-tag">{modeLabel}</span>}
+                        {showModeLabel && <span className="muted mono dag-mode-tag">{modeLabel}</span>}
                       </div>
 
                       <div
@@ -627,12 +634,16 @@ export default function OrchestrationGraph({
                         {engineText}
                       </div>
 
-                      {metaParts.length > 0 && (
+                      {(metaParts.length > 0 || item.elapsedSample) && (
                         <div
                           className="muted dag-card-line tabular-nums"
                           title={filesSummary || metaParts.join(" · ")}
                         >
                           {metaParts.join(" · ")}
+                          {item.elapsedSample && <>
+                            {metaParts.length > 0 ? " · " : ""}
+                            <ElapsedTime sample={item.elapsedSample} running={item.elapsedSample.finished_at === null && item.elapsedSample.outcome === null} compact />
+                          </>}
                         </div>
                       )}
                     </button>

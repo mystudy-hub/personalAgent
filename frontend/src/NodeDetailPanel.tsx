@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
+import ElapsedTime from "./ElapsedTime";
 import { ApiClient, ApprovalRecord, TaskEvent, TaskNodeState, TaskSummary } from "./api";
 import { DiffViewer, EvidenceLogViewer, ExpiryLabel, formatUsage } from "./DiffViewer";
 import { formatExecutionTarget, formatRuntimeName } from "./ExecutionTargetSelect";
 import { HUMAN_APPROVAL_NODE_ID } from "./OrchestrationGraph";
-import { GitFollowupBox, artifactKindLabel, statusLabel, verdictLabel } from "./uiLabels";
+import { GitFollowupBox, artifactKindLabel, outcomeLabel, roleDisplayLabel, statusLabel, verdictLabel } from "./uiLabels";
 
 interface Props {
   client: ApiClient | null;
@@ -72,6 +73,9 @@ function renderArtifactSummary(payload: Record<string, unknown>) {
     const verdict = typeof payload.verdict === "string" ? payload.verdict : "";
     const reason = typeof payload.reason === "string" ? payload.reason : "";
     const candidateId = typeof payload.candidate_id === "string" ? payload.candidate_id : "";
+    const defects = Array.isArray(payload.defects)
+      ? (payload.defects as Array<{ id?: string; severity?: string; file?: string; summary?: string; fix_hint?: string }>)
+      : [];
     return (
       <div className="artifact-summary-box">
         <div className="row row-between mb-xs">
@@ -88,6 +92,18 @@ function renderArtifactSummary(payload: Record<string, unknown>) {
           </div>
         )}
         <div className="artifact-text">{reason || "（无审查意见）"}</div>
+        {defects.length > 0 && (
+          <ul className="defect-list mt-xs">
+            {defects.map((d, idx) => (
+              <li key={d.id || idx}>
+                <span className="pill" style={{ fontSize: 10.5, marginRight: 6 }}>{d.severity || "major"}</span>
+                {d.file && <span className="mono" style={{ marginRight: 6 }}>{d.file}</span>}
+                <span>{d.summary}</span>
+                {d.fix_hint && <span className="muted"> · 建议：{d.fix_hint}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     );
   }
@@ -513,15 +529,20 @@ export default function NodeDetailPanel({
   const upstreamList = handoff?.upstream_artifacts ?? [];
   const revision = handoff?.prior_revision ?? (selectedNode.status !== "SUCCEEDED" ? taskSummary.latest_revision : null);
 
+  const showNodeWaitingReason = Boolean(
+    selectedNode.waiting_reason
+    && selectedNode.waiting_reason.trim() !== (taskSummary.blocked_reason ?? "").trim(),
+  );
+
   return (
     <section className="card detail-panel">
       <div className="row row-between mb-sm">
         <div className="min-w-0">
           <h2 className="mono panel-heading truncate">{selectedNode.node_id}</h2>
           <div className="muted">
-            {selectedNode.role}
+            {roleDisplayLabel(selectedNode.role)}
             {selectedNode.merge_candidates ? "（宿主汇聚）" : ""}
-            {selectedNode.waiting_reason ? ` · ${selectedNode.waiting_reason}` : ""}
+            {showNodeWaitingReason ? ` · ${selectedNode.waiting_reason}` : ""}
           </div>
         </div>
         <div className="row row-tight">
@@ -642,9 +663,31 @@ export default function NodeDetailPanel({
         ) : (
           <div className="muted">无上游绑定产物</div>
         )}
+        {taskSummary.failure_diagnosis && (selectedNode.status === "BLOCKED" || selectedNode.status === "FAILED") && (
+          <div className="error-banner mt-sm mb-0">
+            <div className="row row-between mb-2xs">
+              <strong>分层故障归因</strong>
+              <span className="pill">{taskSummary.failure_diagnosis.label}</span>
+            </div>
+            <div>{taskSummary.failure_diagnosis.reason}</div>
+            <div className="muted mt-2xs">排查建议：{taskSummary.failure_diagnosis.hint}</div>
+          </div>
+        )}
         {revision && (
           <div className="error-banner mt-sm mb-0">
             <div><strong>退回续作上下文（{revision.source}）：</strong>{revision.reason}</div>
+            {revision.defects && revision.defects.length > 0 && (
+              <ul className="defect-list mt-2xs">
+                {revision.defects.map((d, idx) => (
+                  <li key={d.id || idx}>
+                    <span className="pill" style={{ fontSize: 10.5, marginRight: 6 }}>{d.severity}</span>
+                    {d.file && <span className="mono" style={{ marginRight: 6 }}>{d.file}</span>}
+                    <span>{d.summary}</span>
+                    {d.fix_hint && <span className="muted"> · 建议：{d.fix_hint}</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
             {revision.missing_evidence.length > 0 && (
               <div className="muted mt-2xs">
                 需补证据：{revision.missing_evidence.join("；")}
@@ -653,6 +696,11 @@ export default function NodeDetailPanel({
             {revision.rerun_nodes.length > 0 && (
               <div className="muted mono mt-2xs">
                 需重跑节点：{revision.rerun_nodes.join(", ")}
+              </div>
+            )}
+            {revision.preserved_nodes && revision.preserved_nodes.length > 0 && (
+              <div className="muted mono mt-2xs">
+                局部复用完好分支：{revision.preserved_nodes.join(", ")}
               </div>
             )}
           </div>
@@ -672,7 +720,7 @@ export default function NodeDetailPanel({
                     : ""}
                 </span>
                 <span className="muted mono tabular-nums">
-                  {att.outcome || "执行中"} · {att.elapsed_seconds.toFixed(1)}s
+                  {outcomeLabel(att.outcome)} · <ElapsedTime sample={att} running={att.finished_at === null && att.outcome === null} compact />
                 </span>
               </div>
             </div>

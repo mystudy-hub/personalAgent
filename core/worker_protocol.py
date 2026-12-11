@@ -30,11 +30,33 @@ class CodingResult(RoleResult):
     evidence: TestEvidence | None = None
 
 
+class ReviewDefect(RoleResult):
+    id: str = Field(min_length=1, max_length=64)
+    severity: Literal["blocker", "major", "minor"] = "major"
+    file: str | None = Field(default=None, max_length=260)
+    summary: str = Field(min_length=1, max_length=400)
+    fix_hint: str | None = Field(default=None, max_length=400)
+
+
 class ReviewResult(RoleResult):
     kind: Literal["review"] = "review"
     candidate_id: str
     verdict: Literal["pass", "revise"]
     reason: str = Field(min_length=1, max_length=1000)
+    defects: list[ReviewDefect] = Field(default_factory=list, max_length=20)
+
+
+def defect_signature(defect: dict | ReviewDefect) -> str:
+    """Stable normalized key for tracking whether a review defect persists across rounds."""
+    if isinstance(defect, ReviewDefect):
+        file_part = (defect.file or "").strip().lower()
+        summary_part = " ".join(defect.summary.strip().lower().split())[:120]
+        id_part = defect.id.strip().lower()
+    else:
+        file_part = str(defect.get("file") or "").strip().lower()
+        summary_part = " ".join(str(defect.get("summary") or "").strip().lower().split())[:120]
+        id_part = str(defect.get("id") or "").strip().lower()
+    return f"{file_part}|{id_part or summary_part}|{summary_part}"
 
 
 RESULT_TYPES = {"research": ResearchResult, "coding": CodingResult, "review": ReviewResult}

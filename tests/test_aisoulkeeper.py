@@ -19,6 +19,7 @@ class AISoulKeeperRouteTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch("core.api.os.environ", dict(os.environ) | {
             "PA_SESSION_TOKEN": "local-fixture", "PA_PORT": "8000",
             "PA_DB_PATH": str(Path(directory) / "fixture.sqlite3"),
+            "PA_WIN_TRUSTED_DIRECT": "0",
         }):
             with patch("core.aisoulkeeper.AISoulKeeper.from_environment", return_value=None):
                 with TestClient(create_app(), base_url="http://127.0.0.1:8000") as client:

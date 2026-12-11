@@ -221,6 +221,7 @@ class WindowsCliCatalogApiTests(unittest.IsolatedAsyncioTestCase):
 
         with TemporaryDirectory() as temp, patch.object(os, "environ", os.environ | {
             "PA_SESSION_TOKEN": "fixture", "PA_PORT": "18209", "PA_DB_PATH": str(Path(temp) / "db.sqlite3"),
+            "PA_WIN_TRUSTED_DIRECT": "0",
         }), patch("core.windows_cli_catalog.windows_cli_catalog", side_effect=fake_catalog):
             app = create_app()
             hdr = {"Authorization": "Bearer fixture", "Host": "127.0.0.1:18209"}

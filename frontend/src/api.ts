@@ -1,3 +1,5 @@
+import { rememberElapsedSamples } from "./elapsed";
+
 export interface Project {
   id: string;
   name: string;
@@ -23,6 +25,7 @@ export interface ProjectStructure {
   file_count: number;
   truncated: boolean;
   extensions: Record<string, number>;
+  directories?: string[];
   files: string[];
 }
 
@@ -82,6 +85,88 @@ export interface PreflightReport {
   } | null;
 }
 
+export interface TaskAnalysisStep {
+  id: string;
+  role: "Research" | "Coding" | "Review" | "Approval" | string;
+  label: string;
+  engine: string | null;
+  engine_label: string;
+  scope: string[];
+  description: string;
+}
+
+export interface TaskContract {
+  objective: string;
+  allowed_scope: string[];
+  forbidden: string[];
+  verification_command: string;
+  require_failing_baseline: boolean;
+  max_review_rounds: number;
+  delivery_policy: string;
+}
+
+export interface ReviewDefect {
+  id: string;
+  severity: "blocker" | "major" | "minor";
+  file?: string | null;
+  summary: string;
+  fix_hint?: string | null;
+}
+
+export interface FailureDiagnosis {
+  layer: "harness" | "model" | "loop" | "graph";
+  label: string;
+  hint: string;
+  reason: string;
+}
+
+export interface EngineFailureRecord {
+  sequence: number;
+  node_id?: string | null;
+  engine?: string | null;
+  phase?: string | null;
+  error_type?: string | null;
+  error_summary?: string | null;
+  layer: "harness" | "model" | "loop" | "graph";
+  layer_label: string;
+  hint: string;
+  created_at?: string;
+}
+
+export interface TaskAnalysisResult {
+  analysis_source: "model" | "heuristic";
+  model_fallback_reason: string | null;
+  suggested_title: string;
+  task_kind: "bugfix" | "feature" | "refactor" | "parallel_change" | "research";
+  task_kind_label: string;
+  preset: "standard" | "research_standard" | "parallel" | "research_only";
+  ui_preset: "standard" | "parallel" | "research_only";
+  preset_label: string;
+  include_research: boolean;
+  target_files: string[];
+  parallel_groups: string[][];
+  require_failing_baseline: boolean;
+  recommended_coding_engine: string | null;
+  recommended_coding_label: string | null;
+  recommended_coding_runtime: string | null;
+  recommended_review_engine: string | null;
+  recommended_review_label: string | null;
+  recommended_review_runtime: string | null;
+  windows_trusted_direct: boolean;
+  summary: string;
+  reasons: string[];
+  steps: TaskAnalysisStep[];
+  contract?: TaskContract;
+  config_suggestions: {
+    needs_config: boolean;
+    base_ref: string;
+    test_command: string[];
+    regression_runtime: "wsl" | "windows";
+  };
+  recalled_memories: MemoryRecord[];
+  guard_hints: GuardHint[];
+}
+
 export interface CustomPlan {
   project_id: string;
   template: "multi_step";
@@ -136,9 +221,13 @@ export interface NodeHandoffArtifact {
 export interface NodeRevisionContext {
   source: string;
   reason: string;
+  defects?: ReviewDefect[];
   missing_evidence: string[];
   previous_attempt_id?: string | null;
   rerun_nodes: string[];
+  preserved_nodes?: string[];
+  previous_diff_excerpt?: string;
+  previous_test_excerpt?: string;
 }
 
 export interface NodeHandoff {
@@ -403,6 +492,8 @@ export interface TaskSummary {
   elapsed_seconds?: number | null;
   current_stage?: string;
   waiting_reason?: string | null;
+  failure_diagnosis?: FailureDiagnosis | null;
+  recent_engine_failures?: EngineFailureRecord[];
 }
 
 export interface TaskRecord {
@@ -490,11 +581,11 @@ export interface MemoryRecord {
 }
 
 export class ApiClient {
-  constructor(private token: string) {}
+  constructor(private token = "") {}
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.token}`,
+      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
       ...(init.headers as Record<string, string> | undefined),
     };
     if (init.body !== undefined && !headers["Content-Type"]) {
@@ -514,11 +605,12 @@ export class ApiClient {
             : `HTTP ${resp.status}`;
       throw new Error(msg);
     }
+    rememberElapsedSamples(data);
     return data as T;
   }
 
   health() {
-    return this.request<{ status: string }>("/health");
+    return this.request<{ status: string; auth_required?: boolean }>("/health");
   }
 
   getCapabilities() {
@@ -561,8 +653,11 @@ export class ApiClient {
     );
   }
 
-  getWindowsCliModels(engine: "codex" | "claude_code" | "agy") {
-    return this.request<{ status: string; models: string[] }>(`/system/windows-cli/${engine}/models`);
+  getWindowsCliModels(engine: "codex" | "claude_code" | "agy", signal?: AbortSignal) {
+    return this.request<{ status: string; models: string[] }>(
+      `/system/windows-cli/${engine}/models`,
+      { signal },
+    );
   }
 
   getChatModel(signal?: AbortSignal) {
@@ -654,6 +749,18 @@ export class ApiClient {
     });
   }
 
+  analyzeTask(body: {
+    project_id: string;
+    goal: string;
+    title?: string | null;
+    use_model?: boolean;
+  }) {
+    return this.request<TaskAnalysisResult>("/plans/analyze", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
   generatePlan(body: {
     project_id: string;
     title: string;
@@ -661,7 +768,7 @@ export class ApiClient {
     target_files?: string[] | null;
     require_failing_baseline?: boolean;
     use_model?: boolean;
-    preset?: "standard" | "parallel" | "research_standard";
+    preset?: "standard" | "parallel" | "research_standard" | "research_only";
     parallel_groups?: string[][] | null;
     coding_engine?: string | null;
     coding_engine_mode?: "auto" | "prefer" | "lock" | null;
@@ -721,6 +828,20 @@ export class ApiClient {
 
   controlTask(taskId: string, action: "pause" | "resume" | "cancel") {
     return this.request<TaskRecord>(`/tasks/${taskId}/${action}`, { method: "POST" });
+  }
+
+  deleteTask(taskId: string) {
+    return this.request<{ deleted: boolean; id: string }>(`/tasks/${taskId}`, { method: "DELETE" });
+  }
+
+  pruneTasks(body: {
+    project_id?: string | null;
+    statuses?: Array<"SUCCEEDED" | "FAILED" | "CANCELLED" | "BLOCKED">;
+  } = {}) {
+    return this.request<{ deleted_ids: string[]; deleted_count: number }>("/tasks/prune", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
 
   getEvents(taskId: string, after = 0) {
@@ -821,7 +942,7 @@ export class ApiClient {
           onStatus("connecting");
           const resp = await fetch(`${path}?after=${cursor}`, {
             headers: {
-              Authorization: `Bearer ${this.token}`,
+              ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
               "Last-Event-ID": String(cursor),
             },
             signal: controller.signal,

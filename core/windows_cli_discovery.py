@@ -54,6 +54,8 @@ def host_trusted_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if overrides:
         env.update(overrides)
+    env["TRELLIS_HOOKS"] = "0"
+    env["TRELLIS_DISABLE_HOOKS"] = "1"
     return env
 
 

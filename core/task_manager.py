@@ -15,15 +15,18 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from core.db_migrations import migrate_database
+from core.execution_diagnostics import classify_failure_layer, redact_diagnostic
 from core.delivery_service import DEFAULT_DELIVERY_LEASE_SECONDS, deliver_next_approval
 from core.execution_options import REGRESSION_RUNTIMES, RUNTIMES, infer_cli_family, infer_runtime, normalize_target_id
+from core.project_inspector import path_matches_scope
 
-from core.worker_protocol import CodingResult, RESULT_TYPES, evidence_problem
+from core.worker_protocol import CodingResult, RESULT_TYPES, defect_signature, evidence_problem
 from core.git_delivery import DeliveryConflict, check_delivery_digest, create_delivery_ref, delivery_diff, delivery_paths, read_delivery_ref
 from core.git_candidate import import_reviewed_candidate
 
 
 TERMINAL = {"SUCCEEDED", "CANCELLED", "FAILED"}
+DELETABLE_STATUSES = frozenset({"SUCCEEDED", "CANCELLED", "FAILED", "BLOCKED"})
 ACTIVE = {"RUNNING", "PLANNING", "REVIEWING"}
 SIMULATED_STEPS = 2
 
@@ -142,7 +145,7 @@ class TaskManager:
                 raise KeyError("No delivery approval for this task")
             return dict(row) | {"evidence": json.loads(row["evidence"])}
 
-    def decide_approval(self, task_id, approval_id, decision, comment):
+    def decide_approval(self, task_id, approval_id, decision, comment, *, rerun_nodes: list[str] | None = None):
         if decision not in {"approve", "reject", "return"}:
             raise ValueError("Invalid approval decision")
         if decision == "return" and not comment.strip():
@@ -160,6 +163,8 @@ class TaskManager:
                 raise Conflict("Approval is no longer pending")
             now = self.clock()
             changes = {}
+            actual_rerun_nodes: list[str] | None = None
+            preserved_nodes: list[str] = []
             if row["expires_at"] <= now:
                 decision = "expired"
                 changes.update(status="BLOCKED", blocked_reason="Delivery approval expired")
@@ -174,22 +179,22 @@ class TaskManager:
                 retry_checkpoint = (source["checkpoint"] if source else
                                     max(0, task["checkpoint"] - 1) if exhausted else
                                     self._coding_checkpoint_for_review(task))
-                rerun_nodes = None
                 if not exhausted:
                     retry_checkpoint = self._candidate_retry_checkpoint(task, retry_checkpoint)
-                    task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
+                    task, actual_rerun_nodes, preserved_nodes = self._reset_parallel_for_retry(
+                        db, task, retry_checkpoint, target_nodes=rerun_nodes,
+                    )
                 changes.update(status="BLOCKED" if exhausted else "READY", checkpoint=retry_checkpoint,
                                review_round=rounds, blocked_reason="Review limit reached" if exhausted else None)
             else:
-                rerun_nodes = None
                 changes["status"] = "RUNNING" if decision == "approve" else "CANCELLED"
-            if row["expires_at"] <= now:
-                rerun_nodes = None
             db.execute("""UPDATE delivery_approvals SET decision=?, decided_at=?, decided_by=?,
                           comment=? WHERE id=?""", (decision, now, "local_operator", comment, approval_id))
             detail = {"approval_id": approval_id, "decision": decision}
-            if rerun_nodes:
-                detail["rerun_nodes"] = rerun_nodes
+            if actual_rerun_nodes:
+                detail["rerun_nodes"] = actual_rerun_nodes
+            if preserved_nodes:
+                detail["preserved_nodes"] = preserved_nodes
             return self._transition(db, task, "delivery_decision", detail=detail, **changes)
 
     @staticmethod
@@ -670,6 +675,49 @@ class TaskManager:
                 )
             return enriched
 
+    def _delete_task_rows(self, db, task_id: str) -> None:
+        # Preserve memories extracted from this task by detaching task_id.
+        db.execute("UPDATE memories SET task_id=NULL WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM attempt_executions WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM task_nodes WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM delivery_approvals WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM artifacts WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM attempts WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM events WHERE task_id=?", (task_id,))
+        db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        db.events_written = True
+
+    def delete_task(self, task_id: str) -> dict:
+        with self.connection(write=True) as db:
+            task = self._load(db, task_id)
+            if task["status"] not in DELETABLE_STATUSES:
+                raise Conflict(
+                    f"Cannot delete task in status {task['status']}; cancel or wait for completion first"
+                )
+            self._delete_task_rows(db, task_id)
+            return {"deleted": True, "id": task_id}
+
+    def prune_tasks(
+        self,
+        *,
+        statuses: tuple[str, ...] = ("FAILED", "CANCELLED", "BLOCKED"),
+        project_id: str | None = None,
+    ) -> dict:
+        target_statuses = tuple(dict.fromkeys(statuses))
+        if not target_statuses or any(s not in DELETABLE_STATUSES for s in target_statuses):
+            raise ValueError(f"statuses must be a non-empty subset of {sorted(DELETABLE_STATUSES)}")
+        with self.connection(write=True) as db:
+            placeholders = ",".join("?" for _ in target_statuses)
+            params: list[object] = list(target_statuses)
+            sql = f"SELECT id FROM tasks WHERE status IN ({placeholders})"
+            if project_id:
+                sql += " AND project_id=?"
+                params.append(project_id)
+            ids = [row["id"] for row in db.execute(sql, params).fetchall()]
+            for tid in ids:
+                self._delete_task_rows(db, tid)
+            return {"deleted_ids": ids, "deleted_count": len(ids)}
+
     def control(self, task_id: str, action: str) -> dict:
         with self.connection(write=True) as db:
             task = self._load(db, task_id)
@@ -802,22 +850,60 @@ class TaskManager:
         return checkpoint
 
     @staticmethod
-    def _reset_parallel_for_retry(db, task, retry_checkpoint):
+    def _reset_parallel_for_retry(
+        db,
+        task,
+        retry_checkpoint,
+        *,
+        affected_files: list[str] | None = None,
+        target_nodes: list[str] | None = None,
+    ) -> tuple[dict, list[str] | None, list[str]]:
         nodes = (task.get("plan") or {}).get("nodes", [])
         merge_idx = next((idx for idx, node in enumerate(nodes) if node.get("merge_candidates")), None)
         if merge_idx is None:
-            return task, None
+            return task, None, []
         merge_node = nodes[merge_idx]
-        sources = set(merge_node.get("depends_on") or [])
-        if retry_checkpoint > merge_idx and nodes[retry_checkpoint]["id"] not in sources:
-            return task, None
+        sources = list(merge_node.get("depends_on") or [])
+        source_set = set(sources)
+        if retry_checkpoint > merge_idx and nodes[retry_checkpoint]["id"] not in source_set:
+            return task, None, []
+
+        # Selective branch invalidation: only reset branches owning affected files or explicitly requested nodes.
+        selected_sources: list[str] = []
+        if target_nodes:
+            requested = set(target_nodes)
+            selected_sources = [nid for nid in sources if nid in requested]
+        elif affected_files:
+            cleaned_files = [
+                f.strip().replace("\\", "/").removeprefix("./")
+                for f in affected_files
+                if isinstance(f, str) and f.strip()
+            ]
+            nodes_by_id = {node["id"]: node for node in nodes}
+            for nid in sources:
+                node_scopes = list(nodes_by_id.get(nid, {}).get("target_files") or [])
+                matched = False
+                for raw_file in cleaned_files:
+                    for scope in node_scopes:
+                        if path_matches_scope(raw_file, scope) or (
+                            raw_file.endswith("/") and scope.startswith(raw_file)
+                        ):
+                            matched = True
+                            break
+                    if matched:
+                        break
+                if matched:
+                    selected_sources.append(nid)
+
+        selected_set = set(selected_sources) if selected_sources else source_set
+        preserved_ids = [nid for nid in sources if nid not in selected_set]
         rerun_ids = [
             node["id"]
             for node in nodes
-            if node["id"] in sources or node.get("merge_candidates") or (node.get("role") or "").lower() == "review"
+            if node["id"] in selected_set or node.get("merge_candidates") or (node.get("role") or "").lower() == "review"
         ]
         if not rerun_ids:
-            return task, None
+            return task, None, []
         db.execute("UPDATE tasks SET parallel_nodes=1 WHERE id=?", (task["id"],))
         for nid in rerun_ids:
             db.execute(
@@ -826,7 +912,52 @@ class TaskManager:
                    WHERE task_id=? AND node_id=?""",
                 (task["id"], nid),
             )
-        return task | {"parallel_nodes": 1}, rerun_ids
+        return task | {"parallel_nodes": 1}, rerun_ids, preserved_ids
+
+    @staticmethod
+    def _check_review_convergence(db, task_id: str, review_node_id: str, output) -> dict | None:
+        """Compare consecutive revise reviews with structured defects to detect non-convergence."""
+        curr_defects = [d.model_dump() for d in getattr(output, "defects", ()) or ()]
+        if not curr_defects:
+            return None
+        prev_row = db.execute(
+            """SELECT payload FROM artifacts WHERE task_id=? AND node_id=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (task_id, review_node_id),
+        ).fetchone()
+        if prev_row is None:
+            return {
+                "stalled": False,
+                "previous_count": 0,
+                "current_count": len(curr_defects),
+                "repeated_count": 0,
+            }
+        prev_payload = json.loads(prev_row["payload"])
+        if prev_payload.get("verdict") != "revise":
+            return {
+                "stalled": False,
+                "previous_count": 0,
+                "current_count": len(curr_defects),
+                "repeated_count": 0,
+            }
+        prev_defects = prev_payload.get("defects") or []
+        if not prev_defects:
+            return {
+                "stalled": False,
+                "previous_count": 0,
+                "current_count": len(curr_defects),
+                "repeated_count": 0,
+            }
+        prev_sigs = {defect_signature(d) for d in prev_defects if isinstance(d, dict)}
+        curr_sigs = {defect_signature(d) for d in curr_defects}
+        repeated = sorted(prev_sigs & curr_sigs)
+        stalled = bool(repeated) and len(curr_defects) >= len(prev_defects)
+        return {
+            "stalled": stalled,
+            "previous_count": len(prev_defects),
+            "current_count": len(curr_defects),
+            "repeated_count": len(repeated),
+        }
 
     def role_input(self, attempt: Attempt) -> dict | None:
         with self.connection() as db:
@@ -1004,6 +1135,7 @@ class TaskManager:
                     missing_evidence.append(str(v["message"])[:200])
 
         rerun_nodes: list[str] = []
+        preserved_nodes: list[str] = []
         latest_kind = None
         if rerun_row is not None:
             latest_kind = rerun_row["kind"]
@@ -1011,6 +1143,26 @@ class TaskManager:
             for nid in r_payload.get("rerun_nodes") or []:
                 if isinstance(nid, str) and nid not in rerun_nodes:
                     rerun_nodes.append(nid)
+            for nid in r_payload.get("preserved_nodes") or []:
+                if isinstance(nid, str) and nid not in preserved_nodes:
+                    preserved_nodes.append(nid)
+
+        def _decode_log_tail(raw_log) -> str:
+            if not raw_log:
+                return ""
+            if isinstance(raw_log, str):
+                return raw_log[-800:]
+            if isinstance(raw_log, dict) and raw_log.get("encoding") == "base64" and isinstance(raw_log.get("data"), str):
+                try:
+                    return base64.b64decode(raw_log["data"]).decode("utf-8", errors="replace")[-800:]
+                except Exception:
+                    return ""
+            return ""
+
+        defects: list[dict] = []
+        previous_diff_excerpt = ""
+        previous_test_excerpt = ""
+        candidate_attempt_id: str | None = None
 
         prefer_human = ret_row is not None and (latest_kind == "delivery_decision" or rev_row is None)
         if prefer_human:
@@ -1018,23 +1170,65 @@ class TaskManager:
             reason = (ret_row["comment"] or "").strip()
             source = "human_return"
             prev_attempt = ev.get("review_attempt") or ev.get("coding_attempt")
+            candidate_attempt_id = ev.get("coding_attempt")
             missing_evidence = []
+            previous_diff_excerpt = str(ev.get("diff") or "")[:1500]
+            if ev.get("candidate_exit") not in (None, 0):
+                tail = _decode_log_tail(ev.get("candidate_log"))
+                previous_test_excerpt = (
+                    f"baseline_exit={ev.get('baseline_exit')}, candidate_exit={ev.get('candidate_exit')}"
+                    + (f"\n{tail}" if tail else "")
+                )
         elif rev_row is not None:
             rev_payload = json.loads(rev_row["payload"])
             source = "guard_blocked" if guard_row is not None else "review_revise"
             reason = str(rev_payload.get("reason") or "")
             prev_attempt = rev_row["attempt_id"]
+            candidate_attempt_id = rev_payload.get("candidate_id")
+            raw_defects = rev_payload.get("defects") or []
+            if isinstance(raw_defects, list):
+                defects = [d for d in raw_defects if isinstance(d, dict)][:10]
         else:
             source = "guard_blocked"
             reason = "; ".join(missing_evidence)
             prev_attempt = None
 
+        if not previous_diff_excerpt:
+            cand_row = None
+            if candidate_attempt_id:
+                cand_row = db.execute(
+                    "SELECT payload FROM artifacts WHERE task_id=? AND attempt_id=? LIMIT 1",
+                    (task_id, candidate_attempt_id),
+                ).fetchone()
+            if cand_row is None:
+                cand_row = db.execute(
+                    """SELECT payload FROM artifacts WHERE task_id=?
+                       AND json_extract(payload, '$.kind') IN ('tested_git_candidate', 'git_candidate', 'candidate')
+                       ORDER BY rowid DESC LIMIT 1""",
+                    (task_id,),
+                ).fetchone()
+            if cand_row is not None:
+                c_payload = json.loads(cand_row["payload"])
+                previous_diff_excerpt = str(c_payload.get("diff") or c_payload.get("change") or "")[:1500]
+                if not previous_test_excerpt and c_payload.get("candidate_exit") not in (None, 0):
+                    tail = _decode_log_tail(c_payload.get("candidate_log"))
+                    previous_test_excerpt = (
+                        f"command={c_payload.get('command') or ''}, "
+                        f"baseline_exit={c_payload.get('baseline_exit')}, "
+                        f"candidate_exit={c_payload.get('candidate_exit')}"
+                        + (f"\n{tail}" if tail else "")
+                    )
+
         return {
             "source": source,
             "reason": reason[:500] if reason else "",
+            "defects": defects,
             "missing_evidence": missing_evidence[:8],
             "previous_attempt_id": prev_attempt,
             "rerun_nodes": rerun_nodes,
+            "preserved_nodes": preserved_nodes,
+            "previous_diff_excerpt": previous_diff_excerpt,
+            "previous_test_excerpt": previous_test_excerpt[:900],
         }
 
     def record_attempt_execution(
@@ -1306,6 +1500,48 @@ class TaskManager:
                 elif last_finished is not None:
                     elapsed_seconds = max(0.0, round(last_finished - first_started, 1))
             stage, waiting_reason = self._derive_task_stage_and_wait(task, raw_node_rows)
+            recent_engine_failures: list[dict] = []
+            for ef_row in db.execute(
+                """SELECT sequence, payload, created_at FROM events
+                   WHERE task_id=? AND kind='engine.failed'
+                   ORDER BY sequence DESC LIMIT 3""",
+                (task_id,),
+            ):
+                ef = json.loads(ef_row["payload"])
+                fl = ef.get("failure_layer") or classify_failure_layer(
+                    phase=ef.get("phase"),
+                    error_type=ef.get("error_type"),
+                    message=ef.get("error_summary"),
+                )
+                recent_engine_failures.append({
+                    "sequence": ef_row["sequence"],
+                    "node_id": ef.get("node_id"),
+                    "engine": ef.get("engine"),
+                    "phase": ef.get("phase"),
+                    "error_type": ef.get("error_type"),
+                    "error_summary": ef.get("error_summary"),
+                    "layer": fl["layer"],
+                    "layer_label": fl["label"],
+                    "hint": fl["hint"],
+                    "created_at": ef_row["created_at"],
+                })
+            failure_diagnosis: dict | None = None
+            if task["blocked_reason"]:
+                fl = classify_failure_layer(message=task["blocked_reason"])
+                failure_diagnosis = {
+                    "layer": fl["layer"],
+                    "label": fl["label"],
+                    "hint": fl["hint"],
+                    "reason": task["blocked_reason"],
+                }
+            elif recent_engine_failures and task["status"] in ("FAILED", "BLOCKED"):
+                top = recent_engine_failures[0]
+                failure_diagnosis = {
+                    "layer": top["layer"],
+                    "label": top["layer_label"],
+                    "hint": top["hint"],
+                    "reason": top["error_summary"] or "",
+                }
             return {
                 key: task[key]
                 for key in ("id", "status", "checkpoint", "review_round", "blocked_reason", "model_calls")
@@ -1320,6 +1556,8 @@ class TaskManager:
                 "elapsed_seconds": elapsed_seconds,
                 "current_stage": stage,
                 "waiting_reason": waiting_reason,
+                "failure_diagnosis": failure_diagnosis,
+                "recent_engine_failures": recent_engine_failures,
             }
 
     def _close_attempt(self, db, task, attempt_id, outcome, now, *, checkpoint=None, detail_extra=None, **overrides):
@@ -1589,6 +1827,29 @@ class TaskManager:
                         node_id=attempt.node_id)
             return True
 
+    def record_engine_failure(self, attempt: Attempt, *, engine: str, phase: str,
+                              error: Exception, elapsed_seconds: float) -> bool:
+        """Append each failed engine before fallback, fenced by the live attempt lease."""
+        with self.connection(write=True) as db:
+            task = self._live_task(db, attempt, self.clock())
+            if not task:
+                return False
+            summary = redact_diagnostic(str(error))
+            failure_layer = classify_failure_layer(
+                phase=phase,
+                error_type=type(error).__name__,
+                message=summary,
+            )
+            self._event(
+                db, task, "engine.failed", attempt_id=attempt.id, node_id=attempt.node_id,
+                engine=engine, phase=phase, error_type=type(error).__name__,
+                elapsed_seconds=round(max(0, elapsed_seconds), 3),
+                error_summary=summary,
+                diagnostics=redact_diagnostic(getattr(error, "diagnostics", "")),
+                failure_layer=failure_layer,
+            )
+            return True
+
     def pin_coding_baseline(self, attempt, base_ref, base):
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
@@ -1802,21 +2063,48 @@ class TaskManager:
                                 output = output.model_copy(update={"verdict": "revise", "reason": guard_reason})
                 if missing_paths_target is None:
                     review_node_id = self._node_id(task) or "review"
+                    convergence = (
+                        self._check_review_convergence(db, task["id"], review_node_id, output)
+                        if output.verdict == "revise"
+                        else None
+                    )
                     db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
                                (attempt.id, task["id"], review_node_id, output.model_dump_json()))
                     if output.verdict == "revise":
                         rounds = task["review_round"] + 1
-                        exhausted = rounds >= self.review_limit
+                        stalled = bool(convergence and convergence.get("stalled"))
+                        exhausted = rounds >= self.review_limit or stalled
                         retry_checkpoint = task["checkpoint"] if exhausted else self._candidate_retry_checkpoint(
                             task, self._candidate_position(task, artifact))
                         rerun_nodes = None
+                        preserved_nodes: list[str] = []
                         if not exhausted:
-                            task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
+                            affected_files = [d.file for d in output.defects if d.file]
+                            task, rerun_nodes, preserved_nodes = self._reset_parallel_for_retry(
+                                db, task, retry_checkpoint, affected_files=affected_files or None,
+                            )
+                        blocked_msg = None
+                        if exhausted:
+                            if stalled:
+                                blocked_msg = (
+                                    f"Review defects did not converge (round {rounds}: "
+                                    f"{convergence['previous_count']} -> {convergence['current_count']} unresolved): "
+                                    f"{output.reason}"
+                                )[:500]
+                            else:
+                                blocked_msg = output.reason
+                        detail_extra: dict = {}
+                        if rerun_nodes:
+                            detail_extra["rerun_nodes"] = rerun_nodes
+                        if preserved_nodes:
+                            detail_extra["preserved_nodes"] = preserved_nodes
+                        if convergence:
+                            detail_extra["defect_trend"] = convergence
                         self._close_attempt(db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint,
                                             review_round=rounds,
                                             status="BLOCKED" if exhausted else "READY",
-                                            blocked_reason=output.reason if exhausted else None,
-                                            detail_extra={"rerun_nodes": rerun_nodes} if rerun_nodes else None)
+                                            blocked_reason=blocked_msg,
+                                            detail_extra=detail_extra or None)
                         return None
                     approval_id = uuid4().hex
                     evidence_doc = {
@@ -1875,23 +2163,50 @@ class TaskManager:
             problem = evidence_problem(CodingResult.model_validate(candidate["payload"]))
             if problem and output.verdict == "pass":
                 output = output.model_copy(update={"verdict": "revise", "reason": problem})
+        convergence = (
+            self._check_review_convergence(db, task["id"], node_id, output)
+            if role == "review" and output.verdict == "revise"
+            else None
+        )
         db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?)",
                    (attempt.id, task["id"], node_id, output.model_dump_json()))
         if role == "review" and output.verdict == "revise":
             rounds = task["review_round"] + 1
-            blocked = rounds >= self.review_limit
+            stalled = bool(convergence and convergence.get("stalled"))
+            blocked = rounds >= self.review_limit or stalled
             paused = not blocked and task["pending_action"] == "pause"
             retry_checkpoint = task["checkpoint"] if blocked else self._candidate_retry_checkpoint(
                 task, self._candidate_position(task, candidate))
             rerun_nodes = None
+            preserved_nodes: list[str] = []
             if not blocked:
-                task, rerun_nodes = self._reset_parallel_for_retry(db, task, retry_checkpoint)
+                affected_files = [d.file for d in output.defects if d.file]
+                task, rerun_nodes, preserved_nodes = self._reset_parallel_for_retry(
+                    db, task, retry_checkpoint, affected_files=affected_files or None,
+                )
+            blocked_msg = None
+            if blocked:
+                if stalled:
+                    blocked_msg = (
+                        f"Review defects did not converge (round {rounds}: "
+                        f"{convergence['previous_count']} -> {convergence['current_count']} unresolved): "
+                        f"{output.reason}"
+                    )[:500]
+                else:
+                    blocked_msg = output.reason
+            detail_extra: dict = {}
+            if rerun_nodes:
+                detail_extra["rerun_nodes"] = rerun_nodes
+            if preserved_nodes:
+                detail_extra["preserved_nodes"] = preserved_nodes
+            if convergence:
+                detail_extra["defect_trend"] = convergence
             self._close_attempt(
                 db, task, attempt.id, "returned", now, checkpoint=retry_checkpoint, review_round=rounds,
                 status="BLOCKED" if blocked else "PAUSED" if paused else "READY",
                 resume_status="READY" if paused else None,
-                blocked_reason=output.reason if blocked else None,
-                detail_extra={"rerun_nodes": rerun_nodes} if rerun_nodes else None,
+                blocked_reason=blocked_msg,
+                detail_extra=detail_extra or None,
             )
         else:
             self._close_attempt(db, task, attempt.id, "completed", now, checkpoint=task["checkpoint"] + 1)

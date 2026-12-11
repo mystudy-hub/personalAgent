@@ -7,7 +7,13 @@ from typing import Annotated, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.execution_options import normalize_target_id
-from core.project_inspector import validate_repo_relative_path
+from core.project_inspector import (
+    expand_target_scope,
+    is_directory_scope,
+    normalize_allowed_path,
+    path_matches_scope,
+    validate_repo_relative_path,
+)
 
 
 NODE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
@@ -86,7 +92,7 @@ class PlanNodeInput(BaseModel):
     input: str = Field(min_length=1, max_length=500)
     artifact: str = Field(min_length=1, max_length=120)
     acceptance: str = Field(min_length=1, max_length=1000)
-    target_files: list[str] = Field(default_factory=list, max_length=20)
+    target_files: list[str] = Field(default_factory=list, max_length=200)
     preferred_engine: str | None = None
     engine_mode: Literal["auto", "prefer", "lock"] | None = None
     effort: Literal["low", "medium", "high"] | None = None
@@ -131,7 +137,7 @@ class PlanNodeInput(BaseModel):
     @field_validator("target_files")
     @classmethod
     def _clean_node_paths(cls, values: list[str]) -> list[str]:
-        cleaned = [validate_repo_relative_path(item) for item in values]
+        cleaned = [normalize_allowed_path(item) for item in values]
         if len(set(cleaned)) != len(cleaned):
             raise ValueError("Duplicate paths in node target_files")
         return cleaned
@@ -142,14 +148,14 @@ class CustomPlanInput(BaseModel):
 
     project_id: str = Field(min_length=1, max_length=200)
     template: Literal["multi_step"] = "multi_step"
-    target_files: list[str] = Field(default_factory=list, max_length=20)
+    target_files: list[str] = Field(default_factory=list, max_length=200)
     require_failing_baseline: bool = False
     nodes: list[PlanNodeInput] = Field(min_length=1, max_length=12)
 
     @field_validator("target_files")
     @classmethod
     def _clean_plan_paths(cls, values: list[str]) -> list[str]:
-        cleaned = [validate_repo_relative_path(item) for item in values]
+        cleaned = [normalize_allowed_path(item) for item in values]
         if len(set(cleaned)) != len(cleaned):
             raise ValueError("Duplicate paths in target_files")
         return cleaned
@@ -264,11 +270,16 @@ def validate_and_order_plan(
 
     if allowed_paths is not None:
         allowed_set = set(allowed_paths)
-        unauthorized = [p for p in effective_targets if p not in allowed_set]
+        def _target_authorized(scope: str) -> bool:
+            if is_directory_scope(scope):
+                return any(path_matches_scope(path, scope) for path in allowed_paths)
+            return scope in allowed_set
+
+        unauthorized = [p for p in effective_targets if not _target_authorized(p)]
         if unauthorized:
             bad_nodes = [
                 nid for nid in ordered_ids
-                if any(p not in allowed_set for p in nodes_by_id[nid].target_files)
+                if any(not _target_authorized(p) for p in nodes_by_id[nid].target_files)
             ] or coding_ids
             raise _plan_error(
                 "unauthorized_target_files",
@@ -374,7 +385,18 @@ def validate_and_order_plan(
                 "Integration is performed by the host and takes no Coding options",
                 node_ids=[merge.id],
             )
+        def _scopes_overlap(a: str, b: str) -> bool:
+            al, bl = a.casefold(), b.casefold()
+            if al == bl or al == "./" or bl == "./":
+                return True
+            if al.endswith("/") and bl.startswith(al):
+                return True
+            if bl.endswith("/") and al.startswith(bl):
+                return True
+            return False
+
         seen_paths: dict[str, str] = {}
+        seen_raw_scopes: list[tuple[str, str]] = []
         for source in [nid for nid in ordered_ids if nid in sources]:
             source_node = nodes_by_id[source]
             if _ancestors(source, deps_map) & sources:
@@ -384,22 +406,38 @@ def validate_and_order_plan(
                     node_ids=[source, *sorted(_ancestors(source, deps_map) & sources)],
                     edges=[{"from": dep, "to": source} for dep in deps_map[source] if dep in sources],
                 )
-            paths = {path.casefold() for path in source_node.target_files}
-            if not paths or len(paths) != len(source_node.target_files):
+            if not source_node.target_files or len({p.casefold() for p in source_node.target_files}) != len(source_node.target_files):
                 raise _plan_error(
                     "missing_source_target_files",
                     "Each Coding source requires independent, disjoint write scopes",
                     node_ids=[source],
                 )
-            overlap_owners = {seen_paths[p] for p in paths if p in seen_paths}
-            if overlap_owners:
-                raise _plan_error(
-                    "overlapping_write_scopes",
-                    "Each Coding source requires independent, disjoint write scopes",
-                    node_ids=[source, *sorted(overlap_owners)],
-                )
-            for p in paths:
-                seen_paths[p] = source
+            if allowed_paths is not None:
+                expanded_source = expand_target_scope(source_node.target_files, allowed_paths)
+                paths = {path.casefold() for path in expanded_source}
+                overlap_owners = {seen_paths[p] for p in paths if p in seen_paths}
+                if overlap_owners:
+                    raise _plan_error(
+                        "overlapping_write_scopes",
+                        "Each Coding source requires independent, disjoint write scopes",
+                        node_ids=[source, *sorted(overlap_owners)],
+                    )
+                for p in paths:
+                    seen_paths[p] = source
+            else:
+                overlap_owners = {
+                    owner
+                    for prev_scope, owner in seen_raw_scopes
+                    if any(_scopes_overlap(cur_scope, prev_scope) for cur_scope in source_node.target_files)
+                }
+                if overlap_owners:
+                    raise _plan_error(
+                        "overlapping_write_scopes",
+                        "Each Coding source requires independent, disjoint write scopes",
+                        node_ids=[source, *sorted(overlap_owners)],
+                    )
+                for cur_scope in source_node.target_files:
+                    seen_raw_scopes.append((cur_scope, source))
 
     ordered_nodes = []
     for nid in ordered_ids:
@@ -438,7 +476,7 @@ def validate_and_order_plan(
 
 def _select_candidate_files(goal: str, allowed_paths: list[str], explicit_targets: list[str] | None) -> list[str]:
     if explicit_targets:
-        return [validate_repo_relative_path(p) for p in explicit_targets]
+        return [normalize_allowed_path(p) for p in explicit_targets]
     goal_lower = goal.lower()
     matched = [
         p for p in allowed_paths
@@ -450,6 +488,22 @@ def _select_candidate_files(goal: str, allowed_paths: list[str], explicit_target
     return (non_tests[:3] or allowed_paths[:3])
 
 
+def is_readonly_goal(goal: str) -> bool:
+    """Conservatively recognize analysis requests, without rewriting explicit custom plans."""
+    text = goal.strip().lower()
+    text = re.sub(r"^(请|帮我|please\s+)+", "", text)
+    if not re.match(r"分析|调研|研究|审查|评估|解释|梳理|了解|analy[sz]e\b|investigate\b|review\b|explain\b|assess\b", text):
+        return False
+    # Advice about a change or inspecting existing implementation is still research; an instruction to perform it is not.
+    text = re.sub(r"(?:给出|提供|提出|输出)\s*(?:修复|优化|修改|重构)(?:方案|建议|思路)", "", text)
+    text = re.sub(r"实现(?:逻辑|方式|原理|细节|机制|结构)", "", text)
+    text = re.sub(r"(?:不|不要|无需|禁止)(?:修改|改动|编码|实现|修复)(?:代码|文件)?", "", text)
+    return not re.search(
+        r"修复|修改|改动|实现|重构|优化|新增|添加|删除|部署|落地|编码|创建|更新|替换|开发|"
+        r"\b(?:fix|implement|modify|refactor|optimize|add|delete|deploy|build)\b", text,
+    )
+
+
 def generate_editable_plan(
     project_id: str,
     goal: str,
@@ -458,7 +512,7 @@ def generate_editable_plan(
     target_files: list[str] | None = None,
     require_failing_baseline: bool = False,
     model_answer: str | None = None,
-    preset: Literal["standard", "parallel", "research_standard"] = "research_standard",
+    preset: Literal["standard", "parallel", "research_standard", "research_only"] = "research_standard",
     parallel_groups: list[list[str]] | None = None,
     coding_engine: str | None = None,
     coding_engine_mode: Literal["auto", "prefer", "lock"] | None = None,
@@ -466,6 +520,21 @@ def generate_editable_plan(
     review_engine_mode: Literal["auto", "prefer", "lock"] | None = None,
 ) -> dict:
     """Generate an editable multi-step DAG plan from user goal (via model output or deterministic planner)."""
+    if preset == "research_only" or (preset != "parallel" and is_readonly_goal(goal)):
+        selected = target_files or allowed_paths[:5]
+        if not selected:
+            raise _plan_error("missing_target_files", "Research requires authorized repository files")
+        return validate_and_order_plan(project_id, CustomPlanInput(
+            project_id=project_id,
+            target_files=selected,
+            nodes=[PlanNodeInput(
+                id="research_analysis", role="Research", input=goal,
+                artifact="findings",
+                acceptance="Produce grounded analysis with source references and recommendations; do not modify files.",
+                target_files=selected,
+            )],
+        ), allowed_paths=allowed_paths)
+
     if model_answer is not None:
         text = model_answer.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         parsed = CustomPlanInput.model_validate_json(text)
@@ -487,27 +556,27 @@ def generate_editable_plan(
     if preset == "parallel":
         groups = parallel_groups or []
         cleaned_groups: list[list[str]] = []
-        allowed_set = set(allowed_paths)
-        seen_casefold: set[str] = set()
+        seen_expanded_casefold: set[str] = set()
         for group in groups:
-            cleaned = [validate_repo_relative_path(path) for path in group if str(path).strip()]
+            cleaned = [normalize_allowed_path(path) for path in group if str(path).strip()]
             unique: list[str] = []
             for path in cleaned:
                 if path not in unique:
                     unique.append(path)
             if not unique:
                 continue
-            unauthorized = [p for p in unique if p not in allowed_set]
-            if unauthorized:
-                raise _plan_error("unauthorized_target_files", f"Target files outside project allowed_paths: {unauthorized}")
-            for p in unique:
+            try:
+                expanded = expand_target_scope(unique, allowed_paths)
+            except ValueError as err:
+                raise _plan_error("unauthorized_target_files", str(err)) from err
+            for p in expanded:
                 folded = p.casefold()
-                if folded in seen_casefold:
+                if folded in seen_expanded_casefold:
                     raise _plan_error(
                         "overlapping_write_scopes",
                         f"Parallel branches share overlapping target file: {p}",
                     )
-                seen_casefold.add(folded)
+                seen_expanded_casefold.add(folded)
             cleaned_groups.append(unique)
         if len(cleaned_groups) < 2:
             raise _plan_error(

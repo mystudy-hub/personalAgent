@@ -304,6 +304,7 @@ class V13MemoryLoopTests(unittest.TestCase):
                 "PA_SESSION_TOKEN": "test-v13-token",
                 "PA_PORT": "18099",
                 "PA_DB_PATH": str(db),
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
             with temporary_environment(env_patch):
                 app = create_app()

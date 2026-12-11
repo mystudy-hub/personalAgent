@@ -436,6 +436,7 @@ class WindowsAcpExecutionAndOrchestrationTests(unittest.TestCase):
                 "PA_WIN_CODEX_CONFIG": str(codex_cfg),
                 "PA_CODING_CLI_PROJECTS": json.dumps({"win-agy": [pid], "win-codex": [pid]}),
                 "PA_REVIEW_CLI_PROJECTS": json.dumps({"win-agy": [pid], "win-codex": [pid]}),
+                "PA_WIN_TRUSTED_DIRECT": "0",
             })
 
             with (

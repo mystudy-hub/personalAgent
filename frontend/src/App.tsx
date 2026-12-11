@@ -1,6 +1,7 @@
 import { listParentDirectories } from "./fileScopes";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ApprovalPanel from "./ApprovalPanel";
+import ElapsedTime from "./ElapsedTime";
 import ChatModelSettings from "./ChatModelSettings";
 import NodeDetailPanel from "./NodeDetailPanel";
 import OrchestrationGraph, {
@@ -8,8 +9,13 @@ import OrchestrationGraph, {
   buildGraphItemsFromTask,
 } from "./OrchestrationGraph";
 import PlanComposerDrawer, { ResubmitSource } from "./PlanComposerDrawer";
-import ExecutionTargetSelect, { formatRuntimeName } from "./ExecutionTargetSelect";
-import { decisionLabel, sseStatusLabel, statusLabel } from "./uiLabels";
+import ExecutionTargetSelect, {
+  formatExecutionMode,
+  formatExecutionTarget,
+  formatRuntimeName,
+  inferRuntimeFromEngine,
+} from "./ExecutionTargetSelect";
+import { decisionLabel, formatAuthError, isWorkerConfigReason, sseStatusLabel, statusLabel } from "./uiLabels";
 import {
   ApiClient,
   ApprovalListItem,
@@ -74,14 +80,6 @@ function renderChatText(text: string): React.ReactNode {
   });
 }
 
-function formatDuration(seconds: number | null | undefined): string {
-  if (seconds === undefined || seconds === null) return "-";
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.round(seconds % 60);
-  return `${mins}m${secs}s`;
-}
-
 function dotClassForStatus(status: string): string {
   if (status === "RUNNING" || status === "PLANNING" || status === "REVIEWING") return "running";
   if (status === "WAITING_APPROVAL") return "attention";
@@ -91,6 +89,7 @@ function dotClassForStatus(status: string): string {
 }
 
 const TASK_TERMINAL_STATUSES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
+const TASK_DELETABLE_STATUSES = new Set(["SUCCEEDED", "FAILED", "CANCELLED", "BLOCKED"]);
 const TASK_PAUSABLE_STATUSES = new Set([
   "CREATED",
   "PLANNING",
@@ -149,14 +148,23 @@ export default function App() {
   const [token, setToken] = useState<string>(() => sessionStorage.getItem("pa_token") || "");
   const [tokenInput, setTokenInput] = useState<string>(token);
   const [connected, setConnected] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [checkingConnection, setCheckingConnection] = useState(true);
   const [authError, setAuthError] = useState("");
   const [tab, setTab] = useState<TabKey>("chat");
   const [bannerError, setBannerError] = useState("");
   const [bannerOk, setBannerOk] = useState("");
 
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const capabilitiesRef = useRef<SystemCapabilities | null>(null);
+  capabilitiesRef.current = capabilities;
   const [windowsCli, setWindowsCli] = useState<"codex" | "claude_code" | "agy">("codex");
-  const [windowsModels, setWindowsModels] = useState<{ status: string; models: string[] } | null>(null);
+  const [windowsModelsByCli, setWindowsModelsByCli] = useState<
+    Record<string, { status: string; models: string[] }>
+  >({});
+  const windowsCliAbortRef = useRef<AbortController | null>(null);
+  const verifiedTokenRef = useRef<string | null>(null);
+  const windowsModels = windowsModelsByCli[windowsCli] ?? null;
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const projectScope = useRef({ id: "" });
@@ -185,6 +193,7 @@ export default function App() {
   const [chatModelOverride, setChatModelOverride] = useState("");
   const [chatModels, setChatModels] = useState<string[]>([]);
   const [chatModelsLoading, setChatModelsLoading] = useState(false);
+  const [chatModelsNotice, setChatModelsNotice] = useState("");
   const [chatInput, setChatInput] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState<Record<string, unknown> | null>(null);
@@ -243,6 +252,10 @@ export default function App() {
   const [taskApprovalError, setTaskApprovalError] = useState("");
   const [taskControlBusy, setTaskControlBusy] = useState<"pause" | "resume" | "cancel" | null>(null);
   const [confirmCancelTaskId, setConfirmCancelTaskId] = useState<string | null>(null);
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
+  const [taskDeleteBusy, setTaskDeleteBusy] = useState(false);
+  const [confirmPruneTasks, setConfirmPruneTasks] = useState(false);
+  const [taskPruneBusy, setTaskPruneBusy] = useState(false);
   const [eventKindFilter, setEventKindFilter] = useState("");
   const [eventSearch, setEventSearch] = useState("");
   const [detailError, setDetailError] = useState("");
@@ -265,7 +278,7 @@ export default function App() {
   const selectedApproval = approvalRow && approvalDetails?.id === approvalRow.id
     ? { ...approvalDetails, decision: approvalRow.decision, receipt: approvalRow.receipt } : null;
 
-  const client = useMemo(() => (token ? new ApiClient(token) : null), [token]);
+  const client = useMemo(() => (connected || token ? new ApiClient(token) : null), [connected, token]);
   const configReady = configScope !== null && configScope === projectScope.current;
   const codingEngines = (capabilities?.coding_engines ?? []).filter((engine) => {
     const authorized = capabilities?.coding_cli_projects?.[engine];
@@ -315,21 +328,55 @@ export default function App() {
       if (projs.length > 0 && !projectScope.current.id) {
         selectProject(projs[0].id);
       }
-      if (tks.length > 0 && !selectedTaskId) {
-        setSelectedTaskId(tks[0].id);
+      if (tks.length > 0) {
+        setSelectedTaskId((cur) => cur || tks[0].id);
       }
-      if (apps.length > 0 && !selectedApprovalId) {
-        setSelectedApprovalId(apps[0].id);
+      if (apps.length > 0) {
+        setSelectedApprovalId((cur) => cur || apps[0].id);
       }
       setBannerError("");
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
-  }, [client, selectProject, selectedTaskId, selectedApprovalId]);
+  }, [client, selectProject]);
   const refreshAllRef = useRef(refreshAll);
   useEffect(() => {
     refreshAllRef.current = refreshAll;
   }, [refreshAll]);
+
+  useEffect(() => () => {
+    windowsCliAbortRef.current?.abort();
+  }, []);
+
+  const loadWindowsCliModels = useCallback(async (engine: "codex" | "claude_code" | "agy") => {
+    if (!client) return;
+    windowsCliAbortRef.current?.abort();
+    const controller = new AbortController();
+    windowsCliAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 18000);
+    setWindowsModelsByCli((prev) => ({ ...prev, [engine]: { status: "loading", models: [] } }));
+    try {
+      const result = await client.getWindowsCliModels(engine, controller.signal);
+      if (!controller.signal.aborted) {
+        setWindowsModelsByCli((prev) => ({ ...prev, [engine]: result }));
+      }
+    } catch {
+      if (timedOut) {
+        setWindowsModelsByCli((prev) => ({ ...prev, [engine]: { status: "timeout", models: [] } }));
+      } else if (!controller.signal.aborted) {
+        setWindowsModelsByCli((prev) => ({ ...prev, [engine]: { status: "failed", models: [] } }));
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      if (windowsCliAbortRef.current === controller) {
+        windowsCliAbortRef.current = null;
+      }
+    }
+  }, [client]);
 
   const refreshProjectConfig = useCallback(async (scope: { id: string }, signal: AbortSignal) => {
     if (!client) return;
@@ -351,7 +398,7 @@ export default function App() {
       if (signal.aborted || scope !== projectScope.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("Project execution config not set") || msg.includes("404")) {
-        const regRuntimes = capabilities?.regression_runtimes ?? [];
+        const regRuntimes = capabilitiesRef.current?.regression_runtimes ?? [];
         const preferWindowsReg = regRuntimes.includes("windows") && !regRuntimes.includes("wsl");
         setProjectConfig(null);
         setConfigMissing(true);
@@ -369,6 +416,16 @@ export default function App() {
       }
     }
   }, [client]);
+
+  // If capabilities arrive after a 404 project config load, align new-project default regression runtime
+  useEffect(() => {
+    if (!configMissing || !capabilities) return;
+    const regRuntimes = capabilities.regression_runtimes ?? [];
+    if (regRuntimes.includes("windows") && !regRuntimes.includes("wsl") && cfgRegressionRuntime === "wsl") {
+      setCfgRegressionRuntime("windows");
+      setCfgTestCmd((cur) => (cur === "python3 -B -m unittest -v" ? "python -B -m unittest -v" : cur));
+    }
+  }, [configMissing, capabilities, cfgRegressionRuntime]);
 
   const refreshMemories = useCallback(async () => {
     if (!client) return;
@@ -393,32 +450,77 @@ export default function App() {
     e.preventDefault();
     setAuthError("");
     const trimmed = tokenInput.trim();
-    if (!trimmed) {
+    if (!trimmed && authRequired) {
       setAuthError("请输入 PA_SESSION_TOKEN");
       return;
     }
     const testClient = new ApiClient(trimmed);
     try {
-      await testClient.health();
-      sessionStorage.setItem("pa_token", trimmed);
+      const res = await testClient.health();
+      if (trimmed) {
+        sessionStorage.setItem("pa_token", trimmed);
+      } else {
+        sessionStorage.removeItem("pa_token");
+      }
+      verifiedTokenRef.current = trimmed;
+      setAuthRequired(Boolean(res.auth_required));
       setToken(trimmed);
       setConnected(true);
+      setCheckingConnection(false);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "会话令牌无效或服务不可达");
+      const raw = err instanceof Error ? err.message : String(err ?? "");
+      if (raw.toLowerCase().includes("invalid session token") || raw.includes("401")) {
+        setAuthRequired(true);
+      }
+      setAuthError(formatAuthError(err));
     }
   };
 
   useEffect(() => {
-    if (!token) return;
+    if (verifiedTokenRef.current === token) {
+      setConnected(true);
+      setCheckingConnection(false);
+      return;
+    }
+    if (!token && authRequired) {
+      setCheckingConnection(false);
+      return;
+    }
+    let cancelled = false;
+    setCheckingConnection(true);
     const c = new ApiClient(token);
     c.health()
-      .then(() => setConnected(true))
-      .catch(() => {
+      .then((res) => {
+        if (cancelled) return;
+        verifiedTokenRef.current = token;
+        setAuthRequired(Boolean(res.auth_required));
+        setAuthError("");
+        setConnected(true);
+        setCheckingConnection(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        verifiedTokenRef.current = null;
         setConnected(false);
-        sessionStorage.removeItem("pa_token");
-        setToken("");
+        if (token) {
+          sessionStorage.removeItem("pa_token");
+          setToken("");
+          return;
+        }
+        const raw = err instanceof Error ? err.message : String(err ?? "");
+        const lower = raw.toLowerCase();
+        if (lower.includes("invalid session token") || lower.includes("401")) {
+          setAuthRequired(true);
+          setAuthError("");
+        } else {
+          setAuthError(formatAuthError(err));
+        }
+        setCheckingConnection(false);
       });
-  }, [token]);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, authRequired]);
 
   useEffect(() => {
     if (connected) {
@@ -523,8 +625,11 @@ export default function App() {
     };
   }, [connected, client, selectedTaskId, observeViewBytes, latestTaskEvent, detailView]);
 
+  const shouldLoadTaskSummary = Boolean(
+    connected && client && selectedTaskId && (tab === "tasks" || detailView === "summary"),
+  );
   useEffect(() => {
-    if (!connected || !client || !selectedTaskId || (detailView !== "summary" && tab !== "tasks")) return;
+    if (!shouldLoadTaskSummary || !client || !selectedTaskId) return;
     const request = new AbortController();
     setDetailError("");
     const timer = setTimeout(() => {
@@ -538,12 +643,13 @@ export default function App() {
       clearTimeout(timer);
       request.abort();
     };
-  }, [connected, client, selectedTaskId, detailView, tab, latestTaskEvent]);
+  }, [shouldLoadTaskSummary, client, selectedTaskId, latestTaskEvent]);
 
   const currentTaskApprovalId = taskSummary?.final_approval_id
     || tasks.find((t) => t.id === selectedTaskId)?.pending_approval_id;
   useEffect(() => {
     setConfirmCancelTaskId(null);
+    setConfirmDeleteTaskId(null);
     setEventKindFilter("");
     setEventSearch("");
     setApprovalComment("");
@@ -843,6 +949,60 @@ export default function App() {
     }
   };
 
+  const handleDeleteTask = async (taskId: string) => {
+    if (!client || taskDeleteBusy) return;
+    setTaskDeleteBusy(true);
+    setBannerError("");
+    try {
+      await client.deleteTask(taskId);
+      setConfirmDeleteTaskId(null);
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setProjectTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setSelectedTaskId((cur) => {
+        if (cur !== taskId) return cur;
+        const remaining = visibleTasks.filter((t) => t.id !== taskId);
+        return remaining[0]?.id ?? "";
+      });
+      setSelectedNodeId("");
+      setBannerOk("历史任务已删除。");
+      await refreshAll();
+    } catch (err) {
+      setBannerOk("");
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTaskDeleteBusy(false);
+    }
+  };
+
+  const handlePruneTasks = async () => {
+    if (!client || taskPruneBusy) return;
+    setTaskPruneBusy(true);
+    setBannerError("");
+    try {
+      const res = await client.pruneTasks({
+        project_id: taskProjectId || null,
+        statuses: ["FAILED", "CANCELLED", "BLOCKED"],
+      });
+      setConfirmPruneTasks(false);
+      const removed = new Set(res.deleted_ids);
+      setTasks((prev) => prev.filter((t) => !removed.has(t.id)));
+      setProjectTasks((prev) => prev.filter((t) => !removed.has(t.id)));
+      setSelectedTaskId((cur) => {
+        if (!removed.has(cur)) return cur;
+        const remaining = visibleTasks.filter((t) => !removed.has(t.id));
+        return remaining[0]?.id ?? "";
+      });
+      setSelectedNodeId("");
+      setBannerOk(res.deleted_count > 0 ? `已清理 ${res.deleted_count} 条历史失败/阻塞/已取消任务。` : "当前没有可清理的历史任务。");
+      await refreshAll();
+    } catch (err) {
+      setBannerOk("");
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTaskPruneBusy(false);
+    }
+  };
+
   const handleDecision = async (approval: ApprovalRecord, decision: "approve" | "reject" | "return") => {
     if (!client || approvalBusy !== null) return;
     if (decision === "return" && !approvalComment.trim()) {
@@ -866,6 +1026,20 @@ export default function App() {
   };
 
   if (!connected) {
+    if (checkingConnection) {
+      return (
+        <div className="auth-screen">
+          <div className="auth-card">
+            <div className="auth-brand-row">
+              <span className="brand-mark" aria-hidden="true" />
+              <span className="mono muted text-xs">{window.location.host || "127.0.0.1:8000"}</span>
+            </div>
+            <h1>Personal Agent 工作台</h1>
+            <p className="muted">正在连接本地服务…</p>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="auth-screen">
         <form className="auth-card" onSubmit={handleConnect}>
@@ -876,19 +1050,21 @@ export default function App() {
           <h1>Personal Agent 工作台</h1>
           <p className="muted">本地多 CLI 编排与受控 Git 交付控制台</p>
           {authError && <div className="error-banner" role="alert">{authError}</div>}
-          <div className="field">
-            <label htmlFor="pa-token">会话令牌（PA_SESSION_TOKEN）</label>
-            <input
-              id="pa-token"
-              type="password"
-              autoFocus
-              placeholder="输入启动服务时生成的 PA_SESSION_TOKEN"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-            />
-          </div>
+          {authRequired && (
+            <div className="field">
+              <label htmlFor="pa-token">会话令牌（PA_SESSION_TOKEN）</label>
+              <input
+                id="pa-token"
+                type="password"
+                autoFocus
+                placeholder="输入启动服务时配置的 PA_SESSION_TOKEN"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+              />
+            </div>
+          )}
           <button className="btn primary auth-submit" type="submit">
-            连接本地服务
+            {authRequired ? "连接本地服务" : "重新连接本地服务"}
           </button>
         </form>
       </div>
@@ -913,9 +1089,46 @@ export default function App() {
           <span className="brand-name">Personal Agent</span>
           <span className="badge SUCCEEDED">已连接</span>
           {capabilities && (
-            <span className="muted mono brand-engines">
-              {capabilities.available_engines.join(" + ") || "未配置 Worker"}
-            </span>
+            <>
+              {capabilities.windows_trusted_direct && (
+                <button
+                  type="button"
+                  className="brand-trusted-badge"
+                  title="当前为 Windows 本机可信直连模式（默认开启，非沙箱；可设 PA_WIN_TRUSTED_DIRECT=0 切回沙箱隔离）。点击查看 Worker 状态"
+                  onClick={() => {
+                    setSettingsSubTab("runtime");
+                    setTab("settings");
+                  }}
+                >
+                  可信直连 · 非沙箱
+                </button>
+              )}
+              {capabilities.available_engines.length > 0 ? (
+                <button
+                  type="button"
+                  className="brand-engine-list-btn mono"
+                  title="点击前往「设置 -> Worker 与模型」查看 CLI 能力矩阵与探针"
+                  onClick={() => {
+                    setSettingsSubTab("runtime");
+                    setTab("settings");
+                  }}
+                >
+                  {capabilities.available_engines.map((eng) => formatExecutionTarget(eng)).join(" + ")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="brand-engine-btn"
+                  title="点击前往「设置 -> Worker 与模型」查看配置指引"
+                  onClick={() => {
+                    setSettingsSubTab("runtime");
+                    setTab("settings");
+                  }}
+                >
+                  未配置 Worker · 前往设置
+                </button>
+              )}
+            </>
           )}
         </div>
         <nav className="nav-tabs" aria-label="工作台导航">
@@ -959,16 +1172,19 @@ export default function App() {
           <button className="btn sm" onClick={() => void refreshAll()}>
             刷新
           </button>
-          <button
-            className="btn sm"
-            onClick={() => {
-              sessionStorage.removeItem("pa_token");
-              setToken("");
-              setConnected(false);
-            }}
-          >
-            退出
-          </button>
+          {authRequired && (
+            <button
+              className="btn sm"
+              onClick={() => {
+                sessionStorage.removeItem("pa_token");
+                verifiedTokenRef.current = null;
+                setToken("");
+                setConnected(false);
+              }}
+            >
+              退出
+            </button>
+          )}
         </div>
       </header>
 
@@ -1037,7 +1253,9 @@ export default function App() {
                   {messages.length === 0 ? (
                     <div className="chat-empty muted">
                       <p className="chat-empty-title">
-                        开始对话，或切换到「任务草稿」直接起草开发任务
+                        {capabilities?.model_configured === false
+                          ? "开始对话；如需发起开发任务，可前往「任务与编排」新建，或在启动服务时配置宿主模型"
+                          : "开始对话，或切换到「任务草稿」直接起草开发任务"}
                       </p>
                       <p className="text-xs mb-0">
                         Enter 发送 · Shift+Enter 换行
@@ -1085,7 +1303,7 @@ export default function App() {
                     }}
                   />
                   <div className="chat-composer-bar">
-                    <div className="row row-tight">
+                    <div className="chat-composer-controls">
                       <div className="sub-tabs" role="tablist" aria-label="聊天模式">
                         <button
                           type="button"
@@ -1113,40 +1331,55 @@ export default function App() {
                           （任务草稿需启动时配置宿主模型）
                         </span>
                       )}
-                      <input
-                        aria-label="当前聊天模型"
-                        placeholder="默认模型"
-                        list="chat-session-model-list"
-                        maxLength={200}
-                        value={chatModelOverride}
-                        onChange={(e) => setChatModelOverride(e.target.value)}
-                        style={{ width: 150, padding: "4px 8px", fontSize: 12 }}
-                      />
-                      <datalist id="chat-session-model-list">
-                        {chatModels.map((name) => <option key={name} value={name} />)}
-                      </datalist>
-                      <button
-                        className="btn sm"
-                        type="button"
-                        disabled={!client || chatModelsLoading || capabilities?.chat_model_configured === false}
-                        onClick={async () => {
-                          if (!client) return;
-                          setChatModelsLoading(true);
-                          try {
-                            const config = await client.getChatModel();
-                            setChatModels((await client.discoverChatModels(config.base_url)).models);
-                            setBannerError("");
-                          } catch (err) {
-                            setBannerError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setChatModelsLoading(false);
-                          }
-                        }}
-                      >
-                        {chatModelsLoading ? "拉取中..." : "拉取模型"}
-                      </button>
+                      <div className="row row-tight row-nowrap chat-model-picker">
+                        <input
+                          aria-label="当前聊天模型"
+                          placeholder="默认模型"
+                          list="chat-session-model-list"
+                          maxLength={200}
+                          value={chatModelOverride}
+                          onChange={(e) => setChatModelOverride(e.target.value)}
+                          className="chat-model-input"
+                        />
+                        <datalist id="chat-session-model-list">
+                          {chatModels.map((name) => <option key={name} value={name} />)}
+                        </datalist>
+                        <button
+                          className="btn sm"
+                          type="button"
+                          disabled={!client || chatModelsLoading || capabilities?.chat_model_configured === false}
+                          onClick={async () => {
+                            if (!client) return;
+                            setChatModelsLoading(true);
+                            setChatModelsNotice("");
+                            try {
+                              const config = await client.getChatModel();
+                              const fetched = (await client.discoverChatModels(config.base_url)).models;
+                              setChatModels(fetched);
+                              setChatModelsNotice(
+                                fetched.length > 0
+                                  ? `已拉取 ${fetched.length} 个模型，可在输入框下拉选择`
+                                  : "当前接口未返回可用模型",
+                              );
+                              setBannerError("");
+                            } catch (err) {
+                              setChatModelsNotice("");
+                              setBannerError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setChatModelsLoading(false);
+                            }
+                          }}
+                        >
+                          {chatModelsLoading ? "拉取中..." : "拉取模型"}
+                        </button>
+                      </div>
+                      {chatModelsNotice && (
+                        <span className="muted text-xs" role="status">
+                          {chatModelsNotice}
+                        </span>
+                      )}
                     </div>
-                    <button className="btn primary" type="submit" disabled={chatBusy || !chatInput.trim()}>
+                    <button className="btn primary chat-send-btn" type="submit" disabled={chatBusy || !chatInput.trim()}>
                       {chatBusy ? "发送中..." : "发送"}
                     </button>
                   </div>
@@ -1239,30 +1472,40 @@ export default function App() {
 
                   {showAddMemory && (
                     <form onSubmit={handleSaveMemory} className="advanced-panel" style={{ marginBottom: 10 }}>
-                      <div className="row" style={{ marginBottom: 6 }}>
-                        <input
-                          placeholder="主题键（如 reply_language）"
-                          value={prefKey}
-                          onChange={(e) => setPrefKey(e.target.value)}
-                          style={{ flex: 1 }}
-                        />
-                        <input
-                          placeholder="标题"
-                          value={prefTitle}
-                          onChange={(e) => setPrefTitle(e.target.value)}
-                          style={{ flex: 1 }}
-                        />
+                      <div className="memory-form-grid">
+                        <div className="field mb-0">
+                          <label htmlFor="memory-key-input">主题键</label>
+                          <input
+                            id="memory-key-input"
+                            placeholder="如 reply_language"
+                            value={prefKey}
+                            onChange={(e) => setPrefKey(e.target.value)}
+                          />
+                        </div>
+                        <div className="field mb-0">
+                          <label htmlFor="memory-title-input">标题</label>
+                          <input
+                            id="memory-title-input"
+                            placeholder="简短标题"
+                            value={prefTitle}
+                            onChange={(e) => setPrefTitle(e.target.value)}
+                          />
+                        </div>
                       </div>
-                      <div className="row">
-                        <input
-                          placeholder={memScope === "user" ? "例如：以后用中文回复" : "输入已验证的项目结论"}
-                          value={prefContent}
-                          onChange={(e) => setPrefContent(e.target.value)}
-                          style={{ flex: 1 }}
-                        />
-                        <button className="btn primary sm" type="submit">
-                          保存
-                        </button>
+                      <div className="field mt-xs mb-0">
+                        <label htmlFor="memory-content-input">记忆内容</label>
+                        <div className="row row-nowrap">
+                          <input
+                            id="memory-content-input"
+                            placeholder={memScope === "user" ? "例如：以后用中文回复" : "输入已验证的项目结论"}
+                            value={prefContent}
+                            onChange={(e) => setPrefContent(e.target.value)}
+                            className="flex-1"
+                          />
+                          <button className="btn primary sm" type="submit">
+                            保存
+                          </button>
+                        </div>
                       </div>
                     </form>
                   )}
@@ -1383,7 +1626,7 @@ export default function App() {
                     {t.current_stage || statusLabel(t.status)}
                   </span>
                   <span className="muted mono text-xs tabular-nums">
-                    {formatDuration(t.elapsed_seconds)}
+                    <ElapsedTime sample={t} />
                   </span>
                 </div>
                 {t.waiting_reason && (
@@ -1454,7 +1697,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="row">
-                    {(!selectedProjectId || configMissing || !projectConfig) && (
+                    {!selectedProjectId && (
                       <button
                         className="btn sm"
                         type="button"
@@ -1463,9 +1706,42 @@ export default function App() {
                           setTab("settings");
                         }}
                       >
-                        先配置项目参数
+                        去登记项目
                       </button>
                     )}
+                    {(() => {
+                      const prunableCount = visibleTasks.filter((t) => ["FAILED", "CANCELLED", "BLOCKED"].includes(t.status)).length;
+                      if (prunableCount === 0) return null;
+                      return confirmPruneTasks ? (
+                        <div className="row row-tight">
+                          <button
+                            type="button"
+                            className="btn danger sm"
+                            disabled={taskPruneBusy}
+                            onClick={() => void handlePruneTasks()}
+                          >
+                            {taskPruneBusy ? "清理中..." : `确认清理 ${prunableCount} 条`}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={taskPruneBusy}
+                            onClick={() => setConfirmPruneTasks(false)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          title="批量删除所有失败、阻塞和已取消的历史任务"
+                          onClick={() => setConfirmPruneTasks(true)}
+                        >
+                          清理历史 ({prunableCount})
+                        </button>
+                      );
+                    })()}
                     <button
                       type="button"
                       className="btn primary"
@@ -1493,11 +1769,34 @@ export default function App() {
                   executionOptions={capabilities?.execution_options}
                   codingCliProjects={capabilities?.coding_cli_projects}
                   reviewCliProjects={capabilities?.review_cli_projects}
+                  regressionRuntimes={capabilities?.regression_runtimes}
+                  windowsTrustedDirect={Boolean(capabilities?.windows_trusted_direct)}
                   modelConfigured={Boolean(capabilities?.model_configured)}
+                  chatModelConfigured={Boolean(capabilities?.chat_model_configured)}
                   defaultRequireFailingBaseline={defaultRequireFailingBaseline}
                   defaultUseModelPlan={defaultUseModelPlan}
                   initialDraft={composerDraft}
                   resubmitSource={resubmitSource}
+                  onProjectConfigUpdated={(saved) => {
+                    setProjectConfig(saved);
+                    setConfigMissing(false);
+                    setCfgBaseRef(saved.base_ref);
+                    setCfgTestCmd(saved.test_command.join(" "));
+                    setCfgAllowedPaths(saved.allowed_paths.join(", "));
+                    setCfgCodingEngine(saved.coding_engine || "");
+                    setCfgReviewEngine(saved.review_engine || "");
+                    setCfgAllowCrossRuntimeFallback(Boolean(saved.allow_cross_runtime_fallback));
+                    setCfgAllowedRuntimes(saved.allowed_runtimes && saved.allowed_runtimes.length > 0 ? saved.allowed_runtimes : null);
+                    setCfgRegressionRuntime(saved.regression_runtime === "windows" ? "windows" : "wsl");
+                  }}
+                  onOpenProjectSettings={() => {
+                    setSettingsSubTab("project");
+                    setTab("settings");
+                  }}
+                  onOpenWorkerSettings={() => {
+                    setSettingsSubTab("runtime");
+                    setTab("settings");
+                  }}
                   onCreated={async (created) => {
                     setSelectedTaskId(created.id);
                     setSelectedNodeId("");
@@ -1567,7 +1866,7 @@ export default function App() {
                         {selectedTask && (
                           <div className="row muted" style={{ gap: 8, marginTop: 2, fontSize: 12 }}>
                             <span>{selectedTask.current_stage || statusLabel(selectedTask.status)}</span>
-                            <span className="mono">耗时 {formatDuration(taskSummary?.elapsed_seconds ?? selectedTask.elapsed_seconds)}</span>
+                            <span className="mono">耗时 <ElapsedTime sample={taskSummary ?? selectedTask} /></span>
                             <span className="row" style={{ gap: 4 }}>
                               <span className={`pulse-dot ${sseDisplay.tone === "ok" ? "succeeded" : sseDisplay.tone === "warn" ? "attention" : "idle"}`} />
                               {sseDisplay.text}
@@ -1654,7 +1953,8 @@ export default function App() {
                                 {pendingAction === "pause" ? "暂停中" : "取消中"}
                               </span>
                             )}
-                            {selectedTask.waiting_reason && (
+                            {selectedTask.waiting_reason
+                              && selectedTask.waiting_reason.trim() !== (selectedTask.blocked_reason ?? "").trim() && (
                               <span className="muted">{selectedTask.waiting_reason}</span>
                             )}
                           </div>
@@ -1681,61 +1981,95 @@ export default function App() {
                                 修改后重投
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="btn sm"
-                              disabled={!canPause || taskControlBusy !== null}
-                              title={
-                                isTerminal
-                                  ? "终态任务不可暂停"
-                                  : selectedTask.status === "BLOCKED"
-                                    ? "阻塞任务需先处理或取消"
-                                    : pendingAction === "pause"
-                                      ? "已提交暂停请求，等待当前步骤完成"
-                                      : "请求暂停（运行中将在当前步骤完成后生效）"
-                              }
-                              onClick={() => void handleControlTask(selectedTask.id, "pause")}
-                            >
-                              {taskControlBusy === "pause" ? "暂停中..." : "暂停"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn sm"
-                              disabled={!canResume || taskControlBusy !== null}
-                              title={canResume ? "恢复已暂停的任务" : "仅已暂停的任务可继续"}
-                              onClick={() => void handleControlTask(selectedTask.id, "resume")}
-                            >
-                              {taskControlBusy === "resume" ? "恢复中..." : "继续"}
-                            </button>
-                            {confirmCancelTaskId === selectedTask.id ? (
-                              <>
+                            {canPause && (
+                              <button
+                                type="button"
+                                className="btn sm"
+                                disabled={taskControlBusy !== null}
+                                title={
+                                  pendingAction === "pause"
+                                    ? "已提交暂停请求，等待当前步骤完成"
+                                    : "请求暂停（运行中将在当前步骤完成后生效）"
+                                }
+                                onClick={() => void handleControlTask(selectedTask.id, "pause")}
+                              >
+                                {taskControlBusy === "pause" ? "暂停中..." : "暂停"}
+                              </button>
+                            )}
+                            {canResume && (
+                              <button
+                                type="button"
+                                className="btn sm primary"
+                                disabled={taskControlBusy !== null}
+                                title="恢复已暂停的任务"
+                                onClick={() => void handleControlTask(selectedTask.id, "resume")}
+                              >
+                                {taskControlBusy === "resume" ? "恢复中..." : "继续"}
+                              </button>
+                            )}
+                            {canCancel && (
+                              confirmCancelTaskId === selectedTask.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn danger sm"
+                                    disabled={taskControlBusy !== null}
+                                    onClick={() => void handleControlTask(selectedTask.id, "cancel")}
+                                  >
+                                    {taskControlBusy === "cancel" ? "取消中..." : "确认取消"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    disabled={taskControlBusy !== null}
+                                    onClick={() => setConfirmCancelTaskId(null)}
+                                  >
+                                    返回
+                                  </button>
+                                </>
+                              ) : (
                                 <button
                                   type="button"
                                   className="btn danger sm"
                                   disabled={taskControlBusy !== null}
-                                  onClick={() => void handleControlTask(selectedTask.id, "cancel")}
+                                  title="请求取消任务"
+                                  onClick={() => setConfirmCancelTaskId(selectedTask.id)}
                                 >
-                                  {taskControlBusy === "cancel" ? "取消中..." : "确认取消"}
+                                  取消
                                 </button>
+                              )
+                            )}
+                            {TASK_DELETABLE_STATUSES.has(selectedTask.status) && (
+                              confirmDeleteTaskId === selectedTask.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn danger sm"
+                                    disabled={taskDeleteBusy}
+                                    onClick={() => void handleDeleteTask(selectedTask.id)}
+                                  >
+                                    {taskDeleteBusy ? "删除中..." : "确认删除"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    disabled={taskDeleteBusy}
+                                    onClick={() => setConfirmDeleteTaskId(null)}
+                                  >
+                                    返回
+                                  </button>
+                                </>
+                              ) : (
                                 <button
                                   type="button"
-                                  className="btn sm"
-                                  disabled={taskControlBusy !== null}
-                                  onClick={() => setConfirmCancelTaskId(null)}
+                                  className="btn danger sm"
+                                  disabled={taskDeleteBusy}
+                                  title="删除该历史任务及其日志记录（保留已提取记忆）"
+                                  onClick={() => setConfirmDeleteTaskId(selectedTask.id)}
                                 >
-                                  返回
+                                  删除
                                 </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn danger sm"
-                                disabled={!canCancel || taskControlBusy !== null}
-                                title={isTerminal ? "终态任务不可取消" : "请求取消任务"}
-                                onClick={() => setConfirmCancelTaskId(selectedTask.id)}
-                              >
-                                取消
-                              </button>
+                              )
                             )}
                           </div>
                         </div>
@@ -1751,8 +2085,23 @@ export default function App() {
                         {detailView !== "sse" && detailError && <div className="error-banner">{detailError}</div>}
 
                         {selectedTask.blocked_reason && (
-                          <div className="error-banner" style={{ marginBottom: 10 }}>
-                            阻塞原因：{selectedTask.blocked_reason}
+                          <div className="error-banner banner-with-action" style={{ marginBottom: 10 }}>
+                            <span className="min-w-0 flex-1">
+                              <strong>阻塞原因：</strong>
+                              {selectedTask.blocked_reason}
+                            </span>
+                            {isWorkerConfigReason(selectedTask.blocked_reason) && (
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={() => {
+                                  setSettingsSubTab("runtime");
+                                  setTab("settings");
+                                }}
+                              >
+                                前往 Worker 设置
+                              </button>
+                            )}
                           </div>
                         )}
 
@@ -1813,7 +2162,8 @@ export default function App() {
                                   {taskObserve.progress.review_round} · 引用记忆={taskObserve.recalled_memories_count ?? 0}
                                 </div>
                               )}
-                              {taskObserve.blocked_reason && (
+                              {taskObserve.blocked_reason
+                                && taskObserve.blocked_reason.trim() !== (selectedTask.blocked_reason ?? "").trim() && (
                                 <div className="error-banner" style={{ marginBottom: 8 }}>
                                   阻塞原因：{taskObserve.blocked_reason}
                                 </div>
@@ -2079,7 +2429,11 @@ export default function App() {
                     </>
                       );
                     })() : (
-                    <p className="muted">选择左侧任务查看编排图、Observe 摘要与节点详情。</p>
+                    <p className="muted">
+                      {visibleTasks.length === 0
+                        ? "当前暂无任务，点击上方「+ 新建任务」开始。"
+                        : "从列表中选择任务查看编排图、调试快照与节点详情。"}
+                    </p>
                   )}
                   </section>
 
@@ -2199,8 +2553,8 @@ export default function App() {
                           onChange={(e) => setCfgTestCmd(e.target.value)}
                         />
                       </div>
-                      <div className="row" style={{ marginBottom: 10 }}>
-                        <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+                      <div className="project-config-pair">
+                        <div className="field mb-0">
                           <label>默认 Coding 环境与 CLI</label>
                           <ExecutionTargetSelect
                             role="coding"
@@ -2217,7 +2571,7 @@ export default function App() {
                             allowedRuntimes={cfgAllowedRuntimes}
                           />
                         </div>
-                        <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+                        <div className="field mb-0">
                           <label>默认 Review 环境与 CLI</label>
                           <ExecutionTargetSelect
                             role="review"
@@ -2235,16 +2589,8 @@ export default function App() {
                           />
                         </div>
                       </div>
-                      <div className="row" style={{ marginBottom: 10, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-                        <label className="check-row">
-                          <input
-                            type="checkbox"
-                            checked={cfgAllowCrossRuntimeFallback}
-                            onChange={(e) => setCfgAllowCrossRuntimeFallback(e.target.checked)}
-                          />
-                          优先模式允许跨运行环境降级（如 WSL ↔ Windows）
-                        </label>
-                        <div className="field" style={{ width: 200, marginBottom: 0 }}>
+                      <div className="project-config-runtime-row">
+                        <div className="field mb-0">
                           <label>允许的执行环境</label>
                           <select
                             aria-label="允许的执行环境"
@@ -2264,7 +2610,7 @@ export default function App() {
                             <option value="wsl">仅 WSL2</option>
                           </select>
                         </div>
-                        <div className="field" style={{ width: 230, marginBottom: 0 }}>
+                        <div className="field mb-0">
                           <label>回归测试环境</label>
                           <select
                             aria-label="回归测试环境"
@@ -2291,11 +2637,99 @@ export default function App() {
                           </select>
                         </div>
                       </div>
+                      <div className="mb-sm">
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={cfgAllowCrossRuntimeFallback}
+                            onChange={(e) => setCfgAllowCrossRuntimeFallback(e.target.checked)}
+                          />
+                          优先模式允许跨运行环境降级（如 WSL ↔ Windows）
+                        </label>
+                      </div>
+                      {(() => {
+                        const codingRt = cfgCodingEngine ? inferRuntimeFromEngine(cfgCodingEngine) : null;
+                        const reviewRt = cfgReviewEngine ? inferRuntimeFromEngine(cfgReviewEngine) : null;
+                        const codingConflict = Boolean(
+                          cfgAllowedRuntimes && cfgAllowedRuntimes.length > 0 && codingRt && !cfgAllowedRuntimes.includes(codingRt as "wsl" | "windows"),
+                        );
+                        const reviewConflict = Boolean(
+                          cfgAllowedRuntimes && cfgAllowedRuntimes.length > 0 && reviewRt && !cfgAllowedRuntimes.includes(reviewRt as "wsl" | "windows"),
+                        );
+                        const firstCmdToken = (cfgTestCmd.trim().split(/\s+/)[0] || "").toLowerCase();
+                        const regRuntimes = capabilities?.regression_runtimes ?? [];
+                        const wslUnavailable = Boolean(
+                          capabilities && cfgRegressionRuntime === "wsl" && !regRuntimes.includes("wsl") && regRuntimes.includes("windows"),
+                        );
+                        const winNonPythonWarn = Boolean(
+                          capabilities
+                          && cfgRegressionRuntime === "windows"
+                          && !capabilities.windows_trusted_direct
+                          && firstCmdToken
+                          && !["python", "python3", "python.exe", "python3.exe"].includes(firstCmdToken),
+                        );
+                        return (
+                          <>
+                            {(codingConflict || reviewConflict) && (
+                              <div className="warn-banner banner-with-action mb-sm">
+                                <span className="min-w-0 flex-1">
+                                  已选默认{codingConflict && reviewConflict ? " Coding 与 Review " : codingConflict ? " Coding " : " Review "}
+                                  CLI 所属环境不在当前「允许的执行环境」范围内，保存后新建任务预检将被阻塞。
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() => {
+                                    if (codingConflict) setCfgCodingEngine("");
+                                    if (reviewConflict) setCfgReviewEngine("");
+                                  }}
+                                >
+                                  清除冲突引擎
+                                </button>
+                              </div>
+                            )}
+                            {wslUnavailable && (
+                              <div className="warn-banner banner-with-action mb-sm">
+                                <span className="min-w-0 flex-1">
+                                  当前服务未配置 WSL2 回归环境，但 Windows 回归可用；建议切换为 Windows 以避免预检阻塞。
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() => {
+                                    setCfgRegressionRuntime("windows");
+                                    if (cfgTestCmd.trim() === "python3 -B -m unittest -v") {
+                                      setCfgTestCmd("python -B -m unittest -v");
+                                    }
+                                  }}
+                                >
+                                  切换为 Windows
+                                </button>
+                              </div>
+                            )}
+                            {winNonPythonWarn && (
+                              <div className="warn-banner mb-sm">
+                                当前为 Windows AppContainer 沙箱回归模式（<code className="mono">PA_WIN_TRUSTED_DIRECT=0</code>），测试命令需以 <code className="mono">python</code> 或 <code className="mono">python3</code> 开头（默认可信直连模式或 WSL 下支持任意测试命令）。
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                       <div className="field">
-                        <label>授权文件和目录（目录以 / 结尾，逗号或换行分隔）</label>
+                        <div className="row row-between mb-2xs">
+                          <label style={{ margin: 0 }}>授权文件和目录（`./` 表示整仓，目录以 `/` 结尾，逗号或换行分隔）</label>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={!configReady}
+                            onClick={() => setCfgAllowedPaths("./")}
+                          >
+                            一键授权整仓 (./)
+                          </button>
+                        </div>
                         <textarea
                           rows={3}
-                          placeholder="如 frontend/src/, tests/test_app.py"
+                          placeholder="如 ./ 或 frontend/src/, core/"
                           value={cfgAllowedPaths}
                           onChange={(e) => setCfgAllowedPaths(e.target.value)}
                         />
@@ -2402,69 +2836,197 @@ export default function App() {
                           {workerProbeBusy ? "探测中..." : "探测 Worker"}
                         </button>
                       </div>
-                      {!capabilities?.worker_configured ? (
-                        <div className="warn-banner mb-0">
-                          当前服务未配置 CLI Worker（可配置 Windows 原生 <code className="mono">PA_WIN_CODEX_*</code> / <code className="mono">PA_WIN_CLAUDE_*</code> / <code className="mono">PA_WIN_PI_*</code> 或 WSL2 <code className="mono">PA_WSL_WORKER_DISTRO</code>），通用仓库 Coding 任务将在运行时阻塞。
+                      {capabilities?.windows_trusted_direct && (
+                        <div className="warn-banner mb-sm">
+                          当前处于 Windows 本机可信直连模式（默认开启 · 非沙箱，仅 Job Object 进程回收 + 独立临时副本 + 审批交付；如需沙箱隔离可设置 <code className="mono">PA_WIN_TRUSTED_DIRECT=0</code>）。
                         </div>
-                      ) : (
-                        <>
-                          <div className="chip-list" style={{ marginTop: 0, marginBottom: 8 }}>
-                            {Object.entries(capabilities.engine_health ?? {}).map(([eng, info]) => (
-                              <span
-                                key={eng}
-                                className={`badge ${info.status === "cooling_down" ? "WAITING_APPROVAL" : "SUCCEEDED"}`}
-                              >
-                                ● {eng} ({info.roles.join("/")}) ·{" "}
-                                {info.status === "cooling_down"
-                                  ? `冷却 ${Math.ceil(Math.max(info.coding_cooldown_remaining, info.review_cooldown_remaining))}s`
-                                  : "就绪"}
-                              </span>
-                            ))}
-                          </div>
-                          {workerProbeError && <div className="error-banner">{workerProbeError}</div>}
-                          {workerProbeReport && (
-                            <div className="detail-kv" style={{ marginTop: 6 }}>
-                              {workerProbeReport.results.map((item) => (
-                                <div key={item.engine} className="row" style={{ justifyContent: "space-between", gap: 6 }}>
-                                  <span className="mono">
-                                    <strong>{item.engine}</strong>
-                                    {item.protocol ? ` · ${item.protocol}` : ""}
-                                    {item.version ? ` · ${item.version}` : ""}
-                                    {item.uid !== null ? ` · uid=${item.uid}` : ""}
-                                  </span>
-                                  <span className={`badge ${item.ok ? "SUCCEEDED" : "BLOCKED"}`}>
-                                    {item.ok ? "探针通过" : `失败: ${item.error || "unavailable"}`}
-                                  </span>
+                      )}
+                      {!capabilities?.worker_configured ? (
+                        <div className="warn-banner mb-sm">
+                          {capabilities?.windows_trusted_direct ? (
+                            <>当前未在本机自动发现可用的 CLI（Codex / Claude Code / Pi / Agy），请确认已安装并在 <code className="mono">PATH</code> 中，或通过 <code className="mono">PA_WIN_*_EXE</code> 显式指定路径。</>
+                          ) : (
+                            <>当前服务未配置可用的 CLI Worker（Windows 默认可信直连模式会自动发现本机 CLI；隔离模式下可配置 <code className="mono">PA_WIN_CODEX_*</code> / <code className="mono">PA_WIN_CLAUDE_*</code> / <code className="mono">PA_WIN_PI_*</code> / <code className="mono">PA_WIN_AGY_*</code> 或 WSL2 <code className="mono">PA_WSL_WORKER_DISTRO</code>）。</>
+                          )}
+                        </div>
+                      ) : null}
+                      {workerProbeError && <div className="error-banner">{workerProbeError}</div>}
+                      {(() => {
+                        const probeMap = new Map((workerProbeReport?.results ?? []).map((item) => [item.engine, item]));
+                        const options = capabilities?.execution_options ?? [];
+                        const repoProbe = probeMap.get("repo");
+                        const extraProbes = (workerProbeReport?.results ?? []).filter(
+                          (item) => item.engine !== "repo" && !options.some((opt) => opt.id === item.engine),
+                        );
+                        if (options.length > 0) {
+                          return (
+                            <div className="cli-matrix-list">
+                              {options.map((opt) => {
+                                const probe = probeMap.get(opt.id);
+                                const isCooling = opt.available && opt.status === "cooling_down";
+                                const cooldownSec = Math.ceil(Math.max(
+                                  opt.coding_cooldown_remaining ?? 0,
+                                  opt.review_cooldown_remaining ?? 0,
+                                ));
+                                const isTrustedMode = opt.execution_mode.startsWith("trusted_direct");
+                                const statusClass = !opt.available
+                                  ? "BLOCKED"
+                                  : isCooling
+                                    ? "WAITING_APPROVAL"
+                                    : "SUCCEEDED";
+                                const statusText = !opt.available
+                                  ? "不可用"
+                                  : isCooling
+                                    ? `冷却 ${cooldownSec}s`
+                                    : "就绪";
+                                const roleLabels = opt.roles.map((r) => (r === "coding" ? "编码" : r === "review" ? "审查" : r)).join(" / ");
+                                const authProjects = opt.authorized_projects;
+                                return (
+                                  <div key={opt.id} className={`cli-matrix-row ${!opt.available ? "unavailable" : ""}`}>
+                                    <div className="row row-between row-tight">
+                                      <div className="row row-tight min-w-0">
+                                        <strong className="mono">{opt.display_name}</strong>
+                                        <span className="dag-role-chip">{roleLabels}</span>
+                                        {opt.execution_mode && (
+                                          <span className={`badge ${isTrustedMode ? "WAITING_APPROVAL" : ""}`}>
+                                            {formatExecutionMode(opt.execution_mode)}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <span className={`badge ${statusClass}`}>{statusText}</span>
+                                    </div>
+                                    <div className="muted mono text-xs mt-2xs">
+                                      <span>ID={opt.id}</span>
+                                      {opt.version && <span> · {opt.version}</span>}
+                                      <span>
+                                        {" · "}
+                                        {authProjects === null
+                                          ? "授权范围：全部项目"
+                                          : authProjects.length > 0
+                                            ? `授权范围：${authProjects.length} 个项目`
+                                            : "授权范围：未授权任何项目"}
+                                      </span>
+                                    </div>
+                                    {!opt.available && opt.unavailable_reason && (
+                                      <div className="warn-inline mt-2xs">原因：{opt.unavailable_reason}</div>
+                                    )}
+                                    {probe && (
+                                      <div className="row row-between row-tight mt-2xs">
+                                        <span className="muted mono text-xs">
+                                          探针
+                                          {probe.protocol ? ` · ${probe.protocol}` : ""}
+                                          {probe.version ? ` · ${probe.version}` : ""}
+                                          {probe.uid !== null ? ` · uid=${probe.uid}` : ""}
+                                        </span>
+                                        <span className={`badge ${probe.ok ? "SUCCEEDED" : "BLOCKED"}`}>
+                                          {probe.ok ? "探针通过" : `失败: ${probe.error || "unavailable"}`}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                              {repoProbe && (
+                                <div className="cli-matrix-row">
+                                  <div className="row row-between row-tight">
+                                    <span className="mono">
+                                      <strong>WSL 回归执行器 (repo)</strong>
+                                      {repoProbe.protocol ? ` · ${repoProbe.protocol}` : ""}
+                                      {repoProbe.uid !== null ? ` · uid=${repoProbe.uid}` : ""}
+                                    </span>
+                                    <span className={`badge ${repoProbe.ok ? "SUCCEEDED" : "BLOCKED"}`}>
+                                      {repoProbe.ok ? "探针通过" : `失败: ${repoProbe.error || "unavailable"}`}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+                              {extraProbes.map((item) => (
+                                <div key={item.engine} className="cli-matrix-row">
+                                  <div className="row row-between row-tight">
+                                    <span className="mono">
+                                      <strong>{formatExecutionTarget(item.engine)}</strong>
+                                      {item.protocol ? ` · ${item.protocol}` : ""}
+                                      {item.version ? ` · ${item.version}` : ""}
+                                    </span>
+                                    <span className={`badge ${item.ok ? "SUCCEEDED" : "BLOCKED"}`}>
+                                      {item.ok ? "探针通过" : `失败: ${item.error || "unavailable"}`}
+                                    </span>
+                                  </div>
                                 </div>
                               ))}
                             </div>
-                          )}
-                        </>
-                      )}
+                          );
+                        }
+                        if (capabilities?.worker_configured) {
+                          return (
+                            <>
+                              <div className="chip-list" style={{ marginTop: 0, marginBottom: 8 }}>
+                                {Object.entries(capabilities.engine_health ?? {}).map(([eng, info]) => (
+                                  <span
+                                    key={eng}
+                                    className={`badge ${info.status === "cooling_down" ? "WAITING_APPROVAL" : "SUCCEEDED"}`}
+                                  >
+                                    ● {formatExecutionTarget(eng)} ({info.roles.join("/")}) ·{" "}
+                                    {info.status === "cooling_down"
+                                      ? `冷却 ${Math.ceil(Math.max(info.coding_cooldown_remaining, info.review_cooldown_remaining))}s`
+                                      : "就绪"}
+                                  </span>
+                                ))}
+                              </div>
+                              {workerProbeReport && (
+                                <div className="detail-kv" style={{ marginTop: 6 }}>
+                                  {workerProbeReport.results.map((item) => (
+                                    <div key={item.engine} className="row" style={{ justifyContent: "space-between", gap: 6 }}>
+                                      <span className="mono">
+                                        <strong>{item.engine}</strong>
+                                        {item.protocol ? ` · ${item.protocol}` : ""}
+                                        {item.version ? ` · ${item.version}` : ""}
+                                        {item.uid !== null ? ` · uid=${item.uid}` : ""}
+                                      </span>
+                                      <span className={`badge ${item.ok ? "SUCCEEDED" : "BLOCKED"}`}>
+                                        {item.ok ? "探针通过" : `失败: ${item.error || "unavailable"}`}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          );
+                        }
+                        return null;
+                      })()}
+                      <p className="muted text-xs mt-xs mb-0">
+                        CLI Worker 路径、隔离模式与项目授权白名单属于服务启动期安全边界配置，仅支持通过启动环境变量修改。
+                      </p>
                     </section>
 
                     <section className="card">
                       <h2>本机 Windows CLI 模型目录</h2>
+                      <p className="muted mt-0 mb-sm">
+                        仅用于只读探查本机已安装 CLI 的可用模型；任务编排中的 Coding / Review 节点默认继承各 CLI 自身的模型配置。
+                      </p>
                       <div className="row">
-                        <select aria-label="Windows CLI" value={windowsCli} disabled={windowsModels?.status === "loading"}
+                        <select
+                          aria-label="Windows CLI"
+                          value={windowsCli}
+                          disabled={windowsModels?.status === "loading"}
+                          style={{ flex: 1, minWidth: 150 }}
                           onChange={(e) => {
                             setWindowsCli(e.target.value as typeof windowsCli);
-                            setWindowsModels(null);
-                          }}>
+                          }}
+                        >
                           <option value="codex">Codex</option>
                           <option value="claude_code">Claude Code</option>
-                          <option value="agy">agy</option>
+                          <option value="agy">Agy</option>
                         </select>
-                        <button className="btn" type="button" disabled={!client || windowsModels?.status === "loading"}
-                          onClick={async () => {
-                            if (!client) return;
-                            setWindowsModels({ status: "loading", models: [] });
-                            try {
-                              setWindowsModels(await client.getWindowsCliModels(windowsCli));
-                            } catch {
-                              setWindowsModels({ status: "failed", models: [] });
-                            }
-                          }}>读取模型目录</button>
+                        <button
+                          className="btn"
+                          type="button"
+                          disabled={!client || windowsModels?.status === "loading"}
+                          onClick={() => void loadWindowsCliModels(windowsCli)}
+                        >
+                          {windowsModels?.status === "loading" ? "正在读取…" : "读取模型目录"}
+                        </button>
                       </div>
                       {windowsModels?.status === "ready" ? (
                         <>
@@ -2472,12 +3034,28 @@ export default function App() {
                           <ul>{windowsModels.models.map((model) => <li className="mono" key={model}>{model}</li>)}</ul>
                         </>
                       ) : windowsModels && (
-                        <p className="muted" role="status">{({
-                          loading: "正在读取…", busy: "模型目录正在读取，请稍候重试。",
-                          provider_required: "请在 Claude Code 中用 /model 查看账户可用模型。",
-                          unsupported: "当前服务未运行在 Windows。", unavailable: "当前服务账户找不到该 CLI。",
-                          empty: "CLI 未返回模型。", failed: "模型目录读取失败。",
-                        } as Record<string, string>)[windowsModels.status]}</p>
+                        <div className="row row-between mt-xs" role="status">
+                          <span className="muted">{({
+                            loading: "正在读取本机 CLI 模型目录（最多等待约 15 秒）…",
+                            busy: "该 CLI 正在读取中，请稍候重试。",
+                            provider_required: "请在 Claude Code 中用 /model 查看账户可用模型。",
+                            unsupported: "当前服务未运行在 Windows。",
+                            unavailable: "当前服务账户找不到该 CLI。",
+                            empty: "CLI 未返回模型。",
+                            timeout: "读取超时，请确认该 CLI 在命令行可正常响应后重试。",
+                            failed: "模型目录读取失败，请检查 CLI 登录状态或稍后重试。",
+                          } as Record<string, string>)[windowsModels.status] ?? "模型目录读取失败。"}</span>
+                          {(windowsModels.status === "failed" || windowsModels.status === "timeout" || windowsModels.status === "busy") && (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={!client}
+                              onClick={() => void loadWindowsCliModels(windowsCli)}
+                            >
+                              重试
+                            </button>
+                          )}
+                        </div>
                       )}
                     </section>
                   </div>
@@ -2486,6 +3064,7 @@ export default function App() {
                     {client && <ChatModelSettings client={client} onChanged={() => {
                       setChatModelOverride("");
                       setChatModels([]);
+                      setChatModelsNotice("");
                       void refreshAll();
                     }} />}
                   </div>
@@ -2536,7 +3115,7 @@ export default function App() {
                       <div className="muted mono" style={{ lineHeight: 1.8 }}>
                         {capabilities.windows_trusted_direct && (
                           <div className="warn-banner" style={{ marginBottom: 8 }}>
-                            当前已开启 Windows 本机可信直连模式（PA_WIN_TRUSTED_DIRECT=1 · 非沙箱，仅 Job Object 进程回收 + 独立临时副本 + 审批交付）。
+                            当前处于 Windows 本机可信直连模式（默认开启 · 非沙箱，仅 Job Object 进程回收 + 独立临时副本 + 审批交付；设 PA_WIN_TRUSTED_DIRECT=0 可切回沙箱隔离）。
                           </div>
                         )}
                         <div>CLI Worker：{capabilities.worker_configured ? "已接入" : "未配置"} · 启用环境：{(capabilities.supported_runtimes ?? []).map((rt) => formatRuntimeName(rt)).join(" / ") || "无"} · 回归环境：{(capabilities.regression_runtimes ?? []).map((rt) => formatRuntimeName(rt)).join(" / ") || "无"}</div>

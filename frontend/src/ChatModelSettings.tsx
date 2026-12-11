@@ -60,7 +60,9 @@ export default function ChatModelSettings({ client, onChanged }: {
   return (
     <section className="card">
       <h2>对话模型</h2>
-      <p className="muted">支持流式 Responses API。此设置用于聊天中心。</p>
+      <p className="muted">
+        支持流式 Responses API，仅用于聊天中心普通问答（DPAPI 本地加密保存）；任务草稿、模型规划与调研节点使用服务启动时配置的宿主模型（<code className="mono">PA_MODEL_*</code>）。
+      </p>
       {config?.source === "environment" && (
         <p className="muted">当前使用启动环境配置。若要在此保存独立配置，请填写该提供商的 API Key。</p>
       )}

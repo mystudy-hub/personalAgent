@@ -76,10 +76,10 @@ export function formatExecutionTarget(
   runtime?: string | null,
   cli?: string | null,
 ): string {
-  if (!engine) return "自动路由";
+  if (!engine || engine === "auto") return "自动路由";
   if (engine === "host_merge") return "宿主合并";
   if (engine === "host_model") return "宿主模型";
-  if (engine === "auto" || engine === "默认路由" || engine === "自动路由") return engine;
+  if (engine === "默认路由" || engine === "自动路由") return engine;
   const rt = runtime || inferRuntimeFromEngine(engine);
   const fam = cli || inferCliFromEngine(engine) || engine;
   const rtLabel = formatRuntimeName(rt);

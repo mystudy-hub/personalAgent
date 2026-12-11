@@ -214,7 +214,7 @@ class V20CospanFusionTests(unittest.TestCase):
             repo = root / "repo"
             base = _init_sample_repo(repo)
             db = root / "obs.sqlite3"
-            env_patch = {"PA_SESSION_TOKEN": "obs-token", "PA_PORT": "18101", "PA_DB_PATH": str(db)}
+            env_patch = {"PA_SESSION_TOKEN": "obs-token", "PA_PORT": "18101", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
             with patch("os.environ", dict(os.environ) | env_patch), \
                  patch("core.worker_pool.run_worker", side_effect=idle_worker):
                 app = create_app()
@@ -335,7 +335,7 @@ class V20CospanFusionTests(unittest.TestCase):
                 await stop.wait()
 
             env_patch = {"PA_SESSION_TOKEN": "operator-fixture", "PA_MCP_TOKEN": "mcp-fixture",
-                         "PA_PORT": "18102", "PA_DB_PATH": str(db)}
+                         "PA_PORT": "18102", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
             with patch("os.environ", dict(os.environ) | env_patch), \
                  patch("core.worker_pool.run_worker", side_effect=idle_worker):
                 app = create_app()
@@ -435,6 +435,7 @@ class V20CospanFusionTests(unittest.TestCase):
                 "PA_WSL_WORKER_DISTRO": "",
                 "PA_WSL_WORKER_USER": "",
                 "PA_CSV_WORKER_PROJECTS": "{}",
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
             with patch("os.environ", dict(os.environ) | env_patch):
                 app = create_app()
@@ -465,7 +466,7 @@ class V20CospanFusionTests(unittest.TestCase):
                 with patch.dict("os.environ", {
                     "PA_WSL_WORKER_DISTRO": "fixture", "PA_WSL_WORKER_USER": "fixture",
                     "PA_WSL_CLAUDE_ENABLED": "1", "PA_CODING_ENGINES": "codex",
-                    "PA_REVIEW_ENGINES": "claude_code,codex",
+                    "PA_REVIEW_ENGINES": "claude_code,codex", "PA_WIN_TRUSTED_DIRECT": "0",
                 }):
                     app = create_app()
                 with TestClient(app, base_url="http://127.0.0.1:18103") as client:

@@ -113,7 +113,8 @@ class ApiLifecycleTests(unittest.TestCase):
         pid_file.unlink(missing_ok=True)
         env = dict(os.environ, PA_SESSION_TOKEN=self.token, PA_PORT=str(self.port),
                    PA_DB_PATH=str(self.root / "m1.sqlite3"), PA_SIM_WORKERS=workers,
-                   PA_SIM_STEP_SECONDS=step_seconds, PA_SIM_LEASE_SECONDS="0.75")
+                   PA_SIM_STEP_SECONDS=step_seconds, PA_SIM_LEASE_SECONDS="0.75",
+                   PA_WIN_TRUSTED_DIRECT="0")
         for key in ("PA_MODEL_BASE_URL", "PA_MODEL_NAME", "PA_MODEL_API_KEY"):
             env.pop(key, None)
         if model_url is not None:

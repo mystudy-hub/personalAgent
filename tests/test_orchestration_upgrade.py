@@ -106,7 +106,7 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             repo = root / "repo"
             _init_repo(repo)
             db = root / "pa.sqlite3"
-            env_patch = {"PA_SESSION_TOKEN": "tok-1", "PA_PORT": "18201", "PA_DB_PATH": str(db)}
+            env_patch = {"PA_SESSION_TOKEN": "tok-1", "PA_PORT": "18201", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
             with patch("os.environ", dict(os.environ) | env_patch):
                 app = create_app()
                 with TestClient(app, base_url="http://127.0.0.1:18201") as client:
@@ -517,7 +517,7 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             repo = root / "repo"
             _init_repo(repo)
             db = root / "pa.sqlite3"
-            env_patch = {"PA_SESSION_TOKEN": "tok-2", "PA_PORT": "18202", "PA_DB_PATH": str(db)}
+            env_patch = {"PA_SESSION_TOKEN": "tok-2", "PA_PORT": "18202", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
             with patch("os.environ", dict(os.environ) | env_patch):
                 app = create_app()
                 with TestClient(app, base_url="http://127.0.0.1:18202") as client:
@@ -604,6 +604,7 @@ class OrchestrationUpgradeTests(unittest.TestCase):
                 "PA_WSL_WORKER_DISTRO": "pa-worker",
                 "PA_WSL_WORKER_USER": "paworker",
                 "PA_WSL_CLAUDE_ENABLED": "1",
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
             with patch("os.environ", dict(os.environ) | env_patch), \
                  patch("core.api.CodexAdapter", return_value=codex), \

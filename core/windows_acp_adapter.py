@@ -24,6 +24,7 @@ from core.claude_adapter import ReviewOutput
 from core.cli_adapter import AdapterCapabilities
 from core.codex_adapter import CleanupUnconfirmed
 from core.csv_coding import CsvCandidate
+from core.execution_diagnostics import capture_engine_diagnostics
 from core.git_candidate import build_candidate
 from core.git_snapshot import SourceFile, read_source_files
 from core.windows_appcontainer import _has_all_app_packages_rx, appcontainer_stdio_process
@@ -239,6 +240,7 @@ def _job_stdio_process(
     trusted_direct: bool = False,
 ):
     """Run bidirectional stdio process inside a Windows Job Object (used when use_appcontainer=False)."""
+    env = {**env, "TRELLIS_HOOKS": "0", "TRELLIS_DISABLE_HOOKS": "1"}
     if trusted_direct:
         full_env = host_trusted_env(env)
         launch_cmd = resolve_windows_command(command, env=full_env)
@@ -420,6 +422,7 @@ class WindowsACPAdapter:
         cancel: ThreadEvent | None,
     ):
         command, ro_dirs = self._prepare_command_and_ro_dirs(work, flags)
+        env = {**env, "TRELLIS_HOOKS": "0", "TRELLIS_DISABLE_HOOKS": "1"}
         if self.use_appcontainer:
             return _appcontainer_adapter_cm(
                 command,
@@ -616,14 +619,16 @@ class WindowsACPAdapter:
                             raise TimeoutError(f"Windows {self.engine_id} coding timed out")
                         raise
                     stderr_bytes = get_err()
-                if not self.trusted_direct:
-                    audit_acp_notifications(res.notifications, allow_file_tools=True)
-                returned = _collect_windows_outputs(workspace, baseline, target_set)
+                with capture_engine_diagnostics(stderr_bytes):
+                    if not self.trusted_direct:
+                        audit_acp_notifications(res.notifications, allow_file_tools=True)
+                    returned = _collect_windows_outputs(workspace, baseline, target_set)
                 return returned, res, stderr_bytes
 
         returned, res, stderr_bytes = await self._run_in_thread(_do_coding)
         events_bytes = json.dumps(res.notifications, ensure_ascii=False).encode("utf-8")
-        commit = await asyncio.to_thread(build_candidate, repo, store, base, target_set, returned)
+        with capture_engine_diagnostics(stderr_bytes):
+            commit = await asyncio.to_thread(build_candidate, repo, store, base, target_set, returned)
         return CsvCandidate(commit, res.usage, events_bytes, stderr_bytes)
 
     async def review_candidate(

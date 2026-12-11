@@ -559,6 +559,7 @@ class WindowsCliExecutionAndOrchestrationTests(unittest.TestCase):
                     "win-claude-code": [pid],
                     "win-pi": [pid],
                 }),
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
             # Explicitly clear any WSL env vars to verify pure-Windows operation.
             clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("PA_WSL_", "PA_CSV_WORKER_"))}

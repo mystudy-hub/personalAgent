@@ -48,9 +48,11 @@ from core.orchestrator import (
     RepoChangeParameters,
     build_plan,
     generate_editable_plan,
+    is_readonly_goal,
     validate_and_order_plan,
 )
 from core.plan_preflight import preflight_plan
+from core.task_analyzer import analyze_task_request, build_analysis_model_prompt
 from core.project_inspector import (
     expand_allowed_paths, inspect_project_structure, normalize_allowed_path, validate_repo_relative_path,
 )
@@ -70,6 +72,7 @@ class ApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["approve", "reject", "return"]
     comment: Annotated[str, StringConstraints(max_length=2000)] = ""
+    rerun_nodes: list[ShortText] | None = Field(default=None, max_length=12)
 
 
 class ProjectInput(BaseModel):
@@ -94,7 +97,7 @@ class ProjectConfigInput(BaseModel):
     review_engine: ShortText | None = None
     allow_cross_runtime_fallback: bool = False
     allowed_runtimes: list[Literal["wsl", "windows"]] | None = None
-    regression_runtime: Literal["wsl", "windows"] = "wsl"
+    regression_runtime: Literal["wsl", "windows"] | None = None
 
 
 class PlanProfileInput(BaseModel):
@@ -128,12 +131,32 @@ class PlanGenerateInput(TaskFields):
     target_files: list[ShortText] | None = None
     require_failing_baseline: bool = False
     use_model: bool = False
-    preset: Literal["standard", "parallel", "research_standard"] = "standard"
+    preset: Literal["standard", "parallel", "research_standard", "research_only"] = "standard"
     parallel_groups: list[list[ShortText]] | None = None
     coding_engine: ShortText | None = None
     coding_engine_mode: Literal["auto", "prefer", "lock"] | None = None
     review_engine: ShortText | None = None
     review_engine_mode: Literal["auto", "prefer", "lock"] | None = None
+
+
+class TaskAnalyzeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: ShortText
+    goal: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
+    use_model: bool = True
+
+
+class TaskPruneInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: ShortText | None = None
+    statuses: list[Literal["SUCCEEDED", "FAILED", "CANCELLED", "BLOCKED"]] = Field(
+        default_factory=lambda: ["FAILED", "CANCELLED", "BLOCKED"],
+        min_length=1,
+        max_length=4,
+    )
 
 
 class TaskInput(TaskFields):
@@ -221,11 +244,9 @@ def validated_plan(project_id: str, parameters: PlanParameters | RepoChangeParam
 
 
 def create_app() -> FastAPI:
-    token = os.environ.get("PA_SESSION_TOKEN", "")
-    if not token:
-        raise RuntimeError("PA_SESSION_TOKEN is required")
+    token = os.environ.get("PA_SESSION_TOKEN", "").strip()
     mcp_token = os.environ.get("PA_MCP_TOKEN", "").strip()
-    if mcp_token and hmac.compare_digest(mcp_token.encode(), token.encode()):
+    if mcp_token and token and hmac.compare_digest(mcp_token.encode(), token.encode()):
         raise ValueError("PA_MCP_TOKEN must differ from PA_SESSION_TOKEN")
     port = service_port()
     workers = integer_setting("PA_SIM_WORKERS", 2, 1, MAX_WORKERS)
@@ -325,7 +346,8 @@ def create_app() -> FastAPI:
     if raw_readonly_tools not in {"0", "1"}:
         raise ValueError("PA_REVIEW_READONLY_TOOLS must be '0' or '1'")
     review_readonly_tools = raw_readonly_tools == "1"
-    raw_win_trusted = os.environ.get("PA_WIN_TRUSTED_DIRECT", "0").strip()
+    default_win_trusted = "1" if os.name == "nt" else "0"
+    raw_win_trusted = os.environ.get("PA_WIN_TRUSTED_DIRECT", default_win_trusted).strip()
     if raw_win_trusted not in {"0", "1"}:
         raise ValueError("PA_WIN_TRUSTED_DIRECT must be '0' or '1'")
     windows_trusted_direct = raw_win_trusted == "1"
@@ -697,13 +719,13 @@ def create_app() -> FastAPI:
                 return JSONResponse({"detail": "MCP token is not authorized for this operation"}, status_code=403)
             request.state.mcp = True
             return await call_next(request)
-        if not hmac.compare_digest(supplied, f"Bearer {token}".encode()):
+        if token and not hmac.compare_digest(supplied, f"Bearer {token}".encode()):
             return JSONResponse({"detail": "Invalid session token"}, status_code=401)
         return await call_next(request)
 
     @app.get("/health")
     def health():
-        return {"status": "ok"}
+        return {"status": "ok", "auth_required": bool(token)}
 
     @app.get("/system/capabilities")
     def system_capabilities():
@@ -952,7 +974,10 @@ def create_app() -> FastAPI:
             enforced_grant = (norm_review in {"agy", "pi"}) or (not windows_trusted_direct) or (norm_review in review_project_grants)
             if enforced_grant and project_id not in review_project_grants.get(norm_review, frozenset()):
                 raise HTTPException(422, f"Review CLI {norm_review!r} is not authorized for project {project_id!r}")
-        if body.regression_runtime == "windows":
+        effective_reg_runtime = body.regression_runtime or (
+            "windows" if (csv_worker is None and (windows_trusted_direct or windows_python is not None)) else "wsl"
+        )
+        if effective_reg_runtime == "windows":
             if windows_trusted_direct:
                 if not body.test_command or not body.test_command[0].strip() or body.test_command[0].strip().startswith("-"):
                     raise HTTPException(422, "Windows trusted-direct regression requires a valid test_command executable")
@@ -972,7 +997,7 @@ def create_app() -> FastAPI:
                 review_engine=norm_review,
                 allow_cross_runtime_fallback=body.allow_cross_runtime_fallback,
                 allowed_runtimes=body.allowed_runtimes,
-                regression_runtime=body.regression_runtime,
+                regression_runtime=effective_reg_runtime,
             )
         except KeyError as error:
             raise HTTPException(404, "Project not found") from error
@@ -1101,6 +1126,85 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Project not found")
         return _run_preflight(request, body.project_id, body)
 
+    @app.post("/plans/analyze")
+    async def analyze_task_endpoint(body: TaskAnalyzeInput):
+        project = await asyncio.to_thread(manager.get_project, body.project_id)
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        cfg = await asyncio.to_thread(manager.get_project_config, body.project_id)
+        ref = cfg["base_ref"] if cfg is not None else "HEAD"
+        try:
+            structure = await asyncio.to_thread(
+                inspect_project_structure, Path(project["path"]), ref=ref, limit=300,
+            )
+        except Exception:
+            structure = None
+
+        caps = system_capabilities()
+        recalled = await asyncio.to_thread(
+            memory.recall_for_event,
+            body.project_id,
+            event="plan",
+            paths=[],
+            keywords=[body.title or "", body.goal],
+        )
+        guards = await asyncio.to_thread(memory.active_guards, body.project_id)
+
+        model_answer: str | None = None
+        model_fallback_reason: str | None = None
+        if body.use_model:
+            instructions, payload = build_analysis_model_prompt(
+                project_name=project["name"],
+                goal=body.goal,
+                structure=structure,
+                coding_engines=caps["coding_engines"],
+                review_engines=caps["review_engines"],
+            )
+            saved_chat = None
+            try:
+                saved_chat = await asyncio.to_thread(chat_settings.load)
+            except Exception:
+                saved_chat = None
+            if saved_chat is not None:
+                adapter = ResponsesModel(saved_chat.base_url, saved_chat.model_name, saved_chat.api_key)
+                try:
+                    model_answer = await asyncio.wait_for(adapter.ask(instructions, payload), timeout=12.0)
+                except asyncio.TimeoutError:
+                    model_fallback_reason = "对话模型响应超时，已使用本地仓库智能分析"
+                except ModelError as err:
+                    model_fallback_reason = f"对话模型暂不可用（{err}），已使用本地仓库智能分析"
+                finally:
+                    await adapter.close()
+            elif model is not None:
+                try:
+                    model_answer = await asyncio.wait_for(model.ask(instructions, payload), timeout=12.0)
+                except asyncio.TimeoutError:
+                    model_fallback_reason = "宿主模型响应超时，已使用本地仓库智能分析"
+                except ModelError as err:
+                    model_fallback_reason = f"宿主模型暂不可用（{err}），已使用本地仓库智能分析"
+
+        preliminary = analyze_task_request(
+            project_id=body.project_id,
+            project_name=project["name"],
+            goal=body.goal,
+            title=body.title,
+            structure=structure,
+            project_config=cfg,
+            execution_options=caps["execution_options"],
+            coding_engines=caps["coding_engines"],
+            review_engines=caps["review_engines"],
+            regression_runtimes=caps["regression_runtimes"],
+            windows_trusted_direct=caps["windows_trusted_direct"],
+            review_limit=review_limit,
+            recalled_memories=recalled,
+            guard_hints=evaluate_plan_guards(guards, (structure or {}).get("files", [])[:300]),
+            model_answer=model_answer,
+            model_fallback_reason=model_fallback_reason,
+        )
+        # Re-evaluate guard hints strictly for the recommended target_files.
+        preliminary["guard_hints"] = evaluate_plan_guards(guards, preliminary["target_files"])
+        return preliminary
+
     @app.post("/plans/generate")
     async def generate_plan(body: PlanGenerateInput, request: Request):
         if not await asyncio.to_thread(manager.project_exists, body.project_id):
@@ -1110,7 +1214,8 @@ def create_app() -> FastAPI:
             raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
         allowed_paths = await asyncio.to_thread(_authorized_files, body.project_id, cfg)
         model_answer = None
-        if body.use_model and model is not None:
+        readonly_plan = body.preset == "research_only" or (body.preset != "parallel" and is_readonly_goal(body.goal))
+        if body.use_model and model is not None and not readonly_plan:
             project = await asyncio.to_thread(manager.get_project, body.project_id)
             allowed_set = set(allowed_paths)
             try:
@@ -1466,13 +1571,35 @@ def create_app() -> FastAPI:
     @app.post("/tasks/{task_id}/approvals/{approval_id}")
     def decide_approval(task_id: str, approval_id: str, body: ApprovalInput):
         try:
-            return manager.decide_approval(task_id, approval_id, body.decision, body.comment)
+            return manager.decide_approval(
+                task_id, approval_id, body.decision, body.comment,
+                rerun_nodes=body.rerun_nodes,
+            )
         except KeyError as error:
             raise HTTPException(404, "Task or approval not found") from error
         except Conflict as error:
             raise HTTPException(409, str(error)) from error
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
+
+    @app.post("/tasks/prune")
+    def prune_tasks(body: TaskPruneInput):
+        try:
+            return manager.prune_tasks(
+                statuses=tuple(body.statuses),
+                project_id=body.project_id,
+            )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.delete("/tasks/{task_id}")
+    def delete_task(task_id: str):
+        try:
+            return manager.delete_task(task_id)
+        except KeyError as error:
+            raise HTTPException(404, "Task not found") from error
+        except Conflict as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.post("/tasks/{task_id}/{action}")
     def control_task(task_id: str, action: Literal["pause", "resume", "cancel"]):

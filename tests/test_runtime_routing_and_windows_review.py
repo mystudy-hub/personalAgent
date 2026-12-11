@@ -607,6 +607,7 @@ print(json.dumps({"type": "result", "is_error": False, "result": verdict, "usage
                 "PA_WIN_CLAUDE_VERSION": "2.1.227",
                 # Pre-grant project ids once created; first register project then patch grants or use project id!
                 "PA_REVIEW_CLI_PROJECTS": '{"win-pi":["placeholder"],"win-claude-code":["placeholder"]}',
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
 
             with patch.object(os, "environ", dict(os.environ) | env_patch), \

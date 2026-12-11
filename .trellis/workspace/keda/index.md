@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 35
-- **Last Active**: 2026-12-08
+- **Total Sessions**: 39
+- **Last Active**: 2026-12-10
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~658 | Active |
+| `journal-1.md` | ~770 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,10 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 39 | 2026-12-10 | 实时编排跟踪与网页耗时同步 | - | `main` |
+| 38 | 2026-12-10 | 编排失败恢复：只读分析、子进程钩子与失败事件 | - | `main` |
+| 37 | 2026-12-09 | PA_SESSION_TOKEN 改为可选（默认免令牌直进本机工作台） | - | `main` |
+| 36 | 2026-12-09 | Windows 默认启用本机可信直连模式并优化工作台编排与 CLI 设置 | - | `main` |
 | 35 | 2026-12-08 | 新增 Windows 本机可信直连模式（opt-in PA_WIN_TRUSTED_DIRECT=1） | - | `main` |
 | 34 | 2026-12-08 | 完成首个 WSL Codex 工具隔离合成原型 | - | `main` |
 | 33 | 2026-12-07 | 确认进入完整工具隔离原型的验证性开发 | - | `main` |

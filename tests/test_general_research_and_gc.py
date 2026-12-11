@@ -192,6 +192,7 @@ class GeneralResearchAndPlanBoundaryTests(unittest.TestCase):
                 "PA_MODEL_BASE_URL": "http://127.0.0.1:9999/v1",
                 "PA_MODEL_NAME": "spy-model",
                 "PA_MODEL_API_KEY": "test-key",
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
             hdr = {"Authorization": "Bearer test-token", "Host": "127.0.0.1:8000"}
             with patch.dict(os.environ, env, clear=False), \
@@ -251,6 +252,7 @@ class GeneralResearchAndPlanBoundaryTests(unittest.TestCase):
                 "PA_MODEL_BASE_URL": "http://127.0.0.1:9999/v1",
                 "PA_MODEL_NAME": "combined-model",
                 "PA_MODEL_API_KEY": "test-key",
+                "PA_WIN_TRUSTED_DIRECT": "0",
             }
             hdr = {"Authorization": "Bearer test-token", "Host": "127.0.0.1:8000"}
             async def idle_worker(_manager, stop, **_kwargs):

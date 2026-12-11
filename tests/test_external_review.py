@@ -108,6 +108,7 @@ else:
             "PA_CODING_ENGINES": "codex,pi", "PA_REVIEW_ENGINES": "agy,pi",
             "PA_REVIEW_CLI_PROJECTS": '{"pi":[" placeholder "],"agy":["project-a"]}',
             "PA_REVIEW_PROBE_TIMEOUT_SECONDS": "2",
+            "PA_WIN_TRUSTED_DIRECT": "0",
         }), patch.object(ExternalReviewAdapter, "probe", probe), patch.object(
             ExternalReviewAdapter, "verify_synthetic_review", verify_synthetic_review,
         ):
@@ -146,6 +147,7 @@ else:
             "PA_WSL_WORKER_DISTRO": "fixture", "PA_WSL_WORKER_USER": "fixture", "PA_CSV_WORKER_PROJECTS": "{}",
             "PA_WSL_CLAUDE_ENABLED": "0", "PA_WSL_PI_VERSION": "1.2.3",
             "PA_REVIEW_CLI_PROJECTS": '{"pi":["project-b"]}',
+            "PA_WIN_TRUSTED_DIRECT": "0",
         }), patch.object(ExternalReviewAdapter, "probe", probe), patch.object(
             ExternalReviewAdapter, "verify_synthetic_review", verify_synthetic_review,
         ):
