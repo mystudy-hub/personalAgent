@@ -78,8 +78,34 @@ CODEX_REVIEW_SCHEMA = {
         "candidate_id": {"type": "string"},
         "verdict": {"type": "string", "enum": ["pass", "revise"]},
         "reason": {"type": "string"},
+        "checks": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["id", "status", "evidence"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pass", "fail", "unverified"]},
+                    "evidence": {"type": "string"},
+                },
+            },
+        },
+        "defects": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["id", "severity", "file", "summary", "fix_hint"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
+                    "file": {"type": ["string", "null"]},
+                    "summary": {"type": "string"},
+                    "fix_hint": {"type": ["string", "null"]},
+                },
+            },
+        },
     },
-    "required": ["candidate_id", "verdict", "reason"],
+    "required": ["candidate_id", "verdict", "reason", "checks", "defects"],
     "additionalProperties": False,
 }
 

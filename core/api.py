@@ -49,12 +49,11 @@ from core.orchestrator import (
     build_plan,
     generate_editable_plan,
     is_readonly_goal,
-    validate_and_order_plan,
 )
 from core.plan_preflight import preflight_plan
 from core.task_analyzer import analyze_task_request, build_analysis_model_prompt
 from core.project_inspector import (
-    expand_allowed_paths, inspect_project_structure, normalize_allowed_path, validate_repo_relative_path,
+    expand_allowed_paths, inspect_project_structure, normalize_allowed_path, path_matches_scope, validate_repo_relative_path,
 )
 from core.service_config import decimal_setting, integer_setting, object_setting, service_port
 from core.task_manager import TERMINAL, Conflict, TaskManager
@@ -125,7 +124,21 @@ class DraftInput(TaskFields):
     plan_parameters: AnyPlanParameters
 
 
+class TaskConstraints(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    readonly: bool = False
+    write_limit: list[ShortText] | None = None
+    require_failure: bool = False
+
+
+class PreflightInput(CustomPlanInput):
+    goal: str = ""
+    execution_config: ProjectConfigInput | None = None
+    constraints: TaskConstraints = Field(default_factory=TaskConstraints)
+
+
 class PlanGenerateInput(TaskFields):
+    execution_config: ProjectConfigInput | None = None
     model_config = ConfigDict(extra="forbid")
 
     target_files: list[ShortText] | None = None
@@ -140,6 +153,7 @@ class PlanGenerateInput(TaskFields):
 
 
 class TaskAnalyzeInput(BaseModel):
+    constraints: TaskConstraints = Field(default_factory=TaskConstraints)
     model_config = ConfigDict(extra="forbid")
 
     project_id: ShortText
@@ -160,6 +174,11 @@ class TaskPruneInput(BaseModel):
 
 
 class TaskInput(TaskFields):
+    execution_config: ProjectConfigInput | None = None
+    save_as_default: bool = False
+    expected_base: str | None = None
+    expected_defaults: str | None = None
+    constraints: TaskConstraints = Field(default_factory=TaskConstraints)
     submission_key: ShortText
     plan_parameters: AnyPlanParameters | None = None
     custom_plan: CustomPlanInput | None = None
@@ -962,6 +981,16 @@ def create_app() -> FastAPI:
 
     @app.put("/projects/{project_id}/config")
     def set_project_config(project_id: str, body: ProjectConfigInput):
+        try:
+            return manager.set_project_config(project_id, **_config_values(project_id, body))
+        except KeyError as error:
+            raise HTTPException(404, "Project not found") from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    def _config_values(project_id: str, body: ProjectConfigInput):
+        if not body.base_ref.startswith("refs/heads/") or body.test_command[0].startswith("-") or body.allowed_runtimes == []:
+            raise HTTPException(422, "请检查基线分支、回归命令和运行环境。")
         norm_coding = normalize_target_id(body.coding_engine)
         norm_review = normalize_target_id(body.review_engine)
         win_cli_ids = {"win-codex", "win-pi", "win-claude-code", "win-agy"}
@@ -988,8 +1017,7 @@ def create_app() -> FastAPI:
                     raise HTTPException(422, "Windows regression currently requires a Python test_command")
         try:
             clean_paths = list(dict.fromkeys(normalize_allowed_path(p) for p in body.allowed_paths))
-            return manager.set_project_config(
-                project_id,
+            return dict(
                 base_ref=body.base_ref,
                 test_command=body.test_command,
                 allowed_paths=clean_paths,
@@ -1088,14 +1116,16 @@ def create_app() -> FastAPI:
             allowed_paths = _authorized_files(project_id, cfg)
         return validated_plan(project_id, parameters, allowed_paths=allowed_paths)
 
-    def _run_preflight(request: Request, project_id: str, custom_plan: CustomPlanInput) -> dict:
+    def _run_preflight(request: Request, project_id: str, custom_plan: CustomPlanInput,
+                       cfg=None, goal="", constraints=None) -> dict:
         project = manager.get_project(project_id)
-        cfg = manager.get_project_config(project_id)
+        defaults = manager.get_project_config(project_id)
+        cfg = cfg or defaults
         pool = getattr(request.app.state, "worker_pool", None)
         worker_slots = [slot.view() for slot in pool.slots.values()] if pool is not None else []
         router_or_adapter = active_router if active_router is not None else (csv_worker[0] if csv_worker is not None else None)
         host_review_available = model is not None and review_grants.get(project_id) == model.endpoint
-        return preflight_plan(
+        report = preflight_plan(
             project_id,
             custom_plan,
             project_path=Path(project["path"]),
@@ -1108,23 +1138,29 @@ def create_app() -> FastAPI:
             windows_regression_available=(windows_python is not None or windows_trusted_direct),
             wsl_regression_available=(csv_worker is not None),
             windows_trusted_direct=windows_trusted_direct,
+            goal=goal,
+            **(constraints or TaskConstraints()).model_dump(),
         )
+        grants = (defaults or {}).get("allowed_paths") or []
+        report["defaults_version"] = manager.config_version(defaults)
+        report["additional_read_files"] = [
+            path for path in report.get("read_files", []) if not any(path_matches_scope(path, rule) for rule in grants)
+        ]
+        return report
 
-    def _resolve_custom_plan(request: Request, project_id: str, custom_plan: CustomPlanInput) -> tuple[dict, dict]:
-        cfg = manager.get_project_config(project_id)
-        if cfg is None:
-            raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
-        report = _run_preflight(request, project_id, custom_plan)
+    def _resolve_custom_plan(request: Request, project_id: str, custom_plan: CustomPlanInput, **options) -> tuple[dict, dict]:
+        report = _run_preflight(request, project_id, custom_plan, **options)
         if report["blocking"] or report["plan"] is None:
             detail = "; ".join(item["message"] for item in report["issues"]) or "Plan preflight failed"
             raise HTTPException(422, detail)
         return report["plan"], report
 
     @app.post("/plans/preflight")
-    def preflight_plan_endpoint(body: CustomPlanInput, request: Request):
+    def preflight_plan_endpoint(body: PreflightInput, request: Request):
         if not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
-        return _run_preflight(request, body.project_id, body)
+        cfg = _config_values(body.project_id, body.execution_config) if body.execution_config else None
+        return _run_preflight(request, body.project_id, body, cfg=cfg, goal=body.goal, constraints=body.constraints)
 
     @app.post("/plans/analyze")
     async def analyze_task_endpoint(body: TaskAnalyzeInput):
@@ -1153,10 +1189,17 @@ def create_app() -> FastAPI:
         model_answer: str | None = None
         model_fallback_reason: str | None = None
         if body.use_model:
+            model_structure = None
+            if cfg and structure:
+                visible = [path for path in structure["files"]
+                           if any(path_matches_scope(path, rule) for rule in cfg["allowed_paths"])]
+                model_structure = {"files": visible, "directories": [
+                    d for d in structure["directories"] if any(p.startswith(d) for p in visible)
+                ]}
             instructions, payload = build_analysis_model_prompt(
                 project_name=project["name"],
                 goal=body.goal,
-                structure=structure,
+                structure=model_structure,
                 coding_engines=caps["coding_engines"],
                 review_engines=caps["review_engines"],
             )
@@ -1200,6 +1243,7 @@ def create_app() -> FastAPI:
             guard_hints=evaluate_plan_guards(guards, (structure or {}).get("files", [])[:300]),
             model_answer=model_answer,
             model_fallback_reason=model_fallback_reason,
+            **body.constraints.model_dump(),
         )
         # Re-evaluate guard hints strictly for the recommended target_files.
         preliminary["guard_hints"] = evaluate_plan_guards(guards, preliminary["target_files"])
@@ -1209,13 +1253,22 @@ def create_app() -> FastAPI:
     async def generate_plan(body: PlanGenerateInput, request: Request):
         if not await asyncio.to_thread(manager.project_exists, body.project_id):
             raise HTTPException(404, "Project not found")
-        cfg = await asyncio.to_thread(manager.get_project_config, body.project_id)
+        if body.execution_config and getattr(request.state, "mcp", False):
+            raise HTTPException(403, "MCP cannot grant task execution settings")
+        cfg = (_config_values(body.project_id, body.execution_config) if body.execution_config
+               else await asyncio.to_thread(manager.get_project_config, body.project_id))
         if cfg is None:
             raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
         allowed_paths = await asyncio.to_thread(_authorized_files, body.project_id, cfg)
         model_answer = None
-        readonly_plan = body.preset == "research_only" or (body.preset != "parallel" and is_readonly_goal(body.goal))
-        if body.use_model and model is not None and not readonly_plan:
+        readonly_plan = body.preset == "research_only" or is_readonly_goal(body.goal)
+        # A preview may propose extra grants. Do not send those paths to a planner.
+        defaults = await asyncio.to_thread(manager.get_project_config, body.project_id)
+        may_send_paths = defaults and cfg["base_ref"] == defaults["base_ref"] and all(
+            any(path_matches_scope(p, scope) for scope in defaults["allowed_paths"])
+            for p in allowed_paths + (body.target_files or [])
+        )
+        if body.use_model and model is not None and not readonly_plan and may_send_paths:
             project = await asyncio.to_thread(manager.get_project, body.project_id)
             allowed_set = set(allowed_paths)
             try:
@@ -1287,7 +1340,14 @@ def create_app() -> FastAPI:
             "require_failing_baseline": plan["require_failing_baseline"],
             "nodes": plan["nodes"],
         })
-        preflight = await asyncio.to_thread(_run_preflight, request, body.project_id, custom_plan_obj)
+        constraints = TaskConstraints(
+            readonly=readonly_plan or bool(plan.get("conflicts")),
+            write_limit=body.target_files or ([p for group in body.parallel_groups for p in group] if body.parallel_groups else None),
+            require_failure=body.require_failing_baseline,
+        )
+        preflight = await asyncio.to_thread(_run_preflight, request, body.project_id, custom_plan_obj,
+                                            cfg, body.goal, constraints)
+        preflight["conflicts"] = plan.get("conflicts", [])
         recalled = await asyncio.to_thread(
             memory.recall_for_event,
             body.project_id,
@@ -1304,6 +1364,10 @@ def create_app() -> FastAPI:
                 "goal": body.goal,
                 "submission_key": uuid4().hex,
                 "custom_plan": custom_plan_obj.model_dump(exclude_none=True),
+                "constraints": constraints.model_dump(),
+                "expected_base": preflight.get("base_commit"),
+                "expected_defaults": preflight.get("defaults_version"),
+                "execution_config": body.execution_config,
             },
             "plan": plan,
             "preflight": preflight,
@@ -1332,15 +1396,34 @@ def create_app() -> FastAPI:
             raise HTTPException(422, "Choose at most one of plan_parameters, custom_plan, or model_plan")
         if (body.plan_parameters or body.custom_plan) and not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
+        if getattr(request.state, "mcp", False) and (body.execution_config or body.save_as_default):
+            raise HTTPException(403, "MCP cannot grant task execution settings")
+        override = _config_values(body.project_id, body.execution_config) if body.execution_config else None
+        if body.save_as_default and not override:
+            raise HTTPException(422, "保存项目默认配置需要提供任务配置。")
+        report = {}
         if body.custom_plan is not None:
-            plan, _ = _resolve_custom_plan(request, body.project_id, body.custom_plan)
+            plan, report = _resolve_custom_plan(request, body.project_id, body.custom_plan,
+                                                 cfg=override, goal=body.goal, constraints=body.constraints)
+        elif isinstance(body.plan_parameters, RepoChangeParameters):
+            generated = validated_plan(body.project_id, body.plan_parameters)
+            plan, report = _resolve_custom_plan(request, body.project_id,
+                CustomPlanInput.model_validate({**generated, "template": "multi_step"}),
+                cfg=override, goal=body.goal, constraints=body.constraints)
         elif body.plan_parameters is not None:
             plan = _resolve_plan(body.project_id, body.plan_parameters)
         else:
             plan = None
+        if not report and (override or (body.constraints.readonly and (plan or body.model_plan))):
+            raise HTTPException(422, "执行模板与任务约束不符。")
         try:
             task, created = manager.submit(body.project_id, body.submission_key, body.title, body.goal,
-                                           plan=plan, model_plan=body.model_plan)
+                                           plan=plan, model_plan=body.model_plan, execution_config=override,
+                                           save_as_default=body.save_as_default, trusted_direct=windows_trusted_direct,
+                                           expected_defaults=body.expected_defaults or report.get("defaults_version"),
+                                           expected_base=body.expected_base or report.get("base_commit"))
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         except KeyError as error:
             raise HTTPException(404, "Project not found") from error
         except Conflict as error:

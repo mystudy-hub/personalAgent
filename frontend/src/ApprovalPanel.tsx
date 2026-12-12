@@ -192,12 +192,26 @@ export default function ApprovalPanel({
               <div className="artifact-summary-box mb-sm">
                 <div className="row row-between mb-xs">
                   <strong>独立审查结论</strong>
+                  {!reviewInfo.checks?.length && <span className="warn-banner">旧记录未提供逐项验收证据</span>}
                   {reviewInfo.verdict && (
                     <span className={`badge ${reviewInfo.verdict === "pass" ? "SUCCEEDED" : "BLOCKED"}`}>
                       {verdictLabel(reviewInfo.verdict)}
                     </span>
                   )}
                 </div>
+                {selectedApproval.evidence.contract && (
+                  <p className="artifact-text">{selectedApproval.evidence.contract.goal}</p>
+                )}
+                {reviewInfo.checks?.map((check) => (
+                  <div key={check.id} className="mb-xs">
+                    <strong>{check.status === "pass" ? "已验证" : "未通过或待验证"}</strong>{" "}
+                    {selectedApproval.evidence.contract?.requirements.find((r) => r.id === check.id)?.text || check.id}
+                    <div className="muted">{check.evidence}</div>
+                  </div>
+                ))}
+                {selectedApproval.evidence.test_summary?.baseline?.failed_cases?.map((name) => (
+                  <div key={name} className="mono">基线失败用例 {name}</div>
+                ))}
                 {reviewInfo.reason && (
                   <div className="artifact-text">{reviewInfo.reason}</div>
                 )}

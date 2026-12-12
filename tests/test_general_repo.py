@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from tests.review_fixtures import passing_checks
 from core.csv_coding import CsvCandidate
 from core.git_candidate import build_candidate
 from core.git_delivery import read_delivery_ref
@@ -125,7 +126,7 @@ class GeneralRepoTests(unittest.TestCase):
 
             review = tm.claim("worker", 5)
             aid = tm.finish_git_review(
-                review, {"candidate_id": coding.id, "verdict": "pass", "reason": "Feature candidate verified"},
+                review, {"candidate_id": coding.id, "verdict": "pass", "checks": passing_checks(task), "reason": "Feature candidate verified"},
                 ttl=3600, review_executor="claude_code",
             )
             tm.decide_approval(task["id"], aid, "approve", "LGTM")

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.api import create_app
 from core.claude_adapter import ReviewOutput
 from core.csv_coding import CsvCandidate
@@ -482,7 +483,7 @@ class WindowsTrustedDirectExecutionTests(unittest.TestCase):
                 return ReviewOutput(
                     text=json.dumps({
                         "candidate_id": evidence["candidate_id"],
-                        "verdict": "pass",
+                        "verdict": "pass", "checks": passing_checks(evidence),
                         "reason": f"trusted direct review by {self.engine_id}",
                     }),
                     events=b"",

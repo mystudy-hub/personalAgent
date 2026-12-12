@@ -18,10 +18,11 @@ from core.db_migrations import migrate_database
 from core.execution_diagnostics import classify_failure_layer, redact_diagnostic
 from core.delivery_service import DEFAULT_DELIVERY_LEASE_SECONDS, deliver_next_approval
 from core.execution_options import REGRESSION_RUNTIMES, RUNTIMES, infer_cli_family, infer_runtime, normalize_target_id
-from core.project_inspector import path_matches_scope
+from core.project_inspector import expand_target_scope, inspect_project_structure, path_matches_scope
+from core.task_constraints import check_task_constraints, is_readonly_goal, write_scopes
 
-from core.worker_protocol import CodingResult, RESULT_TYPES, defect_signature, evidence_problem
-from core.git_delivery import DeliveryConflict, check_delivery_digest, create_delivery_ref, delivery_diff, delivery_paths, read_delivery_ref
+from core.worker_protocol import CodingResult, RESULT_TYPES, defect_signature, evidence_problem, review_contract, review_problem
+from core.git_delivery import check_delivery_digest, create_delivery_ref, delivery_diff, delivery_paths, read_delivery_ref
 from core.git_candidate import import_reviewed_candidate
 
 
@@ -327,7 +328,11 @@ class TaskManager:
                 raise KeyError("Project not found")
             return dict(row)
 
-    def set_project_config(self, project_id: str, *, base_ref: str, test_command: list[str],
+    def set_project_config(self, project_id: str, **settings) -> dict:
+        with self.connection(write=True) as db:
+            return self._write_project_config(db, project_id, **settings)
+
+    def _write_project_config(self, db, project_id: str, *, base_ref: str, test_command: list[str],
                            allowed_paths: list[str], coding_engine: str | None = None,
                            review_engine: str | None = None,
                            allow_cross_runtime_fallback: bool = False,
@@ -350,32 +355,31 @@ class TaskManager:
                 raise ValueError(f"allowed_runtimes must be a non-empty subset of {RUNTIMES}")
         norm_coding = normalize_target_id(coding_engine)
         norm_review = normalize_target_id(review_engine)
-        with self.connection(write=True) as db:
-            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
-                raise KeyError("Project not found")
-            db.execute(
-                """INSERT INTO project_configs
-                   (project_id, base_ref, test_command, allowed_paths, coding_engine, review_engine,
-                    allow_cross_runtime_fallback, allowed_runtimes, regression_runtime)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(project_id) DO UPDATE SET
-                     base_ref=excluded.base_ref,
-                     test_command=excluded.test_command,
-                     allowed_paths=excluded.allowed_paths,
-                     coding_engine=excluded.coding_engine,
-                     review_engine=excluded.review_engine,
-                     allow_cross_runtime_fallback=excluded.allow_cross_runtime_fallback,
-                     allowed_runtimes=excluded.allowed_runtimes,
-                     regression_runtime=excluded.regression_runtime,
-                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
-                (project_id, base_ref, json.dumps(test_command, ensure_ascii=False),
-                 json.dumps(allowed_paths, ensure_ascii=False), norm_coding, norm_review,
-                 int(bool(allow_cross_runtime_fallback)),
-                 json.dumps(cleaned_runtimes) if cleaned_runtimes is not None else None,
-                 regression_runtime),
-            )
-            row = db.execute("SELECT * FROM project_configs WHERE project_id = ?", (project_id,)).fetchone()
-            return self._project_config_dict(row)
+        if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
+            raise KeyError("Project not found")
+        db.execute(
+            """INSERT INTO project_configs
+               (project_id, base_ref, test_command, allowed_paths, coding_engine, review_engine,
+                allow_cross_runtime_fallback, allowed_runtimes, regression_runtime)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET
+                 base_ref=excluded.base_ref,
+                 test_command=excluded.test_command,
+                 allowed_paths=excluded.allowed_paths,
+                 coding_engine=excluded.coding_engine,
+                 review_engine=excluded.review_engine,
+                 allow_cross_runtime_fallback=excluded.allow_cross_runtime_fallback,
+                 allowed_runtimes=excluded.allowed_runtimes,
+                 regression_runtime=excluded.regression_runtime,
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
+            (project_id, base_ref, json.dumps(test_command, ensure_ascii=False),
+             json.dumps(allowed_paths, ensure_ascii=False), norm_coding, norm_review,
+             int(bool(allow_cross_runtime_fallback)),
+             json.dumps(cleaned_runtimes) if cleaned_runtimes is not None else None,
+             regression_runtime),
+        )
+        row = db.execute("SELECT * FROM project_configs WHERE project_id = ?", (project_id,)).fetchone()
+        return self._project_config_dict(row)
 
     @staticmethod
     def _project_config_dict(row) -> dict:
@@ -494,8 +498,62 @@ class TaskManager:
             if deleted.rowcount != 1:
                 raise KeyError("Plan profile not found")
 
+    @staticmethod
+    def _config_on(db, project_id):
+        row = db.execute("SELECT * FROM project_configs WHERE project_id=?", (project_id,)).fetchone()
+        return TaskManager._project_config_dict(row) if row else None
+
+    @staticmethod
+    def config_version(config: dict | None) -> str:
+        return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+    def execution_config(self, task: dict) -> dict:
+        """Recheck revocations without letting later grants expand a queued task."""
+        snapshot = (task["plan"] or {}).get("execution_snapshot")
+        if not snapshot:
+            raise ValueError("任务缺少提交时的授权快照，请复核后重新派发。")
+        cfg = snapshot["config"]
+        current = self.get_project_config(task["project_id"])
+        previous = snapshot["defaults"]
+        if current != previous:
+            if current is None:
+                raise ValueError("项目授权已撤销，请复核任务。")
+            revoked = [p for p in snapshot["read_files"]
+                       if not any(path_matches_scope(p, rule) for rule in current["allowed_paths"])]
+            if revoked:
+                raise ValueError(f"项目读取授权已收窄，请复核：{revoked[:5]}")
+            for key in ("base_ref", "test_command", "regression_runtime", "allowed_runtimes",
+                        "allow_cross_runtime_fallback", "coding_engine", "review_engine"):
+                if current.get(key) != (previous or {}).get(key) and current.get(key) != cfg.get(key):
+                    raise ValueError(f"项目配置 {key} 已变更，请复核后重新派发。")
+        repo = Path(self.get_project(task["project_id"])["path"])
+        actual = read_delivery_ref(repo, cfg["base_ref"])
+        if actual != snapshot["base_commit"]:
+            raise ValueError(f"基线已变更 {snapshot['base_commit'][:12]} → {(actual or 'missing')[:12]}，请复核。")
+        return {**cfg, "allowed_paths": snapshot["read_files"], "base_commit": actual}
+
     def submit(self, project_id: str, key: str, title: str, goal: str, *,
-               plan=None, model_plan: bool = False) -> tuple[dict, bool]:
+               plan=None, model_plan: bool = False, execution_config=None, save_as_default=False,
+               expected_base=None, expected_defaults=None, trusted_direct=None) -> tuple[dict, bool]:
+        repository_task = (plan or {}).get("template") in ("multi_step", "repo_change")
+        if (model_plan or self._has_coding_node({"plan": plan})) and is_readonly_goal(goal):
+            raise ValueError("只读任务不能执行编码计划。")
+        defaults = self.get_project_config(project_id) if repository_task else None
+        cfg = execution_config or defaults
+        snapshot = None
+        if repository_task and cfg:
+            repo = Path(self.get_project(project_id)["path"])
+            structure = inspect_project_structure(repo, cfg["base_ref"], limit=None)
+            if expected_base and structure["commit"] != expected_base:
+                raise Conflict("基线在预检后发生变化，请重新预检。")
+            files = expand_target_scope(cfg["allowed_paths"], structure["files"])
+            check_task_constraints(goal, plan, files)
+            snapshot = {
+                "base_commit": structure["commit"], "read_files": files,
+                "write_files": expand_target_scope(write_scopes(plan), files),
+                "config": cfg, "defaults": defaults, "trusted_direct": trusted_direct,
+                "override": execution_config, "save_as_default": save_as_default,
+            }
         with self.connection(write=True) as db:
             if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is None:
                 raise KeyError(project_id)
@@ -506,11 +564,24 @@ class TaskManager:
             if current is not None:
                 task = self._task(current)
                 comparable_plan = None if task["model_plan"] else task["plan"]
+                if comparable_plan and "execution_snapshot" in comparable_plan:
+                    comparable_plan = dict(comparable_plan)
+                    bound = comparable_plan.pop("execution_snapshot")
+                    if (bound["override"], bound["save_as_default"]) != (execution_config, save_as_default):
+                        raise Conflict("Submission key already binds different execution settings")
                 if (task["title"], task["goal"], comparable_plan, bool(task["model_plan"])) != (
                     title, goal, plan, model_plan
                 ):
                     raise Conflict("Submission key already binds a different task")
                 return task, False
+            if snapshot:
+                if expected_defaults and expected_defaults != self.config_version(defaults):
+                    raise Conflict("预检后项目默认配置已更改，请重新预检并核对授权。")
+                if self._config_on(db, project_id) != defaults:
+                    raise Conflict("项目授权在派发时发生变化，请重新预检。")
+                if save_as_default:
+                    snapshot["defaults"] = self._write_project_config(db, project_id, **execution_config)
+                plan = {**plan, "execution_snapshot": snapshot}
             nodes = (plan or {}).get("nodes") or []
             parallel_nodes = ((plan or {}).get("template") == "multi_step" and bool(nodes)
                               and (all(node["role"].lower() == "research" for node in nodes)
@@ -1353,7 +1424,7 @@ class TaskManager:
                 delivery["evidence"] = {
                     key: evidence[key] for key in (
                         "command", "baseline_exit", "candidate_exit", "coding_executor",
-                        "review_executor", "coding_attempt", "review_attempt", "review", "sources",
+                        "review_executor", "coding_attempt", "review_attempt", "review", "sources", "contract", "test_summary",
                     ) if key in evidence
                 }
                 delivery_history.append(delivery)
@@ -1546,7 +1617,8 @@ class TaskManager:
                 key: task[key]
                 for key in ("id", "status", "checkpoint", "review_round", "blocked_reason", "model_calls")
             } | {
-                "plan": task["plan"],
+                "plan": {k: v for k, v in task["plan"].items() if k != "execution_snapshot"} if task["plan"] else None,
+                "execution_snapshot": (task["plan"] or {}).get("execution_snapshot"),
                 "artifacts": artifacts,
                 "deliveries": delivery_history,
                 "recalled_memories": recalled_memories,
@@ -1905,8 +1977,9 @@ class TaskManager:
                                 require_failing_baseline: bool = True, sources=None,
                                 baseline_status: str = "exited", candidate_status: str = "exited",
                                 regression_runtime: str | None = None,
-                                regression_isolation: str | None = None):
+                                regression_isolation: str | None = None, test_summary: dict | None = None):
         """Called by the host after isolated regressions; no public candidate submission API."""
+        self._check_candidate_scope(attempt, store, base_ref, base, candidate)
         diff = delivery_diff(store, base, candidate)
         payload = {
             "kind": "tested_git_candidate", "candidate_store": str(store.resolve(strict=True)),
@@ -1922,6 +1995,8 @@ class TaskManager:
             "candidate_log": candidate_log,
             "usage": usage, "require_failing_baseline": require_failing_baseline,
         }
+        if test_summary is not None:
+            payload["test_summary"] = test_summary
         if regression_runtime is not None:
             payload["regression_runtime"] = regression_runtime
         if regression_isolation is not None:
@@ -1930,7 +2005,22 @@ class TaskManager:
             payload["sources"] = sources
         self._record_coding_artifact(attempt, payload)
 
+    def _check_candidate_scope(self, attempt, store, base_ref, base, candidate):
+        task = self.get_task(attempt.task_id)
+        plan = task.get("plan") or {}
+        snapshot = plan.get("execution_snapshot")
+        if snapshot:
+            self.execution_config(task)
+            allowed = set(snapshot["write_files"])
+            node = next((n for n in plan["nodes"] if n["id"] == attempt.node_id), {})
+            if node.get("target_files"):
+                allowed.intersection_update(expand_target_scope(node["target_files"], snapshot["read_files"]))
+            if (base_ref != snapshot["config"]["base_ref"] or base != snapshot["base_commit"]
+                    or not set(delivery_paths(store, base, candidate)) <= allowed):
+                raise ValueError("候选提交与任务基线或可写范围不符。")
+
     def record_partial_candidate(self, attempt, *, store, base_ref, base, candidate, executor, usage):
+        self._check_candidate_scope(attempt, store, base_ref, base, candidate)
         payload = {
             "kind": "partial_git_candidate", "candidate_store": str(store.resolve(strict=True)),
             "base_ref": base_ref, "base": base, "candidate": candidate, "executor": executor,
@@ -1990,6 +2080,8 @@ class TaskManager:
                         if MemoryGateway.active_guards_on(ro_db, ro_task["project_id"]):
                             ev = ro_art["payload"]
                             preload_target = (ev["candidate_store"], ev["base"], ev["candidate"])
+            if ro_task and (ro_task.get("plan") or {}).get("execution_snapshot"):
+                self.execution_config(ro_task)
             if preload_target is not None:
                 _preload_paths(*preload_target)
 
@@ -2006,7 +2098,11 @@ class TaskManager:
                     raise Conflict("Review must identify the current tested Git candidate")
                 evidence = artifact["payload"]
                 output = base_output
-                require_fail = evidence.get("require_failing_baseline", True)
+                contract = review_contract(task)
+                problem = review_problem(output, contract["requirements"])
+                if problem and output.verdict == "pass":
+                    output = output.model_copy(update={"verdict": "revise", "reason": problem})
+                require_fail = contract["require_failing_baseline"] or evidence.get("require_failing_baseline", True)
                 baseline_status = evidence.get("baseline_status", "exited")
                 candidate_status = evidence.get("candidate_status", "exited")
                 baseline_exit = evidence["baseline_exit"]
@@ -2017,6 +2113,9 @@ class TaskManager:
                 )
                 baseline_invalid = baseline_supervision_failed or (require_fail and baseline_exit == 0)
                 candidate_invalid = candidate_status != "exited" or candidate_exit != 0
+                summaries = evidence.get("test_summary") or {}
+                if any(run.get("zero_tests") or run.get("setup_error") for run in summaries.values()):
+                    output = output.model_copy(update={"verdict": "revise", "reason": "测试未发现用例或测试环境不完整。"})
                 if baseline_invalid or candidate_invalid:
                     if baseline_supervision_failed:
                         reason = "Baseline regression timed out or failed supervision"
@@ -2114,6 +2213,8 @@ class TaskManager:
                         "coding_executor": evidence.get("executor"),
                         "usage": evidence.get("usage"),
                         "review": output.model_dump(),
+                        "contract": contract,
+                        "test_summary": evidence.get("test_summary"),
                     }
                     if evidence.get("sources"):
                         evidence_doc["sources"] = evidence["sources"]
@@ -2161,6 +2262,8 @@ class TaskManager:
                                     blocked_reason="Review did not identify the current candidate", resume_status=None)
                 return
             problem = evidence_problem(CodingResult.model_validate(candidate["payload"]))
+            if not problem and (output.defects or output.checks):
+                problem = review_problem(output, review_contract(task)["requirements"])
             if problem and output.verdict == "pass":
                 output = output.model_copy(update={"verdict": "revise", "reason": problem})
         convergence = (

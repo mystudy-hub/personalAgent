@@ -4,6 +4,7 @@ import asyncio
 import base64
 from dataclasses import dataclass
 import json
+import re
 from pathlib import Path
 from threading import Event
 
@@ -142,17 +143,41 @@ def run_repo_test_revision(
     return _parse_repo_test_report(asyncio.run(_execute()))
 
 
-def _validate_baseline_result(result: RepoTestResult, *, require_failing_baseline: bool) -> None:
+def summarize_test_run(result: RepoTestResult) -> dict:
+    text = result.output.decode("utf-8", "replace")
+    counts = re.findall(r"(?im)^\s*(?:Ran |collected |ℹ tests )(\d+)(?: tests?| items?|\s*$)", text)
+    failures = re.findall(r"(?m)^(?:FAIL: |ERROR: |FAILED |✖ )([^\n\r]{1,250})", text)
+    zero = bool(re.search(r"(?i)\b(?:ran 0 tests?|collected 0 items?|no tests (?:ran|found|collected)|0 tests? collected)\b", text))
+    setup_error = bool(re.search(
+        r"(?im)ModuleNotFoundError:|ImportError:|Failed to import test module|"
+        r"cannot find module|command not found|No module named |error collecting |"
+        r"can't open file |No such file or directory|unrecognized arguments:", text))
+    return {"status": result.status, "exit": result.exit_code, "tests": int(counts[-1]) if counts else None,
+            "failed_cases": failures[:20], "zero_tests": zero or (bool(counts) and int(counts[-1]) == 0),
+            "setup_error": setup_error}
+
+
+def _validate_discovery(result: RepoTestResult, command: list[str], *, baseline: bool, required: bool) -> dict:
+    summary = summarize_test_run(result)
+    python_tests = any(item.replace("\\", "/").rsplit("/", 1)[-1] in ("unittest", "pytest", "pytest.exe") for item in command)
+    if summary["zero_tests"] or (python_tests and result.exit_code == 5):
+        raise ValueError("验证不足：没有发现测试，请检查测试命令和只读依赖。")
+    if summary["setup_error"] or result.exit_code in (126, 127):
+        raise ValueError("测试环境或依赖缺失，请检查命令和只读依赖。")
+    if baseline and required and python_tests and (result.exit_code != 1 or not summary["failed_cases"]):
+        raise ValueError("基线失败缺少具体用例，无法确认缺陷已复现。")
+    return summary
+
+
+def _baseline_summary(result: RepoTestResult, command: list[str], required: bool) -> dict:
     if result.status != "exited":
-        raise ValueError(
-            f"Baseline regression did not complete normally ({result.status}, exit {result.exit_code})"
-        )
-    if require_failing_baseline and result.exit_code in RESERVED_SUPERVISION_EXITS:
-        raise ValueError(
-            f"Baseline regression exited with reserved supervision status {result.exit_code}"
-        )
-    if require_failing_baseline and result.exit_code == 0:
+        raise ValueError(f"Baseline regression did not complete normally ({result.status}, exit {result.exit_code})")
+    if required and result.exit_code in RESERVED_SUPERVISION_EXITS:
+        raise ValueError(f"Baseline regression exited with reserved supervision status {result.exit_code}")
+    summary = _validate_discovery(result, command, baseline=True, required=required and result.exit_code != 0)
+    if required and result.exit_code == 0:
         raise ValueError("Baseline unexpectedly passed when require_failing_baseline=True")
+    return summary
 
 
 def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
@@ -175,7 +200,7 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
         baseline_res = RepoTestResult(exit_code=base_exit, output=base_out, status="exited")
         if cancel is not None and cancel.is_set():
             raise InterruptedError("Windows trusted regression cancelled")
-        _validate_baseline_result(baseline_res, require_failing_baseline=require_failing_baseline)
+        baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
         cand_exit, cand_out = run_windows_trusted_test_revision(
             store, candidate, allowed_paths, test_command, cancel=cancel,
         )
@@ -188,7 +213,7 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
         )
         if cancel is not None and cancel.is_set():
             raise InterruptedError("WSL regression cancelled")
-        _validate_baseline_result(baseline_res, require_failing_baseline=require_failing_baseline)
+        baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
         candidate_res = run_repo_test_revision(
             store, candidate, allowed_paths, test_command, distro, user, cancel=cancel,
         )
@@ -206,7 +231,7 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
             baseline_res = RepoTestResult(exit_code=base_exit, output=base_out, status="exited")
             if cancel is not None and cancel.is_set():
                 raise InterruptedError("Windows regression cancelled")
-            _validate_baseline_result(baseline_res, require_failing_baseline=require_failing_baseline)
+            baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
             cand_exit, cand_out = run_windows_test_revision(
                 store, candidate, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
             )
@@ -215,7 +240,9 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
     def log_payload(raw: bytes) -> dict:
         return {"encoding": "base64", "data": base64.b64encode(raw).decode("ascii")}
 
+    candidate_summary = _validate_discovery(candidate_res, test_command, baseline=False, required=False)
     result = {
+        "test_summary": {"baseline": baseline_summary, "candidate": candidate_summary},
         "command": " ".join(test_command),
         "baseline_log": log_payload(baseline_res.output),
         "candidate_log": log_payload(candidate_res.output),

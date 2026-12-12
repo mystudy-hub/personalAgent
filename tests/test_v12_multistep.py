@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from tests.review_fixtures import passing_checks
 from core.csv_coding import CsvCandidate
 from core.git_candidate import build_candidate
 from core.git_delivery import delivery_paths, read_delivery_ref
@@ -113,7 +114,7 @@ class V12MultiStepPlanTests(unittest.TestCase):
             self.assertEqual([source["attempt_id"] for source in artifact["payload"]["sources"]],
                              [first.id, second.id])
             approval = manager.finish_git_review(review, {"candidate_id": merge.id,
-                                                          "verdict": "pass", "reason": "Both paths tested"}, ttl=3600)
+                                                          "verdict": "pass", "checks": passing_checks(task), "reason": "Both paths tested"}, ttl=3600)
             target = f"refs/heads/pa/{task['id']}"
             self.assertIsNone(read_delivery_ref(repo, target))
             manager.decide_approval(task["id"], approval, "approve", "")
@@ -352,7 +353,7 @@ class V12MultiStepPlanTests(unittest.TestCase):
                 db.execute("DELETE FROM artifacts WHERE attempt_id=?", (newer,))
                 db.execute("DELETE FROM attempts WHERE id=?", (newer,))
             aid = tm.finish_git_review(
-                a6, {"candidate_id": a5.id, "verdict": "pass", "reason": "Looks good"},
+                a6, {"candidate_id": a5.id, "verdict": "pass", "checks": passing_checks(task), "reason": "Looks good"},
                 ttl=3600, review_executor="claude_code",
             )
             self.assertIsNotNone(aid)

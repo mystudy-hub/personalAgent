@@ -19,6 +19,14 @@ export interface ProjectConfig {
   updated_at?: string;
 }
 
+export type ExecutionConfig = Omit<ProjectConfig, "project_id" | "updated_at">;
+
+export interface TaskConstraints {
+  readonly: boolean;
+  write_limit: string[];
+  require_failure: boolean;
+}
+
 export interface ProjectStructure {
   branch: string;
   commit: string;
@@ -68,6 +76,14 @@ export interface PreflightNodeRoute {
 }
 
 export interface PreflightReport {
+  defaults_version?: string;
+  base_commit?: string;
+  read_files?: string[];
+  write_files?: string[];
+  additional_read_files?: string[];
+  test_command?: string[];
+  execution_mode?: string;
+  conflicts?: string[];
   valid: boolean;
   blocking: boolean;
   issues: PreflightIssue[];
@@ -134,6 +150,7 @@ export interface EngineFailureRecord {
 }
 
 export interface TaskAnalysisResult {
+  conflicts?: string[];
   analysis_source: "model" | "heuristic";
   model_fallback_reason: string | null;
   suggested_title: string;
@@ -159,6 +176,8 @@ export interface TaskAnalysisResult {
   contract?: TaskContract;
   config_suggestions: {
     needs_config: boolean;
+    test_inputs?: string[];
+    command_source?: string;
     base_ref: string;
     test_command: string[];
     regression_runtime: "wsl" | "windows";
@@ -477,7 +496,9 @@ export interface TaskSummary {
       coding_attempt?: string;
       review_attempt?: string;
       sources?: Array<{ node_id: string; attempt_id: string; executor: string; candidate: string }>;
-      review?: { verdict?: string; reason?: string };
+      review?: { verdict?: string; reason?: string; checks?: Array<{ id: string; status: string; evidence: string }> };
+      contract?: { goal: string; requirements: Array<{ id: string; text: string }>; write_files: string[] };
+      test_summary?: { baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
     };
   }>;
   recalled_memories?: Array<{
@@ -551,7 +572,9 @@ export interface ApprovalRecord {
     candidate_exit?: number;
     coding_executor?: string;
     review_executor?: string;
-    review?: { verdict?: string; reason?: string };
+    review?: { verdict?: string; reason?: string; checks?: Array<{ id: string; status: string; evidence: string }> };
+    contract?: { goal: string; requirements: Array<{ id: string; text: string }>; write_files: string[] };
+    test_summary?: { baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
     usage?: Record<string, number>;
   };
 }
@@ -750,6 +773,7 @@ export class ApiClient {
   }
 
   analyzeTask(body: {
+    constraints?: Partial<TaskConstraints>;
     project_id: string;
     goal: string;
     title?: string | null;
@@ -762,6 +786,7 @@ export class ApiClient {
   }
 
   generatePlan(body: {
+    execution_config?: ExecutionConfig;
     project_id: string;
     title: string;
     goal: string;
@@ -787,10 +812,15 @@ export class ApiClient {
     });
   }
 
-  preflightPlan(plan: CustomPlan) {
+  preflightPlan(plan: CustomPlan, options?: {
+    goal: string;
+    execution_config: ExecutionConfig;
+    constraints: TaskConstraints;
+  }) {
     return this.request<PreflightReport>("/plans/preflight", {
       method: "POST",
       body: JSON.stringify({
+        ...options,
         project_id: plan.project_id,
         template: "multi_step",
         target_files: plan.target_files,

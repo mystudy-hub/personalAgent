@@ -144,6 +144,7 @@ function preflightIssueAction(code: string): "project" | "worker" | null {
     code === "project_config_missing"
     || code === "missing_base_ref"
     || code === "invalid_allowed_paths"
+    || code === "missing_test_inputs"
     || code === "incompatible_regression_runtime"
   ) {
     return "project";
@@ -154,6 +155,9 @@ function preflightIssueAction(code: string): "project" | "worker" | null {
     || code === "locked_engine_unavailable"
     || code === "no_coding_engine"
     || code === "no_review_engine"
+    || code === "research_model_grant_missing"
+    || code === "no_eligible_reviewer"
+    || code === "missing_worker_role"
   ) {
     return "worker";
   }
@@ -213,6 +217,12 @@ export default function PlanComposerDrawer({
   const [manualScopeInput, setManualScopeInput] = useState("");
 
   // Smart pre-dispatch analysis state
+  const [scopeChosen, setScopeChosen] = useState(false);
+  const [readonlyChosen, setReadonlyChosen] = useState(false);
+  const [saveDefaults, setSaveDefaults] = useState(false);
+  const [readExtras, setReadExtras] = useState("");
+  const [prepared, setPrepared] = useState<{ key: string; submissionKey: string } | null>(null);
+  const [draftNotice, setDraftNotice] = useState("");
   const [analysis, setAnalysis] = useState<TaskAnalysisResult | null>(null);
   const [analyzedGoal, setAnalyzedGoal] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
@@ -335,6 +345,15 @@ export default function PlanComposerDrawer({
     setUseModelForPlan(defaultUseModelPlan);
   }, [defaultUseModelPlan]);
 
+  useEffect(() => {
+    setScopeChosen(false);
+    setReadonlyChosen(false);
+    setSaveDefaults(false);
+    setReadExtras("");
+    setPrepared(null);
+    setDraftNotice("");
+  }, [projectId, open]);
+
   // Reset per-project state and load profiles
   useEffect(() => {
     setEditablePlan(null);
@@ -398,9 +417,10 @@ export default function PlanComposerDrawer({
       setQuickTestCmd(projectConfig.test_command.join(" "));
     } else {
       setQuickBaseRef(structure?.branch && structure.branch !== "HEAD" ? structure.branch : "refs/heads/main");
-      setQuickTestCmd(preferWin ? "python -B -m unittest -v" : "python3 -B -m unittest -v");
+      const discover = structure?.files.some((p) => p.startsWith("tests/") && p.endsWith(".py"));
+      setQuickTestCmd([preferWin ? "python" : "python3", "-B -m unittest", discover ? "discover -s tests -v" : "-v"].join(" "));
     }
-  }, [projectConfig, regressionRuntimes, structure?.branch]);
+  }, [projectConfig, regressionRuntimes, structure?.branch, structure?.files]);
 
   // Prefill from Chat draft
   useEffect(() => {
@@ -554,68 +574,86 @@ export default function PlanComposerDrawer({
 
   if (!open) return null;
 
-  const ensureProjectConfigAndScope = async (neededScopes: string[]): Promise<ProjectConfig> => {
-    if (!client || !projectId) {
-      throw new Error("未选择项目。");
+  const isRepoTask = template === "multi_step" || template === "repo_change";
+  const isReadonly = preset === "research_only";
+  const taskConstraints = {
+    readonly: isReadonly,
+    write_limit: isReadonly ? [] : allRequestedScopes,
+    require_failure: requireFailingBaseline,
+  };
+  const useWindows = regressionRuntimes.includes("windows") && !regressionRuntimes.includes("wsl");
+  const runtime = useWindows ? "windows" : (projectConfig?.regression_runtime ?? "wsl");
+  // The initial "./" selects all previously authorized files. Explicit selection can request more.
+  const requestedReads = projectConfig && !scopeChosen && allRequestedScopes.includes("./")
+    ? [] : allRequestedScopes;
+  const originalCommand = projectConfig?.test_command;
+  const command = originalCommand && originalCommand.join(" ") === quickTestCmd.trim()
+    ? originalCommand
+    : quickTestCmd.trim().split(/\s+/).filter(Boolean);
+  const executionConfig = {
+    base_ref: quickBaseRef.trim() || projectConfig?.base_ref || "refs/heads/main",
+    test_command: command,
+    allowed_paths: mergeAllowedPaths(projectConfig?.allowed_paths ?? [], [...requestedReads, ...parseList(readExtras)]),
+    coding_engine: projectConfig?.coding_engine ?? null,
+    review_engine: projectConfig?.review_engine ?? null,
+    allow_cross_runtime_fallback: projectConfig?.allow_cross_runtime_fallback ?? false,
+    allowed_runtimes: projectConfig?.allowed_runtimes ?? null,
+    regression_runtime: runtime as "windows" | "wsl",
+  };
+  const draftKey = "pa:composer:" + projectId;
+  const saveDraft = () => {
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({
+        goal, title, preset, selectedScopes, parallelGroups, requireFailingBaseline,
+        quickBaseRef, quickTestCmd, readExtras, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
+        edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
+      }));
+      setDraftNotice("草稿已保存到当前标签页");
+    } catch {
+      setComposerError("浏览器无法保存草稿，请检查会话存储。");
     }
-    const preferWin = regressionRuntimes.includes("windows") && !regressionRuntimes.includes("wsl");
-    const defaultReg: "wsl" | "windows" = preferWin ? "windows" : (regressionRuntimes.includes("wsl") ? "wsl" : "windows");
-    const baseRefVal = quickBaseRef.trim() || projectConfig?.base_ref || (structure?.branch && structure.branch !== "HEAD" ? structure.branch : "refs/heads/main");
-    const parsedCmd = quickTestCmd.trim().split(/\s+/).filter(Boolean);
-    const defaultCmd = defaultReg === "windows" ? ["python", "-B", "-m", "unittest", "-v"] : ["python3", "-B", "-m", "unittest", "-v"];
-
-    if (!projectConfig) {
-      const saved = await client.setProjectConfig(projectId, {
-        base_ref: baseRefVal,
-        test_command: parsedCmd.length > 0 ? parsedCmd : defaultCmd,
-        allowed_paths: neededScopes.length > 0 ? neededScopes : ["./"],
-        coding_engine: null,
-        review_engine: null,
-        allow_cross_runtime_fallback: false,
-        allowed_runtimes: null,
-        regression_runtime: defaultReg,
-      });
-      onProjectConfigUpdated?.(saved);
-      return saved;
+  };
+  const restoreDraft = () => {
+    try {
+      const saved = sessionStorage.getItem(draftKey);
+      if (!saved) {
+        setDraftNotice("当前项目没有已保存的草稿");
+        return;
+      }
+      const draft = JSON.parse(saved);
+      setGoal(draft.goal);
+      setTitle(draft.title);
+      setPreset(draft.preset);
+      setScopeChosen(true);
+      setReadonlyChosen(draft.preset === "research_only");
+      setSelectedScopes(draft.selectedScopes);
+      setParallelGroups(draft.parallelGroups);
+      setRequireFailingBaseline(draft.requireFailingBaseline);
+      setQuickBaseRef(draft.quickBaseRef);
+      setQuickTestCmd(draft.quickTestCmd);
+      setReadExtras(draft.readExtras);
+      setTemplate(draft.template);
+      setCodingEngine(draft.codingEngine);
+      setReviewEngine(draft.reviewEngine);
+      setCodingLocked(draft.codingLocked);
+      setReviewLocked(draft.reviewLocked);
+      setSaveDefaults(false);
+      setAnalysis(null);
+      setAdvancedDirty(Boolean(draft.edited));
+      setEditablePlan(draft.edited ? toEditorPlan(draft.edited) : null);
+      setManualExpanded(true);
+      setPreflight(null);
+      setPrepared(null);
+      setDraftNotice("草稿已恢复，请重新预检");
+    } catch {
+      setComposerError("草稿读取失败。");
     }
-
-    const nextAllowed = mergeAllowedPaths(projectConfig.allowed_paths, neededScopes);
-    const needAllowedUpdate = nextAllowed.length !== projectConfig.allowed_paths.length
-      || nextAllowed.some((p, i) => p !== projectConfig.allowed_paths[i]);
-    const regNeedsFix = projectConfig.regression_runtime === "wsl"
-      && !regressionRuntimes.includes("wsl")
-      && regressionRuntimes.includes("windows");
-    const nextReg = regNeedsFix ? "windows" : (projectConfig.regression_runtime ?? defaultReg);
-    const nextBaseRef = quickBaseRef.trim() || projectConfig.base_ref;
-    const nextCmd = parsedCmd.length > 0 ? parsedCmd : projectConfig.test_command;
-    const baseChanged = nextBaseRef !== projectConfig.base_ref;
-    const cmdChanged = nextCmd.join(" ") !== projectConfig.test_command.join(" ");
-
-    if (!needAllowedUpdate && !regNeedsFix && !baseChanged && !cmdChanged) {
-      return projectConfig;
-    }
-
-    const fixedCmd = regNeedsFix && nextCmd.join(" ") === "python3 -B -m unittest -v"
-      ? ["python", "-B", "-m", "unittest", "-v"]
-      : nextCmd;
-
-    const saved = await client.setProjectConfig(projectId, {
-      base_ref: nextBaseRef,
-      test_command: fixedCmd,
-      allowed_paths: nextAllowed,
-      coding_engine: projectConfig.coding_engine,
-      review_engine: projectConfig.review_engine,
-      allow_cross_runtime_fallback: Boolean(projectConfig.allow_cross_runtime_fallback),
-      allowed_runtimes: projectConfig.allowed_runtimes ?? null,
-      regression_runtime: nextReg,
-    });
-    onProjectConfigUpdated?.(saved);
-    return saved;
   };
 
   const toggleStandardScope = (rawScope: string) => {
     const scope = normalizeScope(rawScope);
     if (!scope) return;
+    setScopeChosen(true);
     setAdvancedDirty(false);
     setPreflight(null);
     if (scope === "./") {
@@ -638,6 +676,7 @@ export default function PlanComposerDrawer({
   const toggleParallelScope = (rawScope: string) => {
     const scope = normalizeScope(rawScope);
     if (!scope || scope === "./") return;
+    setScopeChosen(true);
     setAdvancedDirty(false);
     setPreflight(null);
     setParallelGroups((prev) => {
@@ -677,6 +716,11 @@ export default function PlanComposerDrawer({
         goal: effectiveGoal,
         title: title.trim() || null,
         use_model: modelConfigured || chatModelConfigured,
+        constraints: {
+          readonly: readonlyChosen,
+          write_limit: scopeChosen ? allRequestedScopes : undefined,
+          require_failure: requireFailingBaseline,
+        },
       });
       setAnalysis(result);
       setAnalyzedGoal(goal.trim());
@@ -697,7 +741,7 @@ export default function PlanComposerDrawer({
       setCodingLocked(false);
       setReviewEngine(result.recommended_review_engine || "");
       setReviewLocked(false);
-      setRequireFailingBaseline(result.require_failing_baseline);
+      setRequireFailingBaseline((value) => value || result.require_failing_baseline);
       if (!projectConfig && result.config_suggestions) {
         setQuickBaseRef(result.config_suggestions.base_ref);
         setQuickTestCmd(result.config_suggestions.test_command.join(" "));
@@ -715,6 +759,12 @@ export default function PlanComposerDrawer({
     }
   };
 
+  const formKey = JSON.stringify({
+    projectId, title, effectiveGoal, preset, template, parallelGroups, taskConstraints, executionConfig,
+    codingMode, codingEngine, reviewMode, reviewEngine, useModelForPlan, saveDefaults,
+    edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
+  });
+  const readyToDispatch = prepared?.key === formKey && preflight?.plan && !preflight.blocking;
   const generateAndPreview = async () => {
     if (!client || !projectId || !effectiveGoal) {
       setComposerError("请先填写任务需求。");
@@ -727,15 +777,27 @@ export default function PlanComposerDrawer({
     setComposerError("");
     setPreviewBusy(true);
     try {
-      await ensureProjectConfigAndScope(allRequestedScopes);
+      setPrepared(null);
+      setManualExpanded(true);
+      if (!command.length) throw new Error("请输入回归命令。");
+      if (advancedDirty && editablePlan && template === "multi_step") {
+        const report = await client.preflightPlan({
+          ...stripEditorPlan(editablePlan), require_failing_baseline: requireFailingBaseline,
+        }, { goal: effectiveGoal, constraints: taskConstraints, execution_config: executionConfig });
+        setPreflight(report);
+        if (report.blocking) setShowExpert(true);
+        else setPrepared({ key: formKey, submissionKey: crypto.randomUUID() });
+        return;
+      }
       const res = await client.generatePlan({
+        execution_config: executionConfig,
         project_id: projectId,
         title: deriveTitle(title, goal),
         goal: effectiveGoal,
         target_files: preset !== "parallel" ? effectiveStandardScopes : null,
         require_failing_baseline: requireFailingBaseline,
         use_model: (preset === "standard" || preset === "research_standard") && modelConfigured && useModelForPlan,
-        preset: apiPreset,
+        preset: template === "repo_change" && !isReadonly ? "research_standard" : apiPreset,
         parallel_groups: preset === "parallel" ? parallelGroups : null,
         coding_engine: codingMode === "auto" ? null : codingEngine,
         coding_engine_mode: codingMode,
@@ -745,6 +807,8 @@ export default function PlanComposerDrawer({
       setEditablePlan(toEditorPlan(res.plan));
       setAdvancedDirty(false);
       setPreflight(res.preflight ?? null);
+      if (res.preflight?.blocking) setShowExpert(true);
+      else if (res.preflight?.plan) setPrepared({ key: formKey, submissionKey: crypto.randomUUID() });
       setRecalledMemories(res.recalled_memories || []);
       setGuardHints(res.guard_hints || []);
       setSelectedPreviewNode(res.plan.nodes[0]?.id ?? "");
@@ -761,98 +825,27 @@ export default function PlanComposerDrawer({
       setComposerError("请先填写任务需求。");
       return;
     }
-    if (template === "multi_step" && preset === "parallel" && !advancedDirty) {
-      if (parallelGroups.length < 2 || parallelGroups.some((g) => g.length === 0)) {
-        setComposerError("并行模式请为每个分组至少选择一个互不重叠的目录或文件。");
-        return;
-      }
+    if (isRepoTask && !readyToDispatch) {
+      await generateAndPreview();
+      return;
     }
     setComposerError("");
     setBusy(true);
     try {
-      const finalTitle = deriveTitle(title, goal);
       const body: Record<string, unknown> = {
         project_id: projectId,
-        submission_key: `ui-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-        title: finalTitle,
+        submission_key: prepared?.submissionKey ?? crypto.randomUUID(),
+        title: deriveTitle(title, goal),
         goal: effectiveGoal,
+        constraints: taskConstraints,
       };
-
-      if (template === "multi_step") {
-        const neededScopes = advancedDirty && editablePlan
-          ? Array.from(new Set([
-              ...editablePlan.target_files,
-              ...editablePlan.nodes.flatMap((n) => n.target_files ?? []),
-            ]))
-          : allRequestedScopes;
-        await ensureProjectConfigAndScope(neededScopes);
-
-        let planToPreflight: CustomPlan;
-        if (advancedDirty && editablePlan) {
-          planToPreflight = {
-            ...stripEditorPlan(editablePlan),
-            require_failing_baseline: requireFailingBaseline,
-          };
-        } else {
-          const gen = await client.generatePlan({
-            project_id: projectId,
-            title: finalTitle,
-            goal: effectiveGoal,
-            target_files: preset !== "parallel" ? effectiveStandardScopes : null,
-            require_failing_baseline: requireFailingBaseline,
-            use_model: (preset === "standard" || preset === "research_standard") && modelConfigured && useModelForPlan,
-            preset: apiPreset,
-            parallel_groups: preset === "parallel" ? parallelGroups : null,
-            coding_engine: codingMode === "auto" ? null : codingEngine,
-            coding_engine_mode: codingMode,
-            review_engine: reviewMode === "auto" ? null : reviewEngine,
-            review_engine_mode: reviewMode,
-          });
-          planToPreflight = gen.plan;
-          setEditablePlan(toEditorPlan(gen.plan));
-          setRecalledMemories(gen.recalled_memories || []);
-          setGuardHints(gen.guard_hints || []);
-          if (gen.preflight) {
-            setPreflight(gen.preflight);
-            if (gen.preflight.blocking || !gen.preflight.plan) {
-              setShowExpert(true);
-              setComposerError(gen.preflight.issues.map((i) => i.message).join("；") || "路线预检未通过");
-              return;
-            }
-            body.custom_plan = {
-              project_id: gen.preflight.plan.project_id,
-              template: "multi_step",
-              target_files: gen.preflight.plan.target_files,
-              require_failing_baseline: gen.preflight.plan.require_failing_baseline,
-              nodes: gen.preflight.plan.nodes,
-            };
-          }
-        }
-
-        if (!body.custom_plan) {
-          const report = await client.preflightPlan(planToPreflight);
-          setPreflight(report);
-          if (report.blocking || !report.plan) {
-            setShowExpert(true);
-            setComposerError(report.issues.map((i) => i.message).join("；") || "路线预检未通过");
-            return;
-          }
-          body.custom_plan = {
-            project_id: report.plan.project_id,
-            template: "multi_step",
-            target_files: report.plan.target_files,
-            require_failing_baseline: report.plan.require_failing_baseline,
-            nodes: report.plan.nodes,
-          };
-        }
-      } else if (template === "repo_change") {
-        await ensureProjectConfigAndScope(effectiveStandardScopes);
-        body.plan_parameters = {
-          project_id: projectId,
-          template: "repo_change",
-          target_files: effectiveStandardScopes,
-          require_failing_baseline: requireFailingBaseline,
-        };
+      if (isRepoTask && preflight?.plan) {
+        const { project_id, target_files, require_failing_baseline, nodes } = preflight.plan;
+        body.custom_plan = { project_id, template: "multi_step", target_files, require_failing_baseline, nodes };
+        body.execution_config = executionConfig;
+        body.save_as_default = saveDefaults;
+        body.expected_base = preflight.base_commit;
+        body.expected_defaults = preflight.defaults_version;
       } else if (template === "csv_blank_line") {
         body.plan_parameters = {
           project_id: projectId,
@@ -863,6 +856,10 @@ export default function PlanComposerDrawer({
       }
 
       const created = await client.submitTask(body);
+      if (saveDefaults && isRepoTask) {
+        onProjectConfigUpdated?.({ ...executionConfig, project_id: projectId });
+      }
+      setPrepared(null);
       setGoal("");
       setTitle("");
       setEditablePlan(null);
@@ -985,6 +982,8 @@ export default function PlanComposerDrawer({
 
   const applyProfile = (profile: PlanProfile) => {
     setTemplate("multi_step");
+    setScopeChosen(true);
+    setReadonlyChosen(false);
     setPreset(
       profile.preset === "parallel"
         ? "parallel"
@@ -1047,7 +1046,7 @@ export default function PlanComposerDrawer({
     ? `${formatExecutionTarget(reviewEngine)}${reviewLocked ? "·锁定" : ""}`
     : "自动异构";
 
-  const liveSteps = useMemo(() => {
+  const liveSteps = (() => {
     const scopeText = effectiveStandardScopes.map(scopeLabel).join(", ");
     if (preset === "research_only") {
       return [
@@ -1067,7 +1066,7 @@ export default function PlanComposerDrawer({
     items.push({ id: "review_diff", title: "独立审查", meta: reviewSummary });
     items.push({ id: "human_approval", title: "人工审批交付", meta: "新建本地分支" });
     return items;
-  }, [preset, effectiveStandardScopes, parallelGroups.length, codingSummary, reviewSummary]);
+  })();
 
   return (
     <div
@@ -1102,7 +1101,7 @@ export default function PlanComposerDrawer({
         {composerError && <div className="error-banner">{composerError}</div>}
         {profileMessage && <div className="ok-banner mb-sm">{profileMessage}</div>}
         {draftPrefillNotice && (
-          <div className="ok-banner mb-sm">已从聊天草稿填充，点击「智能分析任务」生成推荐编排或直接派发。</div>
+          <div className="ok-banner mb-sm">已从聊天草稿填充，可进行智能分析或预检。</div>
         )}
 
         {resubmitFromId && failureHint && (
@@ -1184,6 +1183,7 @@ export default function PlanComposerDrawer({
                     )}
                   </div>
                   <p className="analysis-summary">{analysis.summary}</p>
+                  {analysis.conflicts?.map((message) => <div className="warn-banner" key={message}>{message}</div>)}
                   <div className="analysis-flow" aria-label="推荐执行流">
                     {liveSteps.map((step, idx) => (
                       <React.Fragment key={step.id}>
@@ -1233,7 +1233,7 @@ export default function PlanComposerDrawer({
                       role="tab"
                       aria-selected={preset === "standard"}
                       className={`sub-tab ${preset === "standard" ? "active" : ""}`}
-                      onClick={() => { setPreset("standard"); setAdvancedDirty(false); }}
+                      onClick={() => { setReadonlyChosen(false); setPreset("standard"); setAdvancedDirty(false); }}
                     >
                       单路编码
                     </button>
@@ -1242,7 +1242,7 @@ export default function PlanComposerDrawer({
                       role="tab"
                       aria-selected={preset === "research_standard"}
                       className={`sub-tab ${preset === "research_standard" ? "active" : ""}`}
-                      onClick={() => { setPreset("research_standard"); setAdvancedDirty(false); }}
+                      onClick={() => { setReadonlyChosen(false); setPreset("research_standard"); setAdvancedDirty(false); }}
                     >
                       先调研再编码
                     </button>
@@ -1252,6 +1252,7 @@ export default function PlanComposerDrawer({
                       aria-selected={preset === "parallel"}
                       className={`sub-tab ${preset === "parallel" ? "active" : ""}`}
                       onClick={() => {
+                        setReadonlyChosen(false);
                         setPreset("parallel");
                         setAdvancedDirty(false);
                         if (parallelGroups.every((g) => g.length === 0)) setShowScopePicker(true);
@@ -1264,7 +1265,7 @@ export default function PlanComposerDrawer({
                       role="tab"
                       aria-selected={preset === "research_only"}
                       className={`sub-tab ${preset === "research_only" ? "active" : ""}`}
-                      onClick={() => { setPreset("research_only"); setAdvancedDirty(false); }}
+                      onClick={() => { setReadonlyChosen(true); setPreset("research_only"); setAdvancedDirty(false); }}
                     >
                       仅只读调研
                     </button>
@@ -1529,14 +1530,69 @@ export default function PlanComposerDrawer({
                   </div>
                 )}
 
-                {needsConfigAutoSync && (
-                  <div className="muted text-xs mt-xs">
-                    派发时将自动同步目录授权与本机回归配置，无需另切设置页。
-                  </div>
-                )}
+                {needsConfigAutoSync && <div className="muted text-xs">请在预检中核对本次新增的读取授权。</div>}
               </div>
             </>
           )}
+
+          {isRepoTask && (
+            <div className="analysis-card mb-sm">
+              <div className="field mb-sm">
+                <label htmlFor="readonly-extras">额外只读依赖（测试、配置或源码，以逗号分隔）</label>
+                <input id="readonly-extras" value={readExtras} onChange={(e) => setReadExtras(e.target.value)}
+                  placeholder="例如 tests/, pyproject.toml" />
+                {analysis?.config_suggestions.test_inputs?.length ? (
+                  <button type="button" className="btn sm" onClick={() => setReadExtras(
+                    mergeAllowedPaths(parseList(readExtras), analysis.config_suggestions.test_inputs ?? []).join(", ")
+                  )}>添加建议依赖 {analysis.config_suggestions.test_inputs.join(", ")}</button>
+                ) : null}
+              </div>
+              <div className="row row-tight">
+                <label className="check-row"><input type="radio" name="grant-duration" checked={!saveDefaults}
+                  onChange={() => setSaveDefaults(false)} />仅本次</label>
+                <label className="check-row"><input type="radio" name="grant-duration" checked={saveDefaults}
+                  onChange={() => setSaveDefaults(true)} />派发成功后保存为项目默认</label>
+              </div>
+              <div className="muted text-xs">普通任务支持修改已有文件。新建、删除和重命名暂未开放。</div>
+              {preflight && (prepared?.key === formKey || preflight.blocking) && (
+                <div className="mt-sm">
+                  {preflight.issues.map((issue, index) => <div key={index} className="error-banner">{issue.message}</div>)}
+                  <strong>{preflight.blocking ? "需要补充配置" : "派发前确认"}</strong>
+                  <div>基线 {executionConfig.base_ref} · {preflight.base_commit?.slice(0, 12)}</div>
+                  <div>可写 {preflight.delivery_preview?.write_scope.join("、") || "无（只读）"}</div>
+                  {!!preflight.write_files?.length && <details>
+                    <summary>展开可写清单（{preflight.write_files.length} 个文件）</summary>
+                    <div className="mono artifact-text">{preflight.write_files.join("、")}</div>
+                  </details>}
+                  <details><summary>可读 {preflight.read_files?.length ?? 0} 个文件 · 新增授权 {preflight.additional_read_files?.length ?? 0} 个</summary>
+                    <div className="mono artifact-text">本次可读 {preflight.read_files?.join("、")}</div>
+                    {!!preflight.additional_read_files?.length && <div className="mono artifact-text">新增 {preflight.additional_read_files.join("、")}</div>}
+                  </details>
+                  {preflight.node_routes.map((route) => (
+                    <div key={route.node_id} className="muted">{route.node_id} · {route.planned_engine || route.model_label} · {route.planned_runtime || "待配置"}</div>
+                  ))}
+                  {preflight.test_command?.length ? (
+                    <>
+                      <div className="muted text-xs">命令来源 · {originalCommand === command ? "项目配置"
+                        : analysis?.config_suggestions.test_command.join(" ") === quickTestCmd.trim()
+                          ? analysis.config_suggestions.command_source : "当前任务"} ·
+                        {command.includes("unittest") ? " Python 测试" : command.includes("build") ? " 构建检查" : " 自定义验证"}</div>
+                      <div>验证（{preflight.execution_mode}） <code>{preflight.test_command.join(" ")}</code></div>
+                      {preflight.execution_mode === "trusted_direct" && (
+                        <div className="warn-banner">本机可信直连会在临时副本中以当前用户权限执行命令，未经沙箱隔离。人工审批控制最终分支交付。</div>
+                      )}
+                    </>
+                  ) : null}
+                  {preflight.conflicts?.map((message) => <div key={message} className="warn-banner">{message}</div>)}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="row row-tight mb-sm">
+            <button type="button" className="btn sm" onClick={saveDraft} disabled={!projectId}>保存草稿</button>
+            <button type="button" className="btn sm" onClick={restoreDraft} disabled={!projectId}>恢复草稿</button>
+            {draftNotice && <span className="muted">{draftNotice}</span>}
+          </div>
 
           {/* Footer actions + Expert toggle */}
           <div className="row row-between">
@@ -1559,7 +1615,7 @@ export default function PlanComposerDrawer({
                 className={showOrchestrationPanel ? "btn primary" : "btn"}
                 disabled={!canSubmit}
               >
-                {busy ? "正在派发..." : analysis ? "按建议编排并派发" : "直接开始执行"}
+                {busy ? "正在派发..." : previewBusy ? "预检中..." : isRepoTask && !readyToDispatch ? "预检并确认范围" : "确认派发"}
               </button>
             </div>
           </div>

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter, RoutePolicy
 from core.api import create_app
 from core.claude_adapter import ReviewOutput
@@ -469,8 +470,9 @@ class WindowsCliExecutionAndOrchestrationTests(unittest.TestCase):
                 max_output_bytes=4096,
                 readonly_dirs=(ro_runtime,),
                 cwd=workspace,
+                separate_stderr=True,
             )
-            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(res.exit_code, 0, res.stderr)
             self.assertEqual(Path(res.output.decode("utf-8").strip()).resolve(), workspace.resolve())
 
     def test_pure_windows_e2e_single_and_parallel_orchestration_without_wsl(self):
@@ -531,7 +533,7 @@ class WindowsCliExecutionAndOrchestrationTests(unittest.TestCase):
                 return ReviewOutput(
                     text=json.dumps({
                         "candidate_id": evidence["candidate_id"],
-                        "verdict": "pass",
+                        "verdict": "pass", "checks": passing_checks(evidence),
                         "reason": f"approved by {self.engine_id}",
                     }),
                     events=b"",

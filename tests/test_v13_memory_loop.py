@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.api import create_app
 from core.csv_coding import CsvCandidate
 from core.git_candidate import build_candidate
@@ -125,7 +126,7 @@ class V13MemoryLoopTests(unittest.TestCase):
             )
             rev1 = tm.claim("w", 5)
             aid1 = tm.finish_git_review(
-                rev1, {"candidate_id": c1.id, "verdict": "pass", "reason": "Verified OK"},
+                rev1, {"candidate_id": c1.id, "verdict": "pass", "checks": passing_checks(t1), "reason": "Verified OK"},
                 ttl=3600, review_executor="claude_code",
             )
             tm.decide_approval(t1["id"], aid1, "approve", "Ship")
@@ -207,7 +208,7 @@ class V13MemoryLoopTests(unittest.TestCase):
             # 4. Even if review verdict == "pass", host guard blocks approval because test_v1_migration is missing
             rev2 = tm.claim("w", 5)
             blocked_aid = tm.finish_git_review(
-                rev2, {"candidate_id": c2.id, "verdict": "pass", "reason": "Looks fine"},
+                rev2, {"candidate_id": c2.id, "verdict": "pass", "checks": passing_checks(t2), "reason": "Looks fine"},
                 ttl=3600, review_executor="claude_code",
             )
             self.assertIsNone(blocked_aid)
@@ -245,7 +246,7 @@ class V13MemoryLoopTests(unittest.TestCase):
             model_mock.ask = AsyncMock(return_value=json.dumps({
                 "kind": "review",
                 "candidate_id": c2_retry.id,
-                "verdict": "pass",
+                "verdict": "pass", "checks": passing_checks(t2),
                 "reason": "Migration test present",
             }))
             cand_art = tm.role_input(rev2_retry)
@@ -288,7 +289,7 @@ class V13MemoryLoopTests(unittest.TestCase):
             )
             rev3 = tm.claim("w", 5)
             aid3 = tm.finish_git_review(
-                rev3, {"candidate_id": c3.id, "verdict": "pass", "reason": "Archived rule inactive"},
+                rev3, {"candidate_id": c3.id, "verdict": "pass", "checks": passing_checks(t3), "reason": "Archived rule inactive"},
                 ttl=3600, review_executor="claude_code",
             )
             self.assertIsNotNone(aid3)
@@ -340,7 +341,7 @@ class V13MemoryLoopTests(unittest.TestCase):
                         baseline_exit=0, candidate_exit=0, require_failing_baseline=False,
                     )
                     rev1 = tm.claim("w", 5)
-                    aid1 = tm.finish_git_review(rev1, {"candidate_id": c1.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+                    aid1 = tm.finish_git_review(rev1, {"candidate_id": c1.id, "verdict": "pass", "checks": passing_checks(t1), "reason": "ok"}, ttl=3600)
                     tm.decide_approval(t1["id"], aid1, "approve", "ok")
                     tm.deliver_next()
                     tm.deliver_next()

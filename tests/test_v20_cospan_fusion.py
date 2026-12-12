@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter, RoutePolicy
 from core.api import create_app
 from core.csv_coding import CsvCandidate
@@ -167,7 +168,7 @@ class V20CospanFusionTests(unittest.TestCase):
             self.assertEqual(summary["artifacts"][0]["payload"]["executor"], "claude_code")
             backup = AsyncMock()
             backup.review_candidate.return_value = SimpleNamespace(text=json.dumps({
-                "candidate_id": coding.id, "verdict": "pass", "reason": "Verified by backup",
+                "candidate_id": coding.id, "verdict": "pass", "checks": passing_checks(task), "reason": "Verified by backup",
             }))
             codex_adapter.review_candidate.side_effect = TimeoutError("fixture reviewer timed out")
             review_router = AgentRouter(
@@ -256,7 +257,7 @@ class V20CospanFusionTests(unittest.TestCase):
                         baseline_exit=0, candidate_exit=0, require_failing_baseline=False,
                     )
                     rev_a = tm.claim("w", 5)
-                    tm.finish_git_review(rev_a, {"candidate_id": c_a.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+                    tm.finish_git_review(rev_a, {"candidate_id": c_a.id, "verdict": "pass", "checks": passing_checks(t_a), "reason": "ok"}, ttl=3600)
 
                     # Task B: SUCCEEDED (read-only)
                     ro_plan = validate_and_order_plan(
@@ -335,7 +336,8 @@ class V20CospanFusionTests(unittest.TestCase):
                 await stop.wait()
 
             env_patch = {"PA_SESSION_TOKEN": "operator-fixture", "PA_MCP_TOKEN": "mcp-fixture",
-                         "PA_PORT": "18102", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
+                         "PA_PORT": "18102", "PA_WSL_WORKER_DISTRO": "fixture",
+                         "PA_WSL_WORKER_USER": "worker", "PA_WSL_CLAUDE_ENABLED": "1", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
             with patch("os.environ", dict(os.environ) | env_patch), \
                  patch("core.worker_pool.run_worker", side_effect=idle_worker):
                 app = create_app()

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter, RoutePolicy, resolve_engine_mode
 from core.api import create_app
 from core.claude_adapter import ReviewOutput
@@ -213,7 +214,7 @@ class OrchestrationUpgradeTests(unittest.TestCase):
                     self.assertIsNone(aid)
                     return None
                 aid = tm.finish_git_review(
-                    rev, {"candidate_id": m.id, "verdict": "pass", "reason": "ok"},
+                    rev, {"candidate_id": m.id, "verdict": "pass", "checks": passing_checks(task), "reason": "ok"},
                     ttl=3600, review_executor="claude_code",
                 )
                 self.assertIsNotNone(aid)
@@ -283,7 +284,7 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             self.assertTrue(rep1["blocking"])
             self.assertEqual(rep1["issues"][0]["code"], "no_eligible_reviewer")
 
-            # 2. Both Coding branches use codex (prefer) -> valid, with fallback_exhausts_reviewer warning + missing delivery worker warning
+            # 2. Both Coding branches use codex (prefer) -> valid, with fallback_exhausts_reviewer warning + missing delivery worker blocks execution
             ok_parallel = CustomPlanInput(
                 project_id="p1",
                 nodes=[
@@ -298,10 +299,10 @@ class OrchestrationUpgradeTests(unittest.TestCase):
                 router_or_adapter=router, worker_configured=True, host_review_available=False,
                 worker_slots=[{"status": "registered", "roles": ["coding", "review"], "project_ids": None}],
             )
-            self.assertFalse(rep2["blocking"])
+            self.assertTrue(rep2["blocking"])
             warn_codes = {w["code"] for w in rep2["warnings"]}
             self.assertIn("fallback_exhausts_reviewer", warn_codes)
-            self.assertIn("missing_worker_role", warn_codes)
+            self.assertIn("missing_worker_role", {i["code"] for i in rep2["issues"]})
             self.assertEqual(rep2["delivery_preview"]["final_candidate_node"], "merge_ab")
             self.assertEqual(rep2["delivery_preview"]["final_review_node"], "review_final")
 
@@ -459,7 +460,7 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             # Human return after an earlier AI revise must report human_return (even if comment is empty in legacy rows)
             rev_att2 = tm.claim("w", 30)
             backup_rev.review_candidate.return_value = ReviewOutput(
-                text=json.dumps({"candidate_id": c_att2.id, "verdict": "pass", "reason": "ok"}),
+                text=json.dumps({"candidate_id": c_att2.id, "verdict": "pass", "checks": passing_checks(t2), "reason": "ok"}),
                 events=b"",
                 usage={"input_tokens": 4},
             )
@@ -517,8 +518,13 @@ class OrchestrationUpgradeTests(unittest.TestCase):
             repo = root / "repo"
             _init_repo(repo)
             db = root / "pa.sqlite3"
-            env_patch = {"PA_SESSION_TOKEN": "tok-2", "PA_PORT": "18202", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
-            with patch("os.environ", dict(os.environ) | env_patch):
+            env_patch = {"PA_SESSION_TOKEN": "tok-2", "PA_PORT": "18202", "PA_WSL_WORKER_DISTRO": "fixture",
+                         "PA_WSL_WORKER_USER": "worker", "PA_WSL_CLAUDE_ENABLED": "1", "PA_DB_PATH": str(db), "PA_WIN_TRUSTED_DIRECT": "0"}
+            async def idle_worker(_manager, stop, **_kwargs):
+                await stop.wait()
+
+            with patch("os.environ", dict(os.environ) | env_patch), \
+                 patch("core.worker_pool.run_worker", side_effect=idle_worker):
                 app = create_app()
                 with TestClient(app, base_url="http://127.0.0.1:18202") as client:
                     hdr = {"Authorization": "Bearer tok-2", "Origin": "http://127.0.0.1:18202"}

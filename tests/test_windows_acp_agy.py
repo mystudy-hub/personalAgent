@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.acp_client import extract_acp_usage, run_acp_stdio_session
 from core.api import create_app
 from core.claude_adapter import ReviewOutput
@@ -417,7 +418,7 @@ class WindowsAcpExecutionAndOrchestrationTests(unittest.TestCase):
                 return ReviewOutput(
                     text=json.dumps({
                         "candidate_id": evidence["candidate_id"],
-                        "verdict": "pass",
+                        "verdict": "pass", "checks": passing_checks(evidence),
                         "reason": f"reviewed by {self.engine_id}",
                     }),
                     events=b"",

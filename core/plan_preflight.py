@@ -7,7 +7,8 @@ from core.agent_router import AgentRouter, resolve_engine_mode
 from core.execution_options import infer_cli_family, infer_runtime, normalize_target_id
 from core.git_delivery import read_delivery_ref
 from core.orchestrator import CustomPlanInput, PlanValidationError, validate_and_order_plan
-from core.project_inspector import expand_allowed_paths
+from core.project_inspector import expand_target_scope, inspect_project_structure
+from core.task_constraints import check_task_constraints, write_scopes
 
 
 def _issue(
@@ -41,6 +42,10 @@ def preflight_plan(
     windows_regression_available: bool = False,
     wsl_regression_available: bool | None = None,
     windows_trusted_direct: bool = False,
+    goal: str = "",
+    readonly: bool = False,
+    write_limit: list[str] | None = None,
+    require_failure: bool = False,
 ) -> dict[str, Any]:
     """Validate DAG topology, engine modes, cross-engine review feasibility, base_ref, and worker coverage."""
     issues: list[dict[str, Any]] = []
@@ -69,11 +74,12 @@ def preflight_plan(
 
         elif allowed_paths is not None:
             try:
-                allowed_paths = expand_allowed_paths(project_path, base_commit, allowed_paths)
+                tracked = inspect_project_structure(project_path, base_commit, limit=None)["files"]
+                allowed_paths = expand_target_scope(allowed_paths, tracked)
             except Exception:
                 allowed_paths = []
                 issues.append(_issue("invalid_allowed_paths", "error",
-                                     "Unable to resolve authorized files at configured base_ref"))
+                                     "基线缺少指定文件或目录。当前执行器只支持修改已有文件，不能新建、删除或重命名。"))
 
     ordered_plan: dict | None = None
     try:
@@ -101,6 +107,12 @@ def preflight_plan(
             "delivery_preview": None,
         }
 
+    if allowed_paths:
+        try:
+            check_task_constraints(goal, ordered_plan, allowed_paths, readonly=readonly,
+                                   write_limit=write_limit, require_failure=require_failure)
+        except ValueError as error:
+            issues.append(_issue("task_constraint_conflict", "error", str(error)))
     nodes = ordered_plan["nodes"]
     write_coding_nodes = [n for n in nodes if n["role"] == "Coding" and not n.get("merge_candidates")]
     merge_nodes = [n for n in nodes if n.get("merge_candidates")]
@@ -127,11 +139,11 @@ def preflight_plan(
             "Parallel Coding integration requires a configured CLI Worker (WSL2 or Windows)",
             node_ids=[n["id"] for n in merge_nodes],
         ))
-    elif write_coding_nodes and not has_coding_backend:
-        warnings.append(_issue(
+    elif not has_coding_backend and any(n.get("engine_mode") != "lock" for n in write_coding_nodes):
+        issues.append(_issue(
             "worker_unconfigured",
-            "warning",
-            "CLI Worker (WSL2 or Windows) is not configured; repository Coding nodes will block at runtime instead of running simulation",
+            "error",
+            "缺少编码执行器，请在 Worker 设置中配置 Windows CLI 或 WSL2。",
             node_ids=write_coding_ids,
         ))
 
@@ -200,11 +212,10 @@ def preflight_plan(
         if role == "Research":
             research_notes: list[str] = []
             if not host_review_available:
-                warnings.append(_issue(
+                issues.append(_issue(
                     "research_model_grant_missing",
-                    "warning",
-                    f"Research node {nid!r} requires a configured host model with project grant (PA_REVIEW_DIFF_ENDPOINTS); "
-                    "otherwise it will block at runtime instead of injecting simulated CSV results",
+                    "error",
+                    f"调研节点 {nid} 需要宿主模型和当前项目的 PA_REVIEW_DIFF_ENDPOINTS 授权，请检查服务配置。",
                     node_ids=[nid],
                 ))
                 research_notes.append("Requires configured host model with project grant")
@@ -218,7 +229,7 @@ def preflight_plan(
                 "planned_cli": "host_model",
                 "regression_runtime": None,
                 "candidate_engines": ["host_model"] if host_review_available else [],
-                "model_label": "宿主 Responses 模型" if host_review_available else "未授权宿主模型（运行时将阻塞）",
+                "model_label": "宿主 Responses 模型" if host_review_available else "未授权宿主模型（无法派发）",
                 "effort_hint": None,
                 "target_files": list(node.get("target_files") or []),
                 "notes": research_notes,
@@ -361,8 +372,9 @@ def preflight_plan(
                 planned = "host_model" if (host_review_available and mode != "lock") else None
                 candidates = [planned] if planned else []
                 model_label = "宿主 Responses 模型" if planned else "无可用审查人"
-                if not planned:
-                    notes.append("Requires a configured CLI reviewer or authorized host model")
+                if not planned and mode != "lock":
+                    issues.append(_issue("no_eligible_reviewer", "error",
+                                         "需配置独立审查 CLI 或授权宿主模型。", node_ids=[nid]))
             elif is_router:
                 allowed_order = router_or_adapter.effective_review_order(project_id)
                 rt_filter = router_or_adapter.allowed_runtimes(project_id, allowed_runtimes)
@@ -530,12 +542,29 @@ def preflight_plan(
         covered_roles = {role for slot in active_slots for role in slot.get("roles", [])}
         missing_roles = sorted(needed_roles - covered_roles)
         if missing_roles:
-            warnings.append(_issue(
+            issues.append(_issue(
                 "missing_worker_role",
-                "warning",
+                "error",
                 f"No active worker covers required role(s): {', '.join(missing_roles)}",
             ))
 
+    command = list((project_config or {}).get("test_command") or [])
+    if write_coding_nodes and command and allowed_paths:
+        if "unittest" in command and "-s" in command:
+            start = command.index("-s") + 1
+            directory = command[start].strip("/") if start < len(command) else ""
+            if directory not in (".", "./") and not any(p.startswith(directory + "/") for p in allowed_paths):
+                issues.append(_issue("missing_test_inputs", "error",
+                                     f"测试目录 {directory}/ 未授权或不存在。请添加到只读依赖。", node_ids=write_coding_ids))
+        elif "unittest" in command and not any("test" in p.rsplit("/", 1)[-1] and p.endswith(".py") for p in allowed_paths):
+            warnings.append(_issue("test_discovery", "warning", "未发现已授权的 Python 测试，请检查只读依赖。"))
+        if "--prefix" in command and "frontend" in command and "frontend/package.json" not in allowed_paths:
+            issues.append(_issue("missing_test_inputs", "error", "前端构建需要授权 frontend/ 及安装项目依赖。"))
+        if "unittest" in command and any(scope.startswith("frontend/") for scope in write_scopes(ordered_plan)):
+            warnings.append(_issue("frontend_validation", "warning", "Python 测试不覆盖前端，请核对前端构建或测试命令。"))
+    for route in node_routes:
+        if route["role"] == "Coding":
+            route["test_command"] = command
     final_candidate_node = (
         merge_nodes[0]["id"]
         if merge_nodes
@@ -546,7 +575,7 @@ def preflight_plan(
         {
             "final_candidate_node": final_candidate_node,
             "final_review_node": final_review_node,
-            "write_scope": list(ordered_plan.get("target_files") or []),
+            "write_scope": write_scopes(ordered_plan),
             "base_ref": base_ref,
             "base_commit": base_commit,
             "review_limit": review_limit,
@@ -558,6 +587,11 @@ def preflight_plan(
 
     return {
         "valid": len(issues) == 0,
+        "base_commit": base_commit,
+        "read_files": allowed_paths or [],
+        "write_files": expand_target_scope(write_scopes(ordered_plan), allowed_paths) if allowed_paths else [],
+        "execution_mode": "trusted_direct" if windows_trusted_direct and regression_runtime == "windows" else regression_runtime,
+        "test_command": command if write_coding_nodes else [],
         "blocking": len(issues) > 0,
         "issues": issues,
         "warnings": warnings,

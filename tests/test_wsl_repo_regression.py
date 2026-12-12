@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
+from tests.review_fixtures import passing_checks
 from core.codex_adapter import CleanupUnconfirmed
 from core.csv_coding import CsvCandidate
 from core.git_candidate import build_candidate
@@ -390,7 +391,7 @@ class BaselineTimeoutEvidenceTests(unittest.TestCase):
                 review = tm.claim("worker", 10)
                 approval_id = tm.finish_git_review(
                     review,
-                    {"candidate_id": coding.id, "verdict": "pass", "reason": "Looks good"},
+                    {"candidate_id": coding.id, "verdict": "pass", "checks": passing_checks(task), "reason": "Looks good"},
                     ttl=3600,
                     review_executor="claude_code",
                 )
@@ -413,7 +414,7 @@ class BaselineTimeoutEvidenceTests(unittest.TestCase):
                 self.assertIn("core/wsl_supervisor.py", names)
                 self.assertIn("core/wsl_claude_worker.py", names)
                 self.assertIn("__main__.py", names)
-                repo_src = zf.read("core/wsl_repo_worker.py").decode("utf-8")
+                repo_src = zf.read("core/wsl_repo_worker.py").decode("utf-8").replace("\r\n", "\n")
                 self.assertIn("require_wsl_isolation()", repo_src)
                 self.assertIn("supervise_status(", repo_src)
                 self.assertIn('"--",\n            *test_command', repo_src)

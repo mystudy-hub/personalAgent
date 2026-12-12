@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter, RoutePolicy, resolve_engine_mode
 from core.api import create_app
 from core.claude_adapter import ReviewOutput
@@ -287,7 +288,7 @@ class RuntimeRoutingAndWindowsReviewTests(unittest.TestCase):
             )
             r_att = tm.claim("w", 30)
             wsl_claude.review_candidate.return_value = ReviewOutput(
-                text=json.dumps({"candidate_id": c_att.id, "verdict": "pass", "reason": "cross-runtime fallback ok"}),
+                text=json.dumps({"candidate_id": c_att.id, "verdict": "pass", "checks": passing_checks(task), "reason": "cross-runtime fallback ok"}),
                 events=b"", usage={"input_tokens": 5},
             )
             asyncio.run(review_git_candidate(
@@ -583,7 +584,7 @@ print(json.dumps({"type": "result", "is_error": False, "result": verdict, "usage
                 self.assert_not_called = False
                 cid = evidence["candidate_id"]
                 return ReviewOutput(
-                    text=json.dumps({"candidate_id": cid, "verdict": "pass", "reason": "Windows Pi review passed"}),
+                    text=json.dumps({"candidate_id": cid, "verdict": "pass", "checks": passing_checks(evidence), "reason": "Windows Pi review passed"}),
                     events=b"", usage={"input_tokens": 18, "output_tokens": 6},
                 )
 

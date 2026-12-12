@@ -10,6 +10,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+from contextlib import nullcontext
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -26,7 +29,7 @@ from core.cli_adapter import AdapterCapabilities
 from core.csv_coding import CsvCandidate
 from core.execution_diagnostics import classify_failure_layer
 from core.git_candidate import build_candidate
-from core.git_snapshot import SourceFile
+from core.git_snapshot import SourceFile, read_source_files
 from core.orchestrator import CustomPlanInput, validate_and_order_plan
 from core.task_analyzer import analyze_task_request
 from core.task_manager import TaskManager
@@ -101,6 +104,9 @@ class _EvalReviewAdapter:
         idx = min(self.calls, len(self.verdicts) - 1)
         self.calls += 1
         payload = {"candidate_id": evidence["candidate_id"], **self.verdicts[idx]}
+        if payload["verdict"] == "pass":
+            payload["checks"] = [{"id": req["id"], "status": "pass", "evidence": "Fixture regression verified"}
+                                 for req in evidence["requirements"]]
         return ReviewOutput(text=json.dumps(payload, ensure_ascii=False), events=b"{}", usage={"input_tokens": 10, "output_tokens": 4})
 
 
@@ -122,6 +128,27 @@ async def _drive(manager: TaskManager, task_id: str, router: AgentRouter, max_st
             cand = manager.role_input(att)
             await review_git_candidate(manager, att, cand, stop, 30.0, None, {}, 2, router=router)
     return manager.get_task(task_id)
+
+
+def _fixture_regression(repo, commit, allowed_paths, test_command, *, cancel=None):
+    """Only for the synthetic, local Python fixtures in this suite on non-Windows hosts."""
+    if test_command != [sys.executable, "-B", "-m", "unittest", "-v"]:
+        raise ValueError("Unexpected fixture command")
+    with TemporaryDirectory(prefix="eval-regression-") as td:
+        for source in read_source_files(repo, commit, set(allowed_paths)):
+            dest = Path(td, source.path).resolve()
+            if not dest.is_relative_to(Path(td).resolve()):
+                raise ValueError("Invalid fixture path")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(source.data)
+        proc = subprocess.run(test_command, cwd=td, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        return proc.returncode, proc.stdout
+
+
+def fixture_runner():
+    if os.name == "nt":
+        return nullcontext()
+    return patch("core.windows_regression.run_windows_trusted_test_revision", side_effect=_fixture_regression)
 
 
 def _scenario_1_normal_single_fix() -> dict:
@@ -180,7 +207,15 @@ def _scenario_1_normal_single_fix() -> dict:
         after = mgr.summary(task["id"])
         assert after["status"] == "SUCCEEDED"
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == orig_head
-        return {"status": "pass", "detail": f"Delivered branch {after['deliveries'][-1]['target']} cleanly"}
+        target = after["deliveries"][-1]["target"]
+        delivered = subprocess.check_output(["git", "-C", str(repo), "rev-parse", target], text=True).strip()
+        from core.windows_regression import run_windows_trusted_test_revision
+        code, output = run_windows_trusted_test_revision(
+            repo, delivered, ["csv_import.py", "records.csv", "test_csv_import.py"],
+            [sys.executable, "-B", "-m", "unittest", "-v"], cancel=None,
+        )
+        assert code == 0 and b"Ran 0 tests" not in output, output
+        return {"status": "pass", "detail": f"Delivered and retested branch {after['deliveries'][-1]['target']} cleanly"}
 
 
 def _scenario_2_parallel_selective_invalidation() -> dict:
@@ -358,23 +393,30 @@ def main() -> int:
     args = parser.parse_args()
 
     results = []
-    failed = 0
+    failed = skipped = 0
     for name, fn in SCENARIOS:
         t0 = time.monotonic()
         try:
-            res = fn()
+            if os.name != "nt" and fn is _scenario_5_readonly_tamper_blocked_by_harness:
+                skipped += 1
+                res = {"status": "skip", "detail": "Requires Windows Job Objects"}
+            else:
+                with fixture_runner():
+                    res = fn()
             results.append({"scenario": name, "elapsed_s": round(time.monotonic() - t0, 2), **res})
         except Exception as err:
             failed += 1
             results.append({"scenario": name, "status": "fail", "elapsed_s": round(time.monotonic() - t0, 2), "detail": f"{type(err).__name__}: {err}"})
 
+    passed = len(results) - failed - skipped
+    runner = "Windows" if os.name == "nt" else "Python fixture (no Windows isolation)"
     if args.json:
-        print(json.dumps({"passed": len(results) - failed, "failed": failed, "results": results}, ensure_ascii=False, indent=2))
+        print(json.dumps({"runner": runner, "passed": passed, "skipped": skipped, "failed": failed, "results": results}, ensure_ascii=False, indent=2))
     else:
         for item in results:
-            tag = "PASS" if item["status"] == "pass" else "FAIL"
+            tag = item["status"].upper()
             print(f"[{tag}] {item['scenario']} ({item['elapsed_s']:.2f}s) - {item['detail']}")
-        print(f"\nEval summary: {len(results) - failed}/{len(results)} scenarios passed.")
+        print(f"\nEval summary: {passed}/{len(results)} scenarios passed, {skipped} skipped ({runner}).")
     return 1 if failed else 0
 
 

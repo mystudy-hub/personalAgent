@@ -51,6 +51,11 @@ function renderArtifactSummary(payload: Record<string, unknown>) {
   const usageText = formatUsage(payload.usage as Record<string, number> | undefined);
 
   if (kind === "findings") {
+    const coverage = payload.coverage as {
+      partial: boolean; total: number; read_files: string[]; unread_modules: string[];
+      unread_files: string[]; truncated: string[];
+    } | undefined;
+    const findings = (payload.findings ?? []) as Array<{finding: string; sources: string[]}>;
     const sourceFile = typeof payload.source_file === "string" ? payload.source_file : "";
     const finding = typeof payload.finding === "string" ? payload.finding : "";
     return (
@@ -65,11 +70,24 @@ function renderArtifactSummary(payload: Record<string, unknown>) {
           </div>
         )}
         <div className="artifact-text">{finding || "（无摘要文本）"}</div>
+        {findings.map((item, i) => (
+          <p className="artifact-text" key={i}>{item.finding}<br /><code>{item.sources.join(" · ")}</code></p>
+        ))}
+        {coverage && (
+          <details open={coverage.partial}>
+            <summary>{coverage.partial ? "部分覆盖" : "完整覆盖"} · 已读 {coverage.read_files.length}/{coverage.total} 个文件</summary>
+            <div className="mono">已读 {coverage.read_files.join("、")}</div>
+            {!!coverage.truncated.length && <div>仅片段 {coverage.truncated.join("、")}</div>}
+            {!!coverage.unread_modules.length && <div>含未读文件的模块 {coverage.unread_modules.join("、")}</div>}
+            {!!coverage.unread_files.length && <div className="mono">未读（最多显示 50 项） {coverage.unread_files.join("、")}</div>}
+          </details>
+        )}
       </div>
     );
   }
 
   if (kind === "review") {
+    const checks = (payload.checks ?? []) as Array<{ id: string; status: string; evidence: string }>;
     const verdict = typeof payload.verdict === "string" ? payload.verdict : "";
     const reason = typeof payload.reason === "string" ? payload.reason : "";
     const candidateId = typeof payload.candidate_id === "string" ? payload.candidate_id : "";
@@ -92,6 +110,12 @@ function renderArtifactSummary(payload: Record<string, unknown>) {
           </div>
         )}
         <div className="artifact-text">{reason || "（无审查意见）"}</div>
+        {checks.map((check) => (
+          <div key={check.id} className="mt-xs">
+            <strong>{check.id} · {check.status === "pass" && check.evidence.trim() ? "已验证" : "未通过或待验证"}</strong>
+            <div className="muted">{check.evidence || "缺少证据"}</div>
+          </div>
+        ))}
         {defects.length > 0 && (
           <ul className="defect-list mt-xs">
             {defects.map((d, idx) => (

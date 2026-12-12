@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from tests.review_fixtures import passing_checks
 from core.git_delivery import DeliveryConflict, create_delivery_ref, read_delivery_ref
 from core.git_candidate import build_candidate
 from core.git_snapshot import SourceFile
@@ -75,7 +76,7 @@ class GitDeliveryTests(unittest.TestCase):
                                             baseline_exit=1, candidate_exit=0, usage={"input_tokens": 17})
             review = manager.claim("worker", 5)
             self.assertFalse(manager.reserve_coding_call(coding, "fixture", 2))
-            verdict = dict(candidate_id=coding.id, verdict="pass", reason="fixture evidence accepted")
+            verdict = dict(candidate_id=coding.id, verdict="pass", checks=passing_checks(task), reason="fixture evidence accepted")
             with self.assertRaises(Conflict):
                 manager.finish_git_review(coding, verdict, ttl=10)
             class FixtureReviewModel:
@@ -83,7 +84,9 @@ class GitDeliveryTests(unittest.TestCase):
 
                 async def ask(self, instructions, message):
                     supplied = json.loads(message)
-                    if set(supplied) != {"candidate_id", "command", "baseline_exit", "candidate_exit", "diff"}:
+                    if set(supplied) != {"candidate_id", "command", "baseline_exit", "candidate_exit", "diff",
+                                         "goal", "requirements", "write_files", "forbidden",
+                                         "require_failing_baseline", "test_summary"}:
                         raise AssertionError("unexpected review data")
                     await asyncio.sleep(0.15)
                     return json.dumps(verdict)

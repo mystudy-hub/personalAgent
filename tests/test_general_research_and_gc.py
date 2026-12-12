@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter
 from core.api import create_app
 from core.csv_coding import CsvCandidate
@@ -245,7 +246,12 @@ class GeneralResearchAndPlanBoundaryTests(unittest.TestCase):
                     return None
 
             model = CombinedModel()
+            bootstrap = TaskManager(root / "pa.sqlite3")
+            bootstrap.migrate()
+            registered = bootstrap.register_project("MathOps", repo)
             env = {
+                "PA_REVIEW_DIFF_ENDPOINTS": json.dumps({registered["id"]: model.endpoint}),
+                "PA_WSL_WORKER_DISTRO": "fixture", "PA_WSL_WORKER_USER": "worker", "PA_WSL_CLAUDE_ENABLED": "1",
                 "PA_SESSION_TOKEN": "test-token",
                 "PA_DB_PATH": str(root / "pa.sqlite3"),
                 "PA_PORT": "8000",
@@ -375,7 +381,7 @@ class GeneralResearchAndPlanBoundaryTests(unittest.TestCase):
             rev_attempt = tm.claim("worker", 30)
             aid = tm.finish_git_review(
                 rev_attempt,
-                {"candidate_id": c_attempt.id, "verdict": "pass", "reason": "Verified math fix"},
+                {"candidate_id": c_attempt.id, "verdict": "pass", "checks": passing_checks(tm.get_task(task_id)), "reason": "Verified math fix"},
                 ttl=3600, review_executor="claude_code",
             )
             tm.decide_approval(task_id, aid, "approve", "Approved")
@@ -487,7 +493,7 @@ class CacheIsolationAndCandidateGCTests(unittest.TestCase):
                 baseline_log="", candidate_log="", baseline_exit=1, candidate_exit=0,
             )
             rev = tm.claim("w", 30)
-            aid = tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+            aid = tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "checks": passing_checks(t_done), "reason": "ok"}, ttl=3600)
             tm.decide_approval(t_done["id"], aid, "approve", "")
             self.assertTrue(tm.deliver_next())
             self.assertTrue(tm.deliver_next())
@@ -509,7 +515,7 @@ class CacheIsolationAndCandidateGCTests(unittest.TestCase):
                 baseline_log="", candidate_log="", baseline_exit=1, candidate_exit=0,
             )
             rev = tm.claim("w", 30)
-            tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+            tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "checks": passing_checks(t_wait), "reason": "ok"}, ttl=3600)
 
             # 4. Approved but not yet delivered (receipt IS NULL, old store) -> MUST KEEP
             t_appr, _ = tm.submit(proj["id"], "appr", "Appr", "Appr", plan=make_plan("appr"))
@@ -523,7 +529,7 @@ class CacheIsolationAndCandidateGCTests(unittest.TestCase):
                 baseline_log="", candidate_log="", baseline_exit=1, candidate_exit=0,
             )
             rev = tm.claim("w", 30)
-            aid2 = tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+            aid2 = tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "checks": passing_checks(t_appr), "reason": "ok"}, ttl=3600)
             tm.decide_approval(t_appr["id"], aid2, "approve", "")
 
             # 5. Open in-flight attempt (old store matching attempt id) -> MUST KEEP
@@ -723,7 +729,8 @@ class CacheIsolationAndCandidateGCTests(unittest.TestCase):
             )
             self.assertEqual(report["node_routes"][0]["planned_engine"], None)
             self.assertEqual(report["node_routes"][1]["planned_engine"], None)
-            self.assertIn("worker_unconfigured", {w["code"] for w in report["warnings"]})
+            self.assertTrue(report["blocking"])
+            self.assertIn("worker_unconfigured", {w["code"] for w in report["issues"]})
 
     def test_prune_candidate_stores_reclaims_rejected_revoked_and_returned_approvals(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -771,7 +778,7 @@ class CacheIsolationAndCandidateGCTests(unittest.TestCase):
                     baseline_log="", candidate_log="", baseline_exit=1, candidate_exit=0,
                 )
                 rev = tm.claim("w", 30)
-                aid = tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+                aid = tm.finish_git_review(rev, {"candidate_id": c.id, "verdict": "pass", "checks": passing_checks(t), "reason": "ok"}, ttl=3600)
                 return t, s, aid
 
             # 1. Rejected task (decision='reject', receipt=NULL, status='CANCELLED') -> MUST RECLAIM
@@ -793,7 +800,7 @@ class CacheIsolationAndCandidateGCTests(unittest.TestCase):
                 baseline_log="", candidate_log="", baseline_exit=1, candidate_exit=0,
             )
             rev2 = tm.claim("w", 30)
-            aid_ret2 = tm.finish_git_review(rev2, {"candidate_id": c2.id, "verdict": "pass", "reason": "ok"}, ttl=3600)
+            aid_ret2 = tm.finish_git_review(rev2, {"candidate_id": c2.id, "verdict": "pass", "checks": passing_checks(t_ret), "reason": "ok"}, ttl=3600)
             tm.decide_approval(t_ret["id"], aid_ret2, "approve", "Ship")
             self.assertTrue(tm.deliver_next())
             self.assertTrue(tm.deliver_next())

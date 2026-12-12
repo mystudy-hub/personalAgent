@@ -9,8 +9,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core.execution_options import display_target_label, infer_cli_family, infer_runtime
-from core.orchestrator import is_readonly_goal
-from core.project_inspector import normalize_allowed_path
+from core.task_constraints import forbidden_paths, is_readonly_goal, named_files, requires_failure, restricted_files
+from core.project_inspector import normalize_allowed_path, path_matches_scope
 
 
 TASK_KIND_LABELS: dict[str, str] = {
@@ -38,10 +38,6 @@ _REFACTOR_RE = re.compile(
 )
 _PARALLEL_RE = re.compile(
     r"并行|并发|同时修改|分两路|多路|拆分子任务|分别修改|前后端同时|\b(?:parallel|concurrently|split into)\b",
-    re.IGNORECASE,
-)
-_FAILING_BASELINE_RE = re.compile(
-    r"基线(?:测试)?(?:先)?失败|已有失败用例|回归用例失败|tdd|csv_import|failing baseline",
     re.IGNORECASE,
 )
 _AREA_DIR_KEYWORDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -137,38 +133,21 @@ def _match_repo_scopes(goal: str, files: list[str], directories: list[str]) -> t
     """Match repository files/directories mentioned or strongly implied by the goal."""
     goal_norm = goal.replace("\\", "/")
     goal_lower = goal_norm.lower()
-    exact_matches: list[str] = []
     reasons: list[str] = []
 
     # 1. Exact relative path or directory path mentioned in goal.
-    for path in files:
-        if path.lower() in goal_lower:
-            exact_matches.append(path)
-    for d in directories:
-        bare = d.rstrip("/")
-        if d.lower() in goal_lower or re.search(rf"(?<![a-z0-9_/-]){re.escape(bare.lower())}/", goal_lower):
-            exact_matches.append(d)
+    exact_matches = named_files(goal, files)
+    # A directory is a scope only when the user mentioned it independently.
+    for directory in directories:
+        if re.search(r"(?<![a-z0-9_./-])" + re.escape(directory.lower()) + r"(?=$|[\s，。；、,;])", goal_lower):
+            exact_matches.append(directory)
 
     if exact_matches:
         collapsed = _collapse_redundant_scopes(exact_matches)[:8]
         reasons.append(f"根据需求中提及的路径，定位作用范围：{', '.join(collapsed)}")
         return collapsed, reasons
 
-    # 2. Unique file basename mentioned (e.g. csv_import.py or PlanComposerDrawer).
-    basename_counts: dict[str, list[str]] = {}
-    for path in files:
-        base = path.rsplit("/", 1)[-1].lower()
-        basename_counts.setdefault(base, []).append(path)
-    base_matches: list[str] = []
-    for base, paths in basename_counts.items():
-        if len(base) >= 4 and len(paths) == 1 and base in goal_lower:
-            base_matches.append(paths[0])
-    if base_matches:
-        collapsed = _collapse_redundant_scopes(base_matches)[:6]
-        reasons.append(f"匹配到仓库具体文件：{', '.join(collapsed)}")
-        return collapsed, reasons
-
-    # 3. Stem match on small/focused repositories (e.g. "csv" -> csv_import.py).
+    # 2. Stem match on small/focused repositories (e.g. "csv" -> csv_import.py).
     if 0 < len(files) <= 15:
         goal_tokens = {tok for tok in re.findall(r"[a-z0-9_]{3,}", goal_lower)}
         stem_matches: list[str] = []
@@ -185,7 +164,7 @@ def _match_repo_scopes(goal: str, files: list[str], directories: list[str]) -> t
             reasons.append(f"结合仓库结构与关键词，定位核心实现文件：{', '.join(collapsed)}")
             return collapsed, reasons
 
-    # 4. Domain/area directory hints (frontend, backend/core, tests, docs, scripts).
+    # 3. Domain/area directory hints (frontend, backend/core, tests, docs, scripts).
     dir_lookup = {d.lower(): d for d in directories}
     area_matches: list[str] = []
     for keywords, candidates in _AREA_DIR_KEYWORDS:
@@ -199,7 +178,7 @@ def _match_repo_scopes(goal: str, files: list[str], directories: list[str]) -> t
         reasons.append(f"按功能模块关键词匹配到目录范围：{', '.join(collapsed)}")
         return collapsed, reasons
 
-    reasons.append("需求未限定单一路径，默认授权整仓范围 (./) 以便编码引擎完整排查")
+    reasons.append("需求未限定单一路径，建议复核本次任务范围")
     return ["./"], reasons
 
 
@@ -364,8 +343,12 @@ def _build_steps_preview(
     return steps
 
 
-def _default_test_command(files: list[str], regression_runtime: str) -> list[str]:
+def _default_test_command(files: list[str], regression_runtime: str, targets: list[str]) -> list[str]:
     py = "python" if regression_runtime == "windows" else "python3"
+    if "frontend/package.json" in files and targets and all(p.startswith("frontend/") for p in targets):
+        return ["npm", "--prefix", "frontend", "run", "build"]
+    if any(f.startswith("tests/") and f.endswith(".py") for f in files):
+        return [py, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
     if any(f.endswith("package.json") for f in files) and not any(f.endswith(".py") for f in files):
         return ["npm", "test"]
     return [py, "-B", "-m", "unittest", "-v"]
@@ -425,6 +408,9 @@ def analyze_task_request(
     guard_hints: list[dict] | None = None,
     model_answer: str | None = None,
     model_fallback_reason: str | None = None,
+    readonly: bool = False,
+    write_limit: list[str] | None = None,
+    require_failure: bool = False,
 ) -> dict:
     """Analyze a task goal and produce concise, actionable orchestration recommendations."""
     files = list((structure or {}).get("files") or [])
@@ -438,11 +424,33 @@ def analyze_task_request(
     suggested_title = derive_suggested_title(title, goal)
     matched_scopes, scope_reasons = _match_repo_scopes(goal, files, directories)
 
-    readonly = is_readonly_goal(goal)
+    readonly = readonly or is_readonly_goal(goal) or write_limit == []
     wants_parallel = bool(_PARALLEL_RE.search(goal))
     is_bugfix = bool(_BUGFIX_RE.search(goal))
     is_refactor = bool(_REFACTOR_RE.search(goal))
-    require_failing_baseline = bool(_FAILING_BASELINE_RE.search(goal))
+    required = require_failure or requires_failure(goal)
+    require_failing_baseline = required or "csv_import" in goal.lower()
+    conflicts: list[str] = []
+    limited = restricted_files(goal, files)
+    if write_limit:
+        matched_scopes = write_limit
+        scope_reasons = ["使用指定的文件范围。"]
+        if limited and any(not any(path_matches_scope(path, rule) for rule in write_limit) for path in limited):
+            conflicts.append("指定的可写范围与任务描述冲突，请复核。")
+    if limited:
+        matched_scopes = limited
+        scope_reasons = ["仅允许修改：" + ", ".join(limited)]
+    elif limited == []:
+        conflicts.append("请明确唯一可写文件。")
+
+    denied = forbidden_paths(goal, files)
+    if denied and not readonly:
+        permitted = [scope for scope in matched_scopes if not any(_scopes_overlap(scope, rule) for rule in denied)]
+        if not permitted or (limited and permitted != matched_scopes):
+            conflicts.append("文件范围与禁止修改的路径冲突，请明确可写文件。")
+        else:
+            matched_scopes = permitted
+        scope_reasons.append("禁止修改 " + ", ".join(denied))
 
     parallel_groups: list[list[str]] = []
     if readonly:
@@ -501,6 +509,10 @@ def analyze_task_request(
             # Safely overlay validated fields onto the repo-grounded defaults.
             if suggestion.title and not (title or "").strip():
                 suggested_title = suggestion.title.strip()[:60]
+            if readonly and (suggestion.preset not in (None, "research_only") or suggestion.task_kind not in (None, "research")):
+                conflicts.append("模型建议执行开发，需求限定为只读。")
+            if required and suggestion.require_failing_baseline is False:
+                conflicts.append("模型建议关闭基线失败验证，已保留用户要求。")
             if suggestion.task_kind:
                 task_kind = suggestion.task_kind
             if suggestion.preset and not readonly:
@@ -530,7 +542,7 @@ def analyze_task_request(
                 elif len(parallel_groups) < 2:
                     preset = "standard"
             if suggestion.require_failing_baseline is not None and preset != "research_only":
-                require_failing_baseline = suggestion.require_failing_baseline
+                require_failing_baseline = required or suggestion.require_failing_baseline
             if suggestion.summary and suggestion.summary.strip():
                 summary = suggestion.summary.strip()
             if suggestion.reasons:
@@ -542,8 +554,20 @@ def analyze_task_request(
         except (ValidationError, ValueError):
             fallback_reason = "模型返回格式不符合结构化要求，已自动回退至本地仓库智能分析"
 
+    if any(not any(path_matches_scope(path, scope) for scope in matched_scopes) for path in target_files):
+        conflicts.append("模型建议扩大文件范围，需确认后才能修改。")
+    if conflicts:
+        target_files = matched_scopes
+        preset = "research_only"
+        summary = "任务约束与建议冲突，当前计划仅做只读调研。"
+        reasons = [*conflicts, *scope_reasons]
+    if preset == "research_only":
+        task_kind = "research"
+        rec_coding = rec_review = None
+        parallel_groups = []
+
     prefer_win = "windows" in reg_runtimes and "wsl" not in reg_runtimes
-    default_reg = "windows" if (prefer_win or windows_trusted_direct or "wsl" not in reg_runtimes) else "wsl"
+    default_reg = (project_config or {}).get("regression_runtime") or ("windows" if prefer_win or windows_trusted_direct else "wsl")
     branch = (structure or {}).get("branch")
     default_base_ref = (
         project_config["base_ref"]
@@ -553,7 +577,7 @@ def analyze_task_request(
     default_test_cmd = (
         list(project_config["test_command"])
         if project_config
-        else _default_test_command(files, default_reg)
+        else _default_test_command(files, default_reg, target_files)
     )
     if (
         project_config
@@ -578,25 +602,26 @@ def analyze_task_request(
 
     if preset == "research_only":
         contract = {
-            "objective": suggested_title,
+            "objective": goal,
             "allowed_scope": target_files or ["./"],
             "forbidden": [
                 "禁止修改任何仓库文件或创建提交",
                 "禁止创建或修改本地分支与工作区",
             ],
             "verification_command": "仅只读分析（无需执行回归测试）",
-            "require_failing_baseline": False,
+            "require_failing_baseline": required,
             "max_review_rounds": 0,
             "delivery_policy": "输出带文件引用的只读调研报告，不触发交付分支",
         }
     else:
         contract = {
-            "objective": suggested_title,
+            "objective": goal,
             "allowed_scope": target_files or ["./"],
             "forbidden": [
                 "禁止修改授权范围之外的只读文件",
                 "禁止修改当前工作区与基线主分支",
                 "禁止创建符号链接或跳过宿主回归测试",
+                *["禁止修改 " + path for path in denied],
             ],
             "verification_command": " ".join(default_test_cmd),
             "require_failing_baseline": require_failing_baseline,
@@ -606,6 +631,7 @@ def analyze_task_request(
 
     return {
         "analysis_source": analysis_source,
+        "conflicts": conflicts,
         "model_fallback_reason": fallback_reason,
         "suggested_title": suggested_title,
         "task_kind": task_kind,
@@ -632,6 +658,9 @@ def analyze_task_request(
             "needs_config": project_config is None,
             "base_ref": default_base_ref,
             "test_command": default_test_cmd,
+            "command_source": "项目配置" if project_config else "根据仓库文件推断",
+            "test_inputs": [p for p in ("tests/", "frontend/") if p in directories
+                            and (p == "frontend/") == ("frontend" in default_test_cmd)],
             "regression_runtime": default_reg,
         },
         "recalled_memories": list(recalled_memories or []),

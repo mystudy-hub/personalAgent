@@ -1,19 +1,29 @@
 """Typed role results and the side-effect-free M2 role simulation."""
 
 from hashlib import sha256
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from core.task_constraints import forbidden_paths
 
 
 class RoleResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class Finding(RoleResult):
+    finding: str = Field(min_length=1, max_length=2000)
+    sources: list[str] = Field(min_length=1, max_length=20)
+
+
 class ResearchResult(RoleResult):
     kind: Literal["findings"] = "findings"
     source_file: str = Field(min_length=1, max_length=260)
-    finding: str = Field(min_length=1, max_length=1000)
+    finding: str = Field(min_length=1, max_length=4000)
+    findings: list[Finding] = Field(default_factory=list, max_length=20)
+    coverage: dict | None = None
 
 
 class TestEvidence(RoleResult):
@@ -38,12 +48,52 @@ class ReviewDefect(RoleResult):
     fix_hint: str | None = Field(default=None, max_length=400)
 
 
+class RequirementCheck(RoleResult):
+    id: str = Field(min_length=1, max_length=64)
+    status: Literal["pass", "fail", "unverified"]
+    evidence: str = Field(max_length=1000)
+
+
 class ReviewResult(RoleResult):
     kind: Literal["review"] = "review"
     candidate_id: str
     verdict: Literal["pass", "revise"]
     reason: str = Field(min_length=1, max_length=1000)
     defects: list[ReviewDefect] = Field(default_factory=list, max_length=20)
+    checks: list[RequirementCheck] = Field(default_factory=list, max_length=100)
+
+
+def review_contract(task: dict) -> dict:
+    plan = task.get("plan") or {}
+    snapshot = plan.get("execution_snapshot") or {}
+    goals = [line.strip() for line in re.split(r"[\n；;。]+", task["goal"]) if line.strip()]
+    if len(goals) > 80:
+        goals = goals[:79] + ["；".join(goals[79:])]
+    denied = forbidden_paths(task["goal"], snapshot.get("read_files", []))
+    requirements = [{"id": f"goal-{i}", "text": text} for i, text in enumerate(goals, 1)]
+    requirements.extend({"id": "node-" + node["id"], "text": node["acceptance"]}
+                        for node in plan.get("nodes", []) if node.get("acceptance") and node["role"] != "Research")
+    return {
+        "goal": task["goal"],
+        "requirements": requirements,
+        "write_files": snapshot.get("write_files", plan.get("target_files", ["csv_import.py"])),
+        "forbidden": ["禁止越界写入、增删或重命名文件", "禁止修改原工作区和基线分支", "禁止跳过回归测试",
+                      *["禁止修改 " + path for path in denied]],
+        "require_failing_baseline": plan.get("require_failing_baseline", True),
+    }
+
+
+def review_problem(review: ReviewResult, requirements: list[dict]) -> str | None:
+    if any(d.severity == "blocker" for d in review.defects):
+        return "审查仍存在阻断缺陷，请修复后重新验证。"
+    expected = {r["id"] for r in requirements}
+    received = {check.id for check in review.checks}
+    if len(received) != len(review.checks) or received - expected:
+        return "验收项重复或与任务不匹配，请按原始清单重新审查。"
+    passed = {check.id for check in review.checks if check.status == "pass" and check.evidence.strip()}
+    if expected - passed:
+        return "验收项未通过或缺少证据：" + ", ".join(sorted(expected - passed))[:800]
+    return None
 
 
 def defect_signature(defect: dict | ReviewDefect) -> str:

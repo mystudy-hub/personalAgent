@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter
 from core.delivery_service import (
     claim_delivery,
@@ -56,7 +57,7 @@ def _init_repo(repo: Path) -> str:
 
 
 def _prepare_approved_task(tm: TaskManager, proj: dict, repo: Path, base: str, key: str, *,
-                           approve: bool = True, store_name: str = "cand.git"):
+                           approve: bool = True, store_name: str = "cand.git", goal: str = "Fix add"):
     cfg = tm.get_project_config(proj["id"])
     plan = build_plan(
         proj["id"],
@@ -66,7 +67,7 @@ def _prepare_approved_task(tm: TaskManager, proj: dict, repo: Path, base: str, k
         ),
         allowed_paths=cfg["allowed_paths"],
     )
-    task, _ = tm.submit(proj["id"], key, f"Fix {key}", "Fix add", plan=plan)
+    task, _ = tm.submit(proj["id"], key, f"Fix {key}", goal, plan=plan)
     r = tm.claim("worker", 30)
     tm.advance(r, 30, finished=True, result=simulate_role("research", None))
     coding = tm.claim("worker", 30)
@@ -87,7 +88,7 @@ def _prepare_approved_task(tm: TaskManager, proj: dict, repo: Path, base: str, k
     if not approve:
         return task, candidate, coding, review
     approval_id = tm.finish_git_review(
-        review, {"candidate_id": coding.id, "verdict": "pass", "reason": "Verified"},
+        review, {"candidate_id": coding.id, "verdict": "pass", "checks": passing_checks(task), "reason": "Verified"},
         ttl=3600, review_executor="claude_code",
     )
     tm.decide_approval(task["id"], approval_id, "approve", "Ship it")
@@ -340,7 +341,7 @@ class DeliveryConcurrencyTests(unittest.TestCase):
                     with patch("core.task_manager.delivery_paths", side_effect=slow_paths):
                         approval_holder.append(tm.finish_git_review(
                             review,
-                            {"candidate_id": coding.id, "verdict": "pass", "reason": "Verified"},
+                            {"candidate_id": coding.id, "verdict": "pass", "checks": passing_checks(task1), "reason": "Verified"},
                             ttl=3600, review_executor="claude_code",
                         ))
                 except BaseException as exc:
@@ -508,7 +509,7 @@ class DeliveryConcurrencyTests(unittest.TestCase):
                 claude.readonly_tools = False
                 claude.probe = AsyncMock(return_value={"uid": 1000, "version": "1", "protocol": "pa-claude-v1"})
                 claude.review_candidate = AsyncMock(return_value=SimpleNamespace(
-                    text=json.dumps({"candidate_id": coding.id, "verdict": "pass", "reason": "Verified"}),
+                    text=json.dumps({"candidate_id": coding.id, "verdict": "pass", "checks": passing_checks(task), "reason": "Verified"}),
                     usage={},
                 ))
                 router = AgentRouter([claude])

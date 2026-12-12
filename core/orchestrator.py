@@ -7,6 +7,7 @@ from typing import Annotated, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.execution_options import normalize_target_id
+from core.task_constraints import check_task_constraints, forbidden_paths, is_readonly_goal, named_files, requires_failure, restricted_files
 from core.project_inspector import (
     expand_target_scope,
     is_directory_scope,
@@ -443,8 +444,10 @@ def validate_and_order_plan(
     for nid in ordered_ids:
         node = nodes_by_id[nid]
         node_targets = list(node.target_files) or (
-            list(effective_targets) if node.role == "Coding" and not node.merge_candidates else []
+            list(plan.target_files) if node.role == "Coding" and not node.merge_candidates else []
         )
+        if node.role == "Coding" and not node.merge_candidates and not node_targets:
+            raise _plan_error("missing_target_files", "Coding needs an explicit write scope", node_ids=[nid])
         entry = {
             "id": node.id,
             "role": node.role,
@@ -488,22 +491,6 @@ def _select_candidate_files(goal: str, allowed_paths: list[str], explicit_target
     return (non_tests[:3] or allowed_paths[:3])
 
 
-def is_readonly_goal(goal: str) -> bool:
-    """Conservatively recognize analysis requests, without rewriting explicit custom plans."""
-    text = goal.strip().lower()
-    text = re.sub(r"^(请|帮我|please\s+)+", "", text)
-    if not re.match(r"分析|调研|研究|审查|评估|解释|梳理|了解|analy[sz]e\b|investigate\b|review\b|explain\b|assess\b", text):
-        return False
-    # Advice about a change or inspecting existing implementation is still research; an instruction to perform it is not.
-    text = re.sub(r"(?:给出|提供|提出|输出)\s*(?:修复|优化|修改|重构)(?:方案|建议|思路)", "", text)
-    text = re.sub(r"实现(?:逻辑|方式|原理|细节|机制|结构)", "", text)
-    text = re.sub(r"(?:不|不要|无需|禁止)(?:修改|改动|编码|实现|修复)(?:代码|文件)?", "", text)
-    return not re.search(
-        r"修复|修改|改动|实现|重构|优化|新增|添加|删除|部署|落地|编码|创建|更新|替换|开发|"
-        r"\b(?:fix|implement|modify|refactor|optimize|add|delete|deploy|build)\b", text,
-    )
-
-
 def generate_editable_plan(
     project_id: str,
     goal: str,
@@ -520,25 +507,49 @@ def generate_editable_plan(
     review_engine_mode: Literal["auto", "prefer", "lock"] | None = None,
 ) -> dict:
     """Generate an editable multi-step DAG plan from user goal (via model output or deterministic planner)."""
-    if preset == "research_only" or (preset != "parallel" and is_readonly_goal(goal)):
-        selected = target_files or allowed_paths[:5]
+    named = named_files(goal, allowed_paths)
+    if preset == "research_only" or is_readonly_goal(goal):
+        selected = (named if target_files == ["./"] and named else target_files) or named or (["./"] if allowed_paths else [])
         if not selected:
             raise _plan_error("missing_target_files", "Research requires authorized repository files")
         return validate_and_order_plan(project_id, CustomPlanInput(
             project_id=project_id,
             target_files=selected,
             nodes=[PlanNodeInput(
-                id="research_analysis", role="Research", input=goal,
+                id="research_analysis", role="Research", input=goal[:500],
                 artifact="findings",
                 acceptance="Produce grounded analysis with source references and recommendations; do not modify files.",
                 target_files=selected,
             )],
         ), allowed_paths=allowed_paths)
 
+    denied = forbidden_paths(goal, allowed_paths)
+    if denied:
+        named = [p for p in named if not any(path_matches_scope(p, rule) for rule in denied)]
+    require_failing_baseline = require_failing_baseline or requires_failure(goal)
+    limited = restricted_files(goal, allowed_paths)
+    if limited is not None:
+        if not limited:
+            raise _plan_error("ambiguous_write_scope", "无法唯一确定允许修改的文件，请提供完整相对路径。")
+        if target_files == ["./"]:
+            target_files = limited
+        check_task_constraints(goal, {"nodes": [{"role": "Coding", "target_files":
+            [p for group in (parallel_groups or []) for p in group] if preset == "parallel" else target_files or limited}],
+            "require_failing_baseline": require_failing_baseline}, allowed_paths)
+        target_files = limited
     if model_answer is not None:
         text = model_answer.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         parsed = CustomPlanInput.model_validate_json(text)
-        return validate_and_order_plan(project_id, parsed, allowed_paths=allowed_paths)
+        proposed = validate_and_order_plan(project_id, parsed, allowed_paths=allowed_paths)
+        try:
+            check_task_constraints(goal, proposed, allowed_paths, write_limit=target_files or named or None,
+                                   require_failure=require_failing_baseline)
+        except ValueError as conflict:
+            safe = generate_editable_plan(project_id, goal, allowed_paths=allowed_paths,
+                                          target_files=target_files or named, preset="research_only")
+            safe["conflicts"] = [str(conflict)]
+            return safe
+        return proposed
 
     if coding_engine_mode == "auto":
         coding_engine = None
@@ -628,7 +639,7 @@ def generate_editable_plan(
         )
         return validate_and_order_plan(project_id, draft_plan, allowed_paths=allowed_paths)
 
-    selected = _select_candidate_files(goal, allowed_paths, target_files)
+    selected = _select_candidate_files(goal, allowed_paths, target_files or named)
     if not selected:
         raise _plan_error("missing_target_files", "Project has no allowed_paths to build a multi-step plan")
 

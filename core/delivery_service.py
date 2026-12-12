@@ -151,6 +151,7 @@ def execute_delivery_git(
     check_digest=check_delivery_digest,
     import_candidate=import_reviewed_candidate,
     create_ref=create_delivery_ref,
+    check_authorization=None,
 ) -> DeliveryOutcome:
     """Run all external Git verification, pack import, and ref creation outside any SQLite lock."""
     approval = claim.approval
@@ -163,6 +164,8 @@ def execute_delivery_git(
             return DeliveryOutcome("completed", commit=actual)
         if approval["pending_action"]:
             return DeliveryOutcome("interrupted", pending_action=approval["pending_action"])
+        if check_authorization:
+            check_authorization()
         if clock() >= approval["expires_at"]:
             raise DeliveryConflict("Delivery approval expired")
         if read_ref(repo, approval["base_ref"]) != approval["base"]:
@@ -179,6 +182,8 @@ def execute_delivery_git(
             stop_outcome = _interpret_renew(renew())
             if stop_outcome is not None:
                 return stop_outcome
+        if check_authorization:
+            check_authorization()
         actual = create_ref(
             repo, approval["base_ref"], approval["base"],
             approval["target"], approval["candidate"],
@@ -297,8 +302,14 @@ def deliver_next_approval(
     claim = claim_delivery(manager, project_ids=project_ids, lease_seconds=lease_seconds)
     if claim is None:
         return False
+    def recheck():
+        task = manager.get_task(claim.approval["task_id"])
+        if (task.get("plan") or {}).get("template") in ("multi_step", "repo_change"):
+            manager.execution_config(task)
+
     outcome = execute_delivery_git(
         claim,
+        check_authorization=recheck,
         clock=manager.clock,
         renew=lambda: renew_and_check_delivery(
             manager, claim.approval["id"], claim.claim_token, lease_seconds=lease_seconds,

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from tests.review_fixtures import passing_checks
 from core.agent_router import AgentRouter, RoutePolicy
 from core.claude_adapter import ReviewOutput
 from core.codex_adapter import CleanupUnconfirmed
@@ -114,7 +115,7 @@ class AgentRouterTests(unittest.TestCase):
             manager.advance(r, 5, finished=True, result=simulate_role("research", None))
             coding2 = manager.claim("worker", 5)
             claude_reviewer = _make_adapter("claude_code", review_text=json.dumps({
-                "candidate_id": coding2.id, "verdict": "pass", "reason": "Heterogeneous Claude review passed",
+                "candidate_id": coding2.id, "verdict": "pass", "checks": passing_checks(task2), "reason": "Heterogeneous Claude review passed",
             }))
             router2 = AgentRouter([codex_ok, claude_reviewer], policy=RoutePolicy(
                 coding_order=("codex", "claude_code"),

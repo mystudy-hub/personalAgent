@@ -16,6 +16,7 @@ from threading import Event, Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from tests.review_fixtures import passing_checks
 from core.git_candidate import build_candidate
 from core.git_delivery import read_delivery_ref
 from core.git_snapshot import SourceFile
@@ -469,7 +470,7 @@ class ApiLifecycleTests(unittest.TestCase):
             )
             rev = manager.claim("seed", 5)
             approval_id = manager.finish_git_review(
-                rev, {"candidate_id": c.id, "verdict": "pass", "reason": "ok"}, ttl=3600,
+                rev, {"candidate_id": c.id, "verdict": "pass", "checks": passing_checks(task), "reason": "ok"}, ttl=3600,
             )
             return task["id"], approval_id, candidate
 

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from scripts.run_agent_eval import fixture_runner
 from core.agent_router import AgentRouter, RoutePolicy
 from core.api import create_app
 from core.claude_adapter import ReviewOutput
@@ -101,6 +102,9 @@ class _ScriptedReviewAdapter:
         idx = min(self.calls, len(self.verdicts) - 1)
         self.calls += 1
         payload = {"candidate_id": evidence["candidate_id"], **self.verdicts[idx]}
+        if payload["verdict"] == "pass":
+            payload["checks"] = [{"id": req["id"], "status": "pass", "evidence": "Fixture regression verified"}
+                                 for req in evidence["requirements"]]
         return ReviewOutput(text=json.dumps(payload, ensure_ascii=False), events=b"{}", usage={"input_tokens": 8, "output_tokens": 4})
 
 
@@ -200,7 +204,8 @@ class HarnessLoopGraphUnitTests(unittest.TestCase):
                     cand = manager.role_input(att_r)
                     await review_git_candidate(manager, att_r, cand, stop, 30.0, None, {}, 2, router=router)
 
-            asyncio.run(run_steps())
+            with fixture_runner():
+                asyncio.run(run_steps())
             summary = manager.summary(task["id"])
             self.assertEqual(summary["status"], "BLOCKED")
             self.assertEqual(summary["review_round"], 3)  # Blocked early before review_limit=4!
@@ -291,7 +296,8 @@ class HarnessLoopGraphUnitTests(unittest.TestCase):
                         await review_git_candidate(manager, att, cand, stop, 30.0, None, {}, 2, router=router)
                 raise AssertionError("Task did not settle")
 
-            final_task = asyncio.run(drive_to_approval())
+            with fixture_runner():
+                final_task = asyncio.run(drive_to_approval())
             self.assertEqual(final_task["status"], "WAITING_APPROVAL")
             summary = manager.summary(task["id"])
             nodes_by_id = {n["node_id"]: n for n in summary["nodes"]}
