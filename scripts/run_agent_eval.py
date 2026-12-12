@@ -262,6 +262,8 @@ def _scenario_2_parallel_selective_invalidation() -> dict:
         nodes = {n["node_id"]: n for n in mgr.summary(task["id"])["nodes"]}
         assert len(nodes["coding_a"]["attempts"]) == 2
         assert len(nodes["coding_b"]["attempts"]) == 1
+        usage = mgr.summary(task["id"])["usage"]
+        assert (usage["calls"], usage["input_tokens"], usage["output_tokens"]) == (5, 56, 26)
         return {"status": "pass", "detail": "Branch coding_a re-ran (2 attempts), intact coding_b preserved (1 attempt)"}
 
 
@@ -342,6 +344,7 @@ def _scenario_4_harness_cli_failure_fallback() -> dict:
         assert final["status"] == "WAITING_APPROVAL"
         assert summary["recent_engine_failures"][0]["layer"] == "harness"
         assert summary["nodes"][0]["execution"]["actual_engine"] == "win-agy"
+        assert summary["usage"]["calls"] == 3 and summary["usage"]["input_tokens_calls"] == 2
         return {"status": "pass", "detail": "Primary win-codex failure tagged layer=harness; fallback win-agy succeeded"}
 
 

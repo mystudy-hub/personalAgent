@@ -2,7 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from core.memory_gateway import MemoryGateway
+from core.memory_gateway import MemoryConflict, MemoryGateway
+from core.worker_runtime import memory_excerpt
 from core.task_manager import TaskManager
 
 
@@ -37,6 +38,41 @@ class MemoryGatewayTests(unittest.TestCase):
         self.assertEqual(archived["status"], "archived")
         self.assertEqual(self.memory.search(category="user"), [])
         self.assertEqual(len(self.memory.search(category="user", include_archived=True)), 2)
+
+    def test_repeated_writes_conflicts_and_archive_recreation(self):
+        data = dict(category="user", memory_key="lang", title=" 语言 ", content="中文", source="user")
+        original = self.memory.write(**data, tags=["b", "a"], expected_version=0)
+        self.assertEqual(self.memory.write(**data, tags=["a", "b", "b"], expected_version=0), original)
+        self.assertEqual(self.memory.update(original["id"], content=" 中文 "), original)
+        self.assertEqual(len(self.memory.search(include_archived=True)), 1)
+        edited = self.memory.write(**data, expected_version=1, evidence_ref="v2")
+        self.assertEqual(edited["version"], 2)
+        with self.assertRaises(MemoryConflict):
+            self.memory.write(**data, expected_version=1)
+        with self.assertRaises(MemoryConflict):
+            self.memory.archive(original["id"])
+        self.memory.archive(edited["id"])
+        recreated = self.memory.write(**data, expected_version=0)
+        self.assertEqual(recreated["version"], 3)
+        self.assertEqual(len(self.memory.search(include_archived=True)), 3)
+
+    def test_duplicate_guard_is_stable_and_cannot_be_lost_on_key_collision(self):
+        pid = self.manager.register_project("repo", self.root)["id"]
+        data = dict(category="project", memory_key="check", project_id=pid, title="Tests", content="run", source="user")
+        rule = {"when_path_matches": ["*.py"], "message": "Run tests", "require_failing_baseline": True}
+        guard = self.memory.write(**data, guard_spec=rule)
+        self.assertEqual(self.memory.write(**data, guard_spec=rule), guard)
+        with self.assertRaises(MemoryConflict):
+            self.memory.write(**data)
+        revised = self.memory.update(guard["id"], title="New tests")
+        self.assertEqual(self.memory.active_guards(pid), [revised])
+        self.assertEqual(revised["guard_spec"], guard["guard_spec"])
+
+    def test_duplicate_excerpts_do_not_crowd_out_other_authorized_memories(self):
+        memories = [dict(title=title, content="same", version=i) for i, title in enumerate(["a", "a", "b", "c"])]
+        self.assertEqual(memory_excerpt(memories, {}, "p", "cli:fixture"), [])
+        sent = memory_excerpt(memories, {"p": ["cli:fixture"]}, "p", "cli:fixture")
+        self.assertEqual([(m["title"], m["version"]) for m in sent], [("a", 0), ("b", 2), ("c", 3)])
 
     def test_project_scope_isolation_chinese_keyword_and_like_escaping(self):
         dir_a = self.root / "proj_a"

@@ -7,6 +7,17 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from core.task_usage import token_counts
+
+
+class ModelReply(str):
+    """Keep per-response counters attached to their text, even for concurrent requests."""
+
+    def __new__(cls, text, usage=None):
+        reply = super().__new__(cls, text)
+        reply.usage = token_counts(usage)
+        return reply
+
 
 class ModelError(Exception):
     """A model request failed with a message safe to return to the caller."""
@@ -96,7 +107,8 @@ class ResponsesModel:
                         elif event.get("type") == "response.completed":
                             text = "".join(chunks).strip()
                             if text:
-                                return text
+                                result = event.get("response")
+                                return ModelReply(text, result.get("usage") if isinstance(result, dict) else None)
                             break
                         elif event.get("type") in ("response.failed", "response.incomplete", "error"):
                             break

@@ -1,6 +1,7 @@
 import { listParentDirectories } from "./fileScopes";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ApprovalPanel from "./ApprovalPanel";
+import TaskUsagePanel from "./TaskUsagePanel";
 import ElapsedTime from "./ElapsedTime";
 import ChatModelSettings from "./ChatModelSettings";
 import NodeDetailPanel, { renderArtifactSummary } from "./NodeDetailPanel";
@@ -785,15 +786,24 @@ export default function App() {
     }
   };
 
+  const memoryKey = prefKey.trim() || prefTitle.trim();
+  const currentMemory = memories.find((m) => m.status === "active" && m.category === memScope
+    && m.memory_key === memoryKey && m.project_id === (memScope === "user" ? null : selectedProjectId));
+
   const handleSaveMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !prefContent.trim()) return;
+    setBannerOk("");
+    if (!memoryKey) {
+      setBannerError("请填写主题键或标题。");
+      return;
+    }
     try {
       const body: Record<string, unknown> =
         memScope === "user"
           ? {
               category: "user",
-              memory_key: prefKey.trim() || prefTitle.trim(),
+              memory_key: memoryKey,
               title: prefTitle.trim() || "用户偏好",
               content: prefContent.trim(),
               source: "workbench_chat",
@@ -802,16 +812,17 @@ export default function App() {
           : {
               category: "project",
               project_id: selectedProjectId,
-              memory_key: prefKey.trim() || prefTitle.trim(),
+              memory_key: memoryKey,
               title: prefTitle.trim() || "项目结论",
               content: prefContent.trim(),
               source: "workbench",
               credibility: "confirmed_fact",
               tags: ["项目"],
             };
-      await client.writeMemory(body);
+      const saved = await client.writeMemory({ ...body, expected_version: currentMemory?.version ?? 0 });
       setPrefContent("");
-      setBannerOk("已写入记忆版本。");
+      setBannerError("");
+      setBannerOk(saved.id === currentMemory?.id ? "记忆未变化，已保留原版本。" : "已保存记忆 v" + saved.version + "。");
       await refreshMemories();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -908,7 +919,7 @@ export default function App() {
         require_test_log_contains: guard.require_test_log_contains?.filter((item) => item.trim()),
         require_diff_path_matches: guard.require_diff_path_matches?.filter((item) => item.trim()),
       };
-      await client.writeMemory({ ...draftItem, guard_spec });
+      await client.writeMemory({ ...draftItem, guard_spec, expected_version: 0 });
       setMemoryDrafts((prev) => prev.filter((_, i) => i !== index));
       await refreshMemories();
       setBannerError("");
@@ -1494,6 +1505,10 @@ export default function App() {
                       </div>
                       <div className="field mt-xs mb-0">
                         <label htmlFor="memory-content-input">记忆内容</label>
+                        {currentMemory && <div className="muted text-xs">
+                          当前为 v{currentMemory.version}。{currentMemory.guard_spec
+                            ? "同键守卫受保护，请另选主题键。" : "保存更改会保留历史版本。"}
+                        </div>}
                         <div className="row row-nowrap">
                           <input
                             id="memory-content-input"
@@ -2292,6 +2307,7 @@ export default function App() {
                         <div className="card" style={{ marginBottom: 0, background: "var(--panel-alt)" }}>
                           <h3 style={{ marginTop: 0 }}>任务报告</h3>
                           <p className="artifact-text">{selectedTask.goal}</p>
+                          {taskSummary.usage && <TaskUsagePanel usage={taskSummary.usage} />}
                           {taskSummary.execution_snapshot && (
                             <div className="artifact-summary-box mb-sm">
                               <strong>基线 {taskSummary.execution_snapshot.base_commit.slice(0, 12)}</strong>

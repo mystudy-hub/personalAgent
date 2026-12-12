@@ -1,5 +1,7 @@
 """End-to-end checks for workflow options, approval boundaries and selective retry."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import os
 from pathlib import Path
 import sys
@@ -14,6 +16,7 @@ from core.repo_execution import collect_repo_evidence
 from core.task_analyzer import analyze_task_request
 from scripts.run_history_eval import compare
 from core.task_manager import TaskManager, Conflict
+from core.task_usage import CallBudgetExceeded, validate_prices, token_counts
 from core.worker_runtime import research_repo_project
 from core.workflow_options import WorkflowOptions
 from scripts.run_agent_eval import (
@@ -51,7 +54,8 @@ class UpgradeTests(unittest.TestCase):
         return plan
 
     def test_add_delete_rename_are_delivered_together_only_after_approval(self):
-        plan = self.coding_plan(WorkflowOptions(operations=OPS, retest_before_delivery=True))
+        self.tm = TaskManager(self.tm.database, model_prices={"win-codex": {"input": 2, "output": 5}})
+        plan = self.coding_plan(WorkflowOptions(operations=OPS, retest_before_delivery=True, max_model_calls=2))
         task, _ = self.tm.submit(self.pid, "key", "Fix", "Fix addition", plan=plan, trusted_direct=True)
         code = _EvalCodingAdapter("win-codex", "codex", lambda *_: {
             "calc.py": b"def add(a,b): return a+b\n", "more.py": b"from calc import add\n"})
@@ -69,6 +73,12 @@ class UpgradeTests(unittest.TestCase):
                 pass
         completed, = [e["payload"] for e in self.tm.events(task["id"], 0, 100) if e["kind"] == "delivery.completed"]
         self.assertEqual(completed["verified_runs"][0]["executed"], 1)
+        usage = TaskManager(self.tm.database).summary(task["id"], include_evidence=False)["usage"]
+        self.assertEqual((usage["calls"], usage["input_tokens"], usage["output_tokens"]), (2, 22, 10))
+        self.assertEqual(usage["limit"], 2)
+        self.assertEqual((usage["priced_calls"], usage["estimated_usd"]), (1, 0.000054))
+        self.assertEqual([(r["role"], r["engine"]) for r in usage["breakdown"]],
+                         [("coding", "win-codex"), ("review", "win-claude-code")])
         target = self.tm.summary(task["id"])["deliveries"][-1]["target"]
         self.assertEqual(_git(self.repo, "rev-parse", target + "^").strip(), self.base)
         self.assertEqual(set(_git(self.repo, "ls-tree", "-r", "--name-only", target).splitlines()),
@@ -111,11 +121,92 @@ class UpgradeTests(unittest.TestCase):
         asyncio.run(research_repo_project(self.tm, attempt, asyncio.Event(), 30, spy, {self.pid: spy.endpoint}, 3))
         summary = self.tm.summary(task["id"])
         self.assertEqual(summary["status"], "SUCCEEDED", self.tm.get_task(task["id"]).get("blocked_reason"))
-        self.assertEqual([len(request["previous_findings"]) for request in spy.sent], [0, 1, 2])
+        self.assertEqual([len(request["previous_findings"]) for request in spy.sent], [0, 1, 1])
+        for request in spy.sent:
+            self.assertIn("Read-only role", request["upstream_context"])
+            self.assertNotIn("Authorized write scope", request["upstream_context"])
+        result = summary["artifacts"][0]["payload"]
+        self.assertEqual(result["finding"].count("Summary"), 1)
+        self.assertEqual([f["finding"] for f in result["findings"]], ["Summary", "Evidence"])
+        self.assertCountEqual(result["findings"][1]["sources"], FILES.keys())
         self.assertCountEqual([p for r in spy.sent for p in r["allowed_paths"]], FILES.keys())
         coverage = summary["artifacts"][0]["payload"]["coverage"]
         self.assertIn(["test_calc.py", "calc.py"], coverage["dependencies"])
         self.assertEqual(coverage["rounds"], 3)
+        usage = summary["usage"]
+        self.assertEqual(usage["calls"], 3)
+        self.assertIsNone(usage["input_tokens"])
+        self.assertIsNone(usage["estimated_usd"])
+
+    def test_parallel_last_call_is_reserved_once_and_usage_cannot_be_replayed(self):
+        plan = self.research_plan()
+        plan["nodes"].append({**plan["nodes"][0], "id": "other"})
+        plan["execution_order"].append("other")
+        plan["workflow"] = {"max_model_calls": 1}
+        task, _ = self.tm.submit(self.pid, "last", "调研", "只读调研", plan=plan)
+        attempts = [self.tm.claim(worker, 30) for worker in ("a", "b")]
+        barrier = Barrier(2)
+
+        def reserve(attempt):
+            manager = TaskManager(self.tm.database)
+            barrier.wait(timeout=10)
+            try:
+                return manager.reserve_research_call(attempt, 5)
+            except CallBudgetExceeded:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reservations = list(pool.map(reserve, attempts))
+        self.assertEqual(reservations.count(None), 1)
+        i = 1 - reservations.index(None)
+        call_id = reservations[i]
+        self.tm.record_call_usage(attempts[1-i], call_id, {"input_tokens": 100})
+        self.tm.record_call_usage(attempts[i], call_id, {"input_tokens": 0, "output_tokens": -1, "extra": "private"})
+        self.tm.record_call_usage(attempts[i], call_id, {"input_tokens": 100})
+        usage = self.tm.summary(task["id"])["usage"]
+        self.assertEqual((usage["calls"], usage["input_tokens"], usage["output_tokens"]), (1, 0, None))
+        self.assertEqual(self.tm.get_task(task["id"])["model_calls"], 1)
+        self.assertNotIn("private", str(self.tm.events(task["id"], 0, 100)))
+        with self.assertRaises(CallBudgetExceeded):
+            TaskManager(self.tm.database).reserve_research_call(attempts[i], 5)
+
+    def test_failed_call_and_fallback_spend_budget_before_cli_review(self):
+        plan = self.coding_plan(WorkflowOptions(max_model_calls=2))
+        task, _ = self.tm.submit(self.pid, "fallback", "Fix", "Fix addition", plan=plan, trusted_direct=True)
+
+        def unavailable(*_args):
+            raise TimeoutError("fixture")
+
+        first = _EvalCodingAdapter("win-codex", "codex", unavailable)
+        second = _EvalCodingAdapter("win-agy", "agy", lambda *_: {"calc.py": b"def add(a,b): return a+b\n"})
+        review = _EvalReviewAdapter("win-claude-code", "claude_code", [{"verdict": "pass", "reason": "ok"}])
+        router = AgentRouter([first, second], review_adapters={"win-claude-code": review},
+                             policy=RoutePolicy(coding_order=("win-codex", "win-agy"), review_order=("win-claude-code",)))
+        with fixture_runner():
+            final = asyncio.run(_drive(self.tm, task["id"], router))
+        self.assertEqual(final["status"], "BLOCKED")
+        self.assertIn("budget exhausted", final["blocked_reason"])
+        self.assertEqual((first.calls, second.calls, review.calls), (1, 1, 0))
+        report = self.tm.summary(task["id"])
+        self.assertEqual(report["usage"]["calls"], 2)
+        self.assertEqual(report["usage"]["input_tokens_calls"], 1)
+        self.assertEqual(report["retry_nodes"], [])
+        self.assertEqual(report["deliveries"], [])
+
+    def test_research_limit_stops_before_spending_on_an_impossible_batch(self):
+        plan = self.research_plan()
+        plan["workflow"] = {"max_model_calls": 1, "research_rounds": 3}
+        task, _ = self.tm.submit(self.pid, "rounds", "调研", "只读调研", plan=plan)
+        spy = ResearchSpy()
+        attempt = self.tm.claim("worker", 30)
+        asyncio.run(research_repo_project(self.tm, attempt, asyncio.Event(), 30, spy, {self.pid: spy.endpoint}, 6))
+        report = self.tm.summary(task["id"])
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("budget unavailable", report["blocked_reason"])
+        self.assertEqual(len(spy.sent), 0)
+        self.assertEqual(report["usage"]["calls"], 0)
+        self.assertEqual(report["retry_nodes"], [])
+        self.assertEqual(report["artifacts"], [])
 
     def test_retry_only_failed_research(self):
         plan = self.research_plan()
@@ -175,7 +266,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(options.impact(self.repo, self.base, ["calc.py"])["references"])
 
     def test_host_rename_avoids_cli_and_can_be_rejected(self):
-        options = WorkflowOptions(operations=[OPS[-1]])
+        options = WorkflowOptions(operations=[OPS[-1]], max_model_calls=1)
         plan = generate_editable_plan(self.pid, "Rename guide", allowed_paths=list(FILES) + options.additions,
                                       target_files=["doc.txt", "guide.txt"], preset="standard")
         plan["workflow"] = options.model_dump()
@@ -188,6 +279,7 @@ class UpgradeTests(unittest.TestCase):
             final = asyncio.run(_drive(self.tm, task["id"], router))
         self.assertEqual(final["status"], "WAITING_APPROVAL", final.get("blocked_reason"))
         self.assertEqual(code.calls, 0)
+        self.assertEqual(self.tm.summary(task["id"])["usage"]["calls"], 1)
         aid = self.tm.summary(task["id"])["final_approval_id"]
         self.tm.decide_approval(task["id"], aid, "reject", "fixture")
         self.assertFalse(self.tm.deliver_next())
@@ -214,6 +306,11 @@ class UpgradeTests(unittest.TestCase):
             self.assertFalse(res.json()["preflight"]["blocking"], res.json()["preflight"]["issues"])
             draft = res.json()["draft"]
             self.assertEqual(client.post("/tasks", json=draft).status_code, 422)
+            self.assertEqual(res.json()["preflight"]["call_plan"]["minimum"], 2)
+            capped = {**draft, "confirm_removals": True, "workflow": {**draft["workflow"], "max_model_calls": 1}}
+            too_small = client.post("/tasks", json=capped)
+            self.assertEqual(too_small.status_code, 422)
+            self.assertIn("至少需要 2 次", too_small.text)
             accepted = client.post("/tasks", json={**draft, "confirm_removals": True})
             self.assertEqual(accepted.status_code, 201, accepted.text)
             self.assertEqual(accepted.json()["plan"]["workflow"]["operations"][2]["destination"], "guide.txt")
@@ -221,6 +318,23 @@ class UpgradeTests(unittest.TestCase):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_research_does_not_resend_the_same_explicit_test_files(self):
+        plan = generate_editable_plan("p", "Fix addition", allowed_paths=list(FILES),
+                                      target_files=["calc.py", "test_calc.py"], preset="research_standard")
+        self.assertEqual(plan["execution_order"], ["research_scope", "coding_impl", "review_verify"])
+        self.assertIn("regression expectations", plan["nodes"][0]["acceptance"])
+        self.assertEqual(plan["nodes"][1]["target_files"], ["calc.py", "test_calc.py"])
+
+    def test_call_settings_and_untrusted_counters(self):
+        for bad in (0, -1, True, 1.2, "5", 101):
+            with self.assertRaises(ValueError):
+                WorkflowOptions(max_model_calls=bad)
+        for bad in (-1, True, float("nan"), float("inf"), "2", None):
+            with self.assertRaisesRegex(ValueError, "PA_MODEL_PRICES_USD"):
+                validate_prices({"test": {"input": 1, "output": bad}})
+        self.assertEqual(token_counts({"output_tokens": True, "input_tokens": 10**100, "cached_input_tokens": 0,
+                                       "price": 1000}), {"cached_input_tokens": 0})
+
     def test_mixed_test_detection_and_explicit_research(self):
         result = analyze_task_request(project_id="p", project_name="test", goal="先分析再修复项目",
                                       structure={"files": ["pytest.ini", "frontend/package.json", "a.py"],

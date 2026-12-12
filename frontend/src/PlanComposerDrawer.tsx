@@ -225,6 +225,8 @@ export default function PlanComposerDrawer({
   const [extraCommands, setExtraCommands] = useState("");
   const [retest, setRetest] = useState(false);
   const [rounds, setRounds] = useState(1);
+  const [callLimit, setCallLimit] = useState("");
+  const generated = useRef<{ key: string; plan: EditorPlan } | null>(null);
   const [confirmedKey, setConfirmedKey] = useState("");
   const [readExtras, setReadExtras] = useState("");
   const [prepared, setPrepared] = useState<{ key: string; submissionKey: string } | null>(null);
@@ -360,6 +362,8 @@ export default function PlanComposerDrawer({
     setExtraCommands("");
     setConfirmedKey("");
     setRounds(1);
+    setCallLimit("");
+    generated.current = null;
     setRetest(false);
     setPrepared(null);
     setDraftNotice("");
@@ -504,6 +508,7 @@ export default function PlanComposerDrawer({
     setOperations(options?.operations ?? []);
     setExtraCommands(options?.additional_tests.map((args) => args.join(" ")).join("\n") ?? "");
     setRounds(options?.research_rounds ?? 1);
+    setCallLimit(options?.max_model_calls?.toString() ?? "");
     setRetest(options?.retest_before_delivery ?? false);
     setTemplate("multi_step");
     setResubmitFromId(task.id);
@@ -596,6 +601,7 @@ export default function PlanComposerDrawer({
     operations: isReadonly ? [] : operations,
     additional_tests: isReadonly ? [] : extraCommands.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/)),
     research_rounds: isReadonly || includeResearch ? rounds : 1,
+    max_model_calls: callLimit ? Number(callLimit) : null,
     retest_before_delivery: !isReadonly && retest,
   };
   const structural = workflow.operations.length > 0;
@@ -634,7 +640,7 @@ export default function PlanComposerDrawer({
     try {
       sessionStorage.setItem(draftKey, JSON.stringify({
         goal, title, preset, selectedScopes, parallelGroups, requireFailingBaseline,
-        quickBaseRef, quickTestCmd, readExtras, operations, extraCommands, rounds, retest, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
+        quickBaseRef, quickTestCmd, readExtras, operations, extraCommands, rounds, callLimit, retest, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
         edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
       }));
       setDraftNotice("草稿已保存到当前标签页");
@@ -664,6 +670,7 @@ export default function PlanComposerDrawer({
       setOperations(draft.operations ?? []);
       setExtraCommands(draft.extraCommands ?? "");
       setRounds(draft.rounds ?? 1);
+      setCallLimit(String(draft.callLimit ?? ""));
       setRetest(draft.retest === true);
       setConfirmedKey("");
       setTemplate(draft.template);
@@ -793,9 +800,12 @@ export default function PlanComposerDrawer({
     }
   };
 
+  const planKey = JSON.stringify({
+    projectId, title, effectiveGoal, preset, apiPreset, template, parallelGroups, taskConstraints, executionConfig,
+    operations: workflow.operations, codingMode, codingEngine, reviewMode, reviewEngine, useModelForPlan, modelConfigured,
+  });
   const formKey = JSON.stringify({
-    projectId, title, effectiveGoal, preset, template, parallelGroups, taskConstraints, executionConfig, workflow,
-    codingMode, codingEngine, reviewMode, reviewEngine, useModelForPlan, saveDefaults,
+    planKey, workflow, callLimit, saveDefaults,
     edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
   });
   const readyToDispatch = prepared?.key === formKey && preflight?.plan && !preflight.blocking;
@@ -819,14 +829,25 @@ export default function PlanComposerDrawer({
       }
       if (!executionConfig.allowed_paths.length) throw new Error("请填写基线可读文件或测试目录。");
       if (!command.length) throw new Error("请输入回归命令。");
-      if (advancedDirty && editablePlan && template === "multi_step") {
-        const report = await client.preflightPlan({
-          ...stripEditorPlan(editablePlan), require_failing_baseline: requireFailingBaseline,
-        }, { goal: effectiveGoal, constraints: taskConstraints, execution_config: executionConfig, workflow });
-        setPreflight(report);
-        if (report.blocking) setShowExpert(true);
-        else setPrepared({ key: formKey, submissionKey: crypto.randomUUID() });
-        return;
+      if (callLimit && !/^(?:[1-9][0-9]?|100)$/.test(callLimit)) {
+        throw new Error("模型调用上限请填写 1 至 100 的整数，或留空。");
+      }
+      // A changed budget or regression option requires fresh checks, but the DAG can stay intact.
+      const reusable = generated.current?.key === planKey && generated.current.plan === editablePlan
+        && preflight?.base_commit && !preflight.conflicts?.length;
+      if (editablePlan && ((advancedDirty && template === "multi_step") || reusable)) {
+        const plan = stripEditorPlan(editablePlan);
+        if (advancedDirty) plan.require_failing_baseline = requireFailingBaseline;
+        const report = await client.preflightPlan(plan, {
+          goal: effectiveGoal, constraints: taskConstraints, execution_config: executionConfig, workflow,
+        });
+        if (advancedDirty || (report.base_commit === preflight?.base_commit
+            && report.defaults_version === preflight?.defaults_version)) {
+          setPreflight(report);
+          if (report.blocking) setShowExpert(true);
+          else setPrepared({ key: formKey, submissionKey: crypto.randomUUID() });
+          return;
+        }
       }
       const res = await client.generatePlan({
         workflow,
@@ -844,7 +865,9 @@ export default function PlanComposerDrawer({
         review_engine: reviewMode === "auto" ? null : reviewEngine,
         review_engine_mode: reviewMode,
       });
-      setEditablePlan(toEditorPlan(res.plan));
+      const plan = toEditorPlan(res.plan);
+      generated.current = { key: planKey, plan };
+      setEditablePlan(plan);
       setAdvancedDirty(false);
       setPreflight(res.preflight ?? null);
       if (res.preflight?.blocking) setShowExpert(true);
@@ -1595,6 +1618,12 @@ export default function PlanComposerDrawer({
                 <label className="check-row"><input type="radio" name="grant-duration" checked={saveDefaults}
                   onChange={() => setSaveDefaults(true)} />派发成功后保存为项目默认</label>
               </div>
+              <div className="row mt-sm">
+                <label htmlFor="model-call-limit">模型调用上限</label>
+                <input id="model-call-limit" style={{ width: 110 }} inputMode="numeric" placeholder="可选 1–100"
+                  value={callLimit} onChange={(e) => setCallLimit(e.target.value.trim())} />
+                <span className="muted text-xs">仅限本次派发，含重试和引擎切换。留空沿用各引擎原有限制。</span>
+              </div>
               {(isReadonly || includeResearch) && (
                 <label className="row mt-sm">调研轮数
                   <select value={rounds} onChange={(e) => setRounds(Number(e.target.value))}>
@@ -1660,6 +1689,15 @@ export default function PlanComposerDrawer({
                   {preflight.issues.map((issue, index) => <div key={index} className="error-banner">{issue.message}</div>)}
                   <strong>{preflight.blocking ? "需要补充配置" : "派发前确认"}</strong>
                   <div>基线 {executionConfig.base_ref} · {preflight.base_commit?.slice(0, 12)}</div>
+                  {preflight.call_plan && <div>
+                    首次执行预计调用 {preflight.call_plan.minimum === preflight.call_plan.planned
+                      ? preflight.call_plan.planned : preflight.call_plan.minimum + "–" + preflight.call_plan.planned} 次
+                    {preflight.call_plan.limit != null && " · 任务上限 " + preflight.call_plan.limit + " 次"}
+                    <div className="muted text-xs">一次宿主请求或一次 CLI 执行计一次。预览、测试和宿主文件操作不计入。</div>
+                    {preflight.warnings.filter((w) => w.code === "model_call_budget").map((w) => (
+                      <div className="warn-inline" key={w.code}>{w.message}</div>
+                    ))}
+                  </div>}
                   <div>可写 {preflight.delivery_preview?.write_scope.join("、") || "无（只读）"}</div>
                   {!!preflight.write_files?.length && <details>
                     <summary>展开可写清单（{preflight.write_files.length} 个文件）</summary>

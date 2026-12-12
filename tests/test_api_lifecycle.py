@@ -79,7 +79,9 @@ class TestModelHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         for event in ({"type": "response.output_text.delta", "delta": answer},
-                      {"type": "response.completed"}):
+                      {"type": "response.completed", "response": {"usage": {
+                          "input_tokens": 11, "output_tokens": 7, "input_tokens_details": {"cached_tokens": 4},
+                      }}}):
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
 
 
@@ -288,6 +290,9 @@ class ApiLifecycleTests(unittest.TestCase):
             self.wait_for(lambda: self.task(path)["status"] == expected)
             summary = self.request(path + "/summary")[1]
             self.assertEqual(summary["model_calls"], 2)
+            usage = summary["usage"]
+            self.assertEqual((usage["calls"], usage["input_tokens"], usage["output_tokens"],
+                              usage["cached_input_tokens"]), (2, 22, 14, 8))
             self.assertEqual(self.request("/tasks", reply["draft"])[1]["id"], task["id"])
             if expected == "WAITING_APPROVAL":
                 self.assertEqual([artifact["node_id"] for artifact in summary["artifacts"]],
@@ -536,6 +541,11 @@ class ApiLifecycleTests(unittest.TestCase):
             "id": v1["id"], "content": "以后用英文回复",
         }, post=True)
         self.assertEqual((status, v2["version"]), (200, 2))
+        self.assertEqual(self.request("/api/memory/write", {
+            "category": "user", "memory_key": "lang", "title": "语言偏好",
+            "content": "过期修改", "expected_version": 1,
+        }, post=True)[0], 409)
+        self.assertEqual(self.request("/api/memory/archive", {"id": v1["id"]}, post=True)[0], 409)
         status, found = self.request("/api/memory/search", {"category": "user", "query": "英文"}, post=True)
         self.assertEqual((status, [m["id"] for m in found]), (200, [v2["id"]]))
         status, _ = self.request("/api/memory/archive", {"id": v2["id"]}, post=True)

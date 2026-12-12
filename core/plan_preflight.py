@@ -168,7 +168,10 @@ def preflight_plan(
         try:
             if options != WorkflowOptions() and base_commit:
                 options.validate_plan(project_path, base_commit, allowed_paths, ordered_plan)
-                ordered_plan["workflow"] = options.model_dump()
+                # Keep pre-upgrade submission keys idempotent when no new limit was specified.
+                ordered_plan["workflow"] = options.model_dump(
+                    exclude={"max_model_calls"} if options.max_model_calls is None else set(),
+                )
             check_task_constraints(goal, ordered_plan, eligible, readonly=readonly,
                                    write_limit=write_limit, require_failure=require_failure)
         except ValueError as error:
@@ -655,11 +658,36 @@ def preflight_plan(
         else None
     )
 
+    # One pass through the DAG, before any retries, fallbacks or review revisions.
+    research = [n for n in nodes if n["role"] == "Research"]
+    coding_calls = sum(not options.host_only(n.get("target_files") or ordered_plan.get("target_files") or [])
+                       for n in write_coding_nodes)
+    fixed = coding_calls + len(review_nodes)
+    research_max = 0
+    for node in research:
+        targets = node.get("target_files") or [
+            p for p in ordered_plan.get("target_files", []) if p not in options.additions
+        ] or allowed_paths
+        try:
+            file_count = len(expand_target_scope(targets or [], allowed_paths or []))
+        except ValueError:
+            issues.append(_issue("invalid_research_scope", "error", "调研范围包含未授权文件。", node_ids=[node["id"]]))
+            file_count = 0
+        research_max += min(options.research_rounds, max(1, file_count))
+    call_plan = {"minimum": fixed + len(research), "planned": fixed + research_max,
+                 "research": research_max, "limit": options.max_model_calls}
+    if options.max_model_calls is not None and options.max_model_calls < call_plan["minimum"]:
+        issues.append(_issue("model_call_budget", "error",
+                             f"完成本计划至少需要 {call_plan['minimum']} 次模型调用，请调整上限或减少节点。"))
+    elif options.max_model_calls is not None and options.max_model_calls < call_plan["planned"]:
+        warnings.append(_issue("model_call_budget", "warning", "完整调研可能用尽调用额度，请减少轮数或提高上限。"))
+
     impact = None
     if options.removals and not issues and base_commit:
         impact = options.impact(project_path, base_commit, allowed_paths)
     return {
         "operation_impact": impact,
+        "call_plan": call_plan,
         "valid": len(issues) == 0,
         "base_commit": base_commit,
         "read_files": allowed_paths or [],

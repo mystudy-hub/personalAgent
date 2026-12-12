@@ -20,6 +20,7 @@ from core.delivery_service import DEFAULT_DELIVERY_LEASE_SECONDS, deliver_next_a
 from core.execution_options import REGRESSION_RUNTIMES, RUNTIMES, infer_cli_family, infer_runtime, normalize_target_id
 from core.project_inspector import expand_target_scope, inspect_project_structure, path_matches_scope
 from core.workflow_options import workflow
+from core.task_usage import CallBudgetExceeded, check_budget, token_counts, usage_summary, validate_prices
 from core.regression_evidence import regression_problem
 from core.task_constraints import check_task_constraints, is_readonly_goal, write_scopes
 
@@ -52,11 +53,12 @@ class _Connection(sqlite3.Connection):
 
 class TaskManager:
     def __init__(self, database: Path, *, clock=time.time, review_limit=2, on_change=None,
-                 project_max_active=16, wal_mode: bool | None = None, retry_limit=3):
+                 project_max_active=16, wal_mode: bool | None = None, retry_limit=3, model_prices=None):
         self.database = database
         self.clock = clock
         self.review_limit = review_limit
         self.retry_limit = retry_limit
+        self.model_prices = validate_prices(model_prices or {})
         self.on_change = on_change
         self.project_max_active = project_max_active
         self.wal_mode = wal_mode
@@ -810,6 +812,10 @@ class TaskManager:
                 or db.execute("SELECT 1 FROM delivery_approvals WHERE task_id=? AND "
                               "(decision IS NULL OR decision IN ('approve','expired'))", (task["id"],)).fetchone()):
             return []
+        try:
+            check_budget(db, task)
+        except CallBudgetExceeded:
+            return []
         return [row["node_id"] for row in db.execute(
             "SELECT node_id FROM task_nodes WHERE task_id=? AND status='BLOCKED' ORDER BY position", (task["id"],)
         )]
@@ -1161,7 +1167,7 @@ class TaskManager:
             acceptance = current.get("acceptance") if current else task["goal"]
             write_scope = (
                 list(current.get("target_files") or [])
-                if current and not current.get("merge_candidates")
+                if current and str(role).lower() == "coding" and not current.get("merge_candidates")
                 else []
             )
             if not write_scope and str(role).lower() == "coding" and not (current and current.get("merge_candidates")):
@@ -1676,6 +1682,7 @@ class TaskManager:
                 "artifacts": artifacts,
                 "deliveries": delivery_history,
                 "recalled_memories": recalled_memories,
+                "usage": usage_summary(db, task),
                 "nodes": enriched_nodes,
                 "latest_revision": self._latest_revision_context(db, task_id),
                 "final_approval_id": delivery_history[-1]["id"] if delivery_history else None,
@@ -1833,8 +1840,10 @@ class TaskManager:
             for row in expired:
                 task = self._load(db, row["task_id"])
                 external = db.execute(
-                    """SELECT 1 FROM events WHERE task_id=? AND kind='coding.call_reserved'
-                       AND json_extract(payload, '$.attempt_id')=?""",
+                    """SELECT kind FROM events WHERE task_id=?
+                       AND (kind='coding.call_reserved' OR (kind='review.call_reserved'
+                            AND json_extract(payload, '$.engine') != 'host_model'))
+                       AND json_extract(payload, '$.attempt_id')=? LIMIT 1""",
                     (row["task_id"], row["id"]),
                 ).fetchone()
                 if row["parallel_nodes"]:
@@ -1843,8 +1852,9 @@ class TaskManager:
                                          cleanup_unconfirmed=bool(external))
                     continue
                 if external:
+                    role = "Review" if external["kind"] == "review.call_reserved" else "Coding"
                     self._close_attempt(db, task, row["id"], "expired", now, status="BLOCKED",
-                                        blocked_reason="Expired Coding lease; WSL cleanup unconfirmed")
+                                        blocked_reason=f"Expired {role} lease. Process cleanup unconfirmed")
                 else:
                     self._close_attempt(db, task, row["id"], "expired", now)
             scope = json.dumps(sorted(project_ids)) if project_ids is not None else None
@@ -1927,16 +1937,54 @@ class TaskManager:
         lease = db.execute("SELECT lease_until FROM attempts WHERE id = ?", (attempt.id,)).fetchone()
         return task if lease["lease_until"] > now else None
 
-    def reserve_main_call(self, attempt: Attempt) -> bool:
+    def _call_details(self, db, task, attempt, role, engine, required_calls=1):
+        check_budget(db, task, required_calls)
+        return {"attempt_id": attempt.id, "node_id": attempt.node_id, "call_id": uuid4().hex,
+                "role": role, "engine": engine, "prices": self.model_prices.get(engine)}
+
+    def record_call_usage(self, attempt: Attempt, call_id: str, raw) -> None:
+        tokens = token_counts(raw)
+        if not tokens:
+            return
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if (task is None or task["status"] != "PLANNING" or task["pending_action"]
-                    or task["model_calls"] >= 2):
-                return False
-            self._transition(db, task, "main.call_reserved", model_calls=task["model_calls"] + 1)
-            return True
+            if task is None:
+                return
+            reservation = db.execute(
+                """SELECT kind FROM events WHERE task_id=? AND json_extract(payload, '$.attempt_id')=?
+                   AND json_extract(payload, '$.call_id')=? ORDER BY sequence DESC LIMIT 1""",
+                (attempt.task_id, attempt.id, call_id),
+            ).fetchone()
+            if reservation and reservation["kind"].endswith(".call_reserved"):
+                self._event(db, task, "usage.recorded", attempt_id=attempt.id, node_id=attempt.node_id,
+                            call_id=call_id, tokens=tokens)
 
-    def reserve_coding_call(self, attempt: Attempt, engine: str, limit: int, *, fallback=False) -> bool:
+    def _reserve_model_call(self, attempt, role, limit, *, cli_engine=None, required_calls=1):
+        with self.connection(write=True) as db:
+            task = self._live_task(db, attempt, self.clock())
+            if not task or task["pending_action"] or task["blocked_reason"]:
+                return None
+            current = attempt.role if task["parallel_nodes"] else self._node_role(task)
+            if current != role or (cli_engine is None and task["model_calls"] + required_calls > limit):
+                return None
+            details = self._call_details(db, task, attempt, role, cli_engine or "host_model", required_calls)
+            if cli_engine is None:
+                self._transition(db, task, f"{role}.call_reserved", detail=details,
+                                 model_calls=task["model_calls"] + 1)
+            else:
+                self._event(db, task, f"{role}.call_reserved", **details)
+            return details["call_id"]
+
+    def reserve_main_call(self, attempt: Attempt):
+        return self._reserve_model_call(attempt, "main", 2)
+
+    def reserve_research_call(self, attempt, limit, *, remaining_rounds=1):
+        return self._reserve_model_call(attempt, "research", limit, required_calls=max(1, remaining_rounds))
+
+    def reserve_review_call(self, attempt, limit, *, cli_engine=None):
+        return self._reserve_model_call(attempt, "review", limit, cli_engine=cli_engine)
+
+    def reserve_coding_call(self, attempt: Attempt, engine: str, limit: int, *, fallback=False, local=False):
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
             if not task or task["pending_action"] or task["blocked_reason"]:
@@ -1957,9 +2005,14 @@ class TaskManager:
             ).fetchone()
             if duplicate or count >= limit:
                 return False
-            self._event(db, task, "coding.call_reserved", attempt_id=attempt.id, engine=engine,
-                        node_id=attempt.node_id)
-            return True
+            if local:
+                # Preserve the regression cleanup fence for deterministic host operations.
+                self._event(db, task, "coding.call_reserved", attempt_id=attempt.id, engine=engine,
+                            node_id=attempt.node_id)
+                return True
+            details = self._call_details(db, task, attempt, "coding", engine)
+            self._event(db, task, "coding.call_reserved", **details)
+            return details["call_id"]
 
     def record_engine_failure(self, attempt: Attempt, *, engine: str, phase: str,
                               error: Exception, elapsed_seconds: float) -> bool:
@@ -1999,24 +2052,6 @@ class TaskManager:
                     raise ValueError("Registered baseline changed after Coding began")
             else:
                 self._event(db, task, "coding.baseline_pinned", base_ref=base_ref, base=base)
-
-    def reserve_research_call(self, attempt, limit):
-        with self.connection(write=True) as db:
-            task = self._live_task(db, attempt, self.clock())
-            if (not task or attempt.role != "research" or task["pending_action"]
-                    or task["model_calls"] >= limit):
-                return False
-            self._transition(db, task, "research.call_reserved", model_calls=task["model_calls"] + 1)
-            return True
-
-    def reserve_review_call(self, attempt, limit):
-        with self.connection(write=True) as db:
-            task = self._live_task(db, attempt, self.clock())
-            if (not task or self._node_role(task) != "review" or task["pending_action"]
-                    or task["model_calls"] >= limit):
-                return False
-            self._transition(db, task, "review.call_reserved", model_calls=task["model_calls"] + 1)
-            return True
 
     def block_attempt(self, attempt, reason, *, cleanup_unconfirmed=False):
         if cleanup_unconfirmed and "cleanup" not in reason.lower():

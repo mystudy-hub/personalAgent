@@ -40,6 +40,27 @@ class TaskManagerTests(unittest.TestCase):
         self.assertIsNone(self.manager.claim("replacement", 5))
         self.assertEqual(self.manager.get_task(task["id"])["status"], "BLOCKED")
 
+    def test_expired_cli_review_lease_cannot_trigger_a_second_reviewer(self):
+        self.manager.migrate()
+        pid = self.manager.register_project("Fixture", self.path)["id"]
+        parameters = PlanParameters(project_id=pid, template="csv_blank_line", source_file="csv_import.py", test="unittest")
+        task, _ = self.manager.submit(pid, "review-expiry", "CSV", "Repair", plan=build_plan(pid, parameters))
+        for role in ("research", "coding"):
+            attempt = self.manager.claim("worker", 5)
+            result = simulate_role(role, self.manager.role_input(attempt))
+            self.manager.advance(attempt, 5, finished=True, result=result)
+        review = self.manager.claim("worker", 5)
+        call_id = self.manager.reserve_review_call(review, 6, cli_engine="reviewer")
+        self.assertTrue(call_id)
+        self.now += 6
+        self.assertIsNone(self.manager.claim("replacement", 5))
+        self.manager.record_call_usage(review, call_id, {"input_tokens": 100})
+        report = self.manager.summary(task["id"])
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("cleanup unconfirmed", report["blocked_reason"])
+        self.assertIsNone(report["usage"]["input_tokens"])
+        self.assertEqual(report["model_calls"], 0)
+
     def test_unconfirmed_cleanup_blocks_pending_cancellation(self):
         task_id = self.new_task()
         attempt = self.manager.claim("worker", 5)

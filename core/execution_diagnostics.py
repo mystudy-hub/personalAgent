@@ -100,6 +100,8 @@ def classify_failure_layer(
         hint = "先确认上一进程已退出并检查执行器状态，再重新派发。"
     elif "no model grant" in msg_l:
         hint = "核对 PA_REVIEW_DIFF_ENDPOINTS 与宿主模型端点，重启服务后重试。"
+    elif "task model call budget unavailable" in msg_l:
+        hint = "剩余调用额度不足以完成调研。请减少调研轮数或调整调用上限后重新预检。"
     elif "budget unavailable" in msg_l or "budget exhausted" in msg_l:
         hint = "调用额度已用完，请核对失败记录与任务范围后重新预检。"
     return {"layer": layer, "label": label, "hint": hint}

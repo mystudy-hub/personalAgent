@@ -25,6 +25,7 @@ export interface Workflow {
   operations: Array<{ kind: "create" | "delete" | "rename"; path: string; destination?: string | null }>;
   additional_tests: string[][];
   research_rounds: number;
+  max_model_calls?: number | null;
   retest_before_delivery?: boolean;
 }
 
@@ -103,6 +104,7 @@ export interface PreflightNodeRoute {
 }
 
 export interface PreflightReport {
+  call_plan?: { minimum: number; planned: number; research: number; limit: number | null };
   test_commands?: string[][];
   file_operations?: string[];
   operation_impact?: { scanned: number; unparsed?: number; references: string[] } | null;
@@ -496,7 +498,26 @@ export interface BatchObserveView {
   next_offset: number | null;
 }
 
+export interface UsageTotals {
+  calls: number;
+  input_tokens: number | null;
+  input_tokens_calls: number;
+  output_tokens: number | null;
+  output_tokens_calls: number;
+  cached_input_tokens: number | null;
+  cached_input_tokens_calls: number;
+  estimated_usd: number | null;
+  priced_calls: number;
+}
+
+export interface TaskUsage extends UsageTotals {
+  limit: number | null;
+  legacy: boolean;
+  breakdown: Array<UsageTotals & { role: string; engine: string }>;
+}
+
 export interface TaskSummary {
+  usage?: TaskUsage;
   retry_nodes?: string[];
   retry_remaining?: number;
   retry_limit?: number;

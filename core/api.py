@@ -23,7 +23,7 @@ from core.change_signal import ChangeSignal
 from core.chat_model_settings import ChatModelSettings
 from core.chat_routes import chat_router
 from core.memory_extractor import extract_memory_drafts
-from core.memory_gateway import MemoryGateway
+from core.memory_gateway import MemoryConflict, MemoryGateway
 from core.memory_guard import evaluate_plan_guards
 from core.model_adapter import ModelError, ResponsesModel
 from core.codex_adapter import DEFAULT_CODEX_VERSION, CleanupUnconfirmed, CodexAdapter
@@ -199,6 +199,7 @@ class MemoryWriteInput(BaseModel):
     source: ShortText = "user"
     credibility: Literal["confirmed_fact", "current_design", "hypothesis", "deprecated"] = "confirmed_fact"
     memory_key: ShortText | None = None
+    expected_version: int | None = Field(default=None, strict=True, ge=0)
     project_id: ShortText | None = None
     tags: list[ShortText] = []
     task_id: ShortText | None = None
@@ -283,6 +284,7 @@ def create_app() -> FastAPI:
     db_path = Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3"))
     signal = ChangeSignal()
     manager = TaskManager(db_path, review_limit=review_limit, on_change=signal.notify,
+                          model_prices=object_setting("PA_MODEL_PRICES_USD"),
                           project_max_active=project_max_active, retry_limit=integer_setting("PA_TASK_RETRY_LIMIT", 3, 0, 20))
     memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
@@ -1146,12 +1148,15 @@ def create_app() -> FastAPI:
             goal=goal, workflow_options=workflow,
             **(constraints or TaskConstraints()).model_dump(),
         )
-        research_nodes = sum(n.role == "Research" for n in custom_plan.nodes)
-        if workflow and workflow.research_rounds > 1 and research_nodes * workflow.research_rounds > model_call_limit:
+        host_calls = report.get("call_plan", {}).get("research", 0) + sum(
+            route["role"] == "Review" and route["planned_engine"] == "host_model" for route in report["node_routes"]
+        )
+        if host_calls > model_call_limit:
             report["blocking"] = True
             report["valid"] = False
             report["issues"].append({"code": "research_budget", "severity": "error",
-                                     "message": "调研轮数超过任务模型调用上限，请减少轮数或节点。", "node_ids": [], "edges": []})
+                                     "message": f"预计调研与宿主审查共需 {host_calls} 次宿主模型调用，超过上限 {model_call_limit}。请减少轮数或节点。",
+                                     "node_ids": [], "edges": []})
         grants = (defaults or {}).get("allowed_paths") or []
         report["defaults_version"] = manager.config_version(defaults)
         report["additional_read_files"] = [
@@ -1574,6 +1579,8 @@ def create_app() -> FastAPI:
     def memory_write(body: MemoryWriteInput):
         try:
             return memory.write(**body.model_dump())
+        except MemoryConflict as error:
+            raise HTTPException(409, str(error)) from error
         except KeyError as error:
             raise HTTPException(404, str(error)) from error
         except ValueError as error:
@@ -1597,6 +1604,8 @@ def create_app() -> FastAPI:
     def memory_archive(body: MemoryArchiveInput):
         try:
             return memory.archive(body.id)
+        except MemoryConflict as error:
+            raise HTTPException(409, str(error)) from error
         except KeyError as error:
             raise HTTPException(404, str(error)) from error
 

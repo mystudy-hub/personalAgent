@@ -39,6 +39,7 @@ class WorkflowOptions(BaseModel):
         default_factory=list, max_length=4)
     research_rounds: int = Field(default=1, ge=1, le=3)
     retest_before_delivery: bool = False
+    max_model_calls: int | None = Field(default=None, strict=True, ge=1, le=100)
 
     @property
     def additions(self):
@@ -47,6 +48,10 @@ class WorkflowOptions(BaseModel):
     @property
     def removals(self):
         return [op.path for op in self.operations if op.kind != "create"]
+
+    def host_only(self, targets):
+        moved = [op.destination for op in self.operations if op.kind == "rename"]
+        return bool(self.operations) and set(targets) == set(self.removals + moved)
 
     def candidate_files(self, files):
         return [p for p in files if p not in self.removals] + self.additions

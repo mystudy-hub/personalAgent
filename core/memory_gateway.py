@@ -17,6 +17,10 @@ TRIGGER_EVENTS = frozenset({"plan", "coding", "review"})
 RECALLABLE_CREDIBILITY = frozenset({"confirmed_fact", "current_design"})
 
 
+class MemoryConflict(ValueError):
+    """A write cannot replace the current version without a fresh review."""
+
+
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -73,7 +77,7 @@ class MemoryGateway:
               task_id: str | None = None, evidence_ref: str | None = None,
               trigger_events: list[str] | None = None,
               path_patterns: list[str] | None = None,
-              guard_spec: dict | None = None) -> dict:
+              guard_spec: dict | None = None, expected_version: int | None = None) -> dict:
         if category not in CATEGORIES:
             raise ValueError(f"Unsupported memory category: {category}")
         if credibility not in CREDIBILITY_LEVELS:
@@ -103,44 +107,50 @@ class MemoryGateway:
                 if project_id is not None and task_row["project_id"] != project_id:
                     raise ValueError("Task does not belong to the supplied project_id")
 
-            # Supersede any active version sharing (category, project_id, memory_key).
-            if project_id is None:
-                prev = db.execute(
-                    """SELECT id, version FROM memories
-                       WHERE category=? AND project_id IS NULL AND memory_key=? AND status='active'
-                       ORDER BY version DESC LIMIT 1""",
-                    (category, key),
-                ).fetchone()
-            else:
-                prev = db.execute(
-                    """SELECT id, version FROM memories
-                       WHERE category=? AND project_id=? AND memory_key=? AND status='active'
-                       ORDER BY version DESC LIMIT 1""",
-                    (category, project_id, key),
-                ).fetchone()
+            prev = db.execute(
+                """SELECT * FROM memories
+                   WHERE category=? AND project_id IS ? AND memory_key=? AND status='active'
+                   ORDER BY version DESC LIMIT 1""", (category, project_id, key),
+            ).fetchone()
+            return self._store(db, self._row(prev) if prev else None, expected_version, {
+                "category": category, "project_id": project_id, "memory_key": key,
+                "title": title.strip(), "content": content.strip(), "source": source.strip(),
+                "credibility": credibility, "tags": clean_tags, "task_id": task_id, "evidence_ref": evidence_ref,
+                "trigger_events": clean_triggers, "path_patterns": clean_paths, "guard_spec": validated_guard,
+            })
 
-            next_version = (prev["version"] + 1) if prev is not None else 1
-            if prev is not None:
-                db.execute(
-                    "UPDATE memories SET status='superseded', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?",
-                    (prev["id"],),
-                )
-            record_id = uuid4().hex
+    @classmethod
+    def _store(cls, db, previous, expected_version, fields, *, by_id=False):
+        # Compare the entire normalized record, including evidence and rule metadata.
+        if previous and all(previous[k] == v for k, v in fields.items()):
+            return previous
+        if expected_version is not None and expected_version != (previous["version"] if previous else 0):
+            raise MemoryConflict("同键记忆已变化，请刷新并核对当前版本后再保存。")
+        if previous and previous["guard_spec"] and not by_id:
+            raise MemoryConflict("同键记忆包含守卫规则。请按当前记忆 ID 更新规则，或使用其他记忆键。")
+        if previous:
             db.execute(
-                """INSERT INTO memories
-                   (id, memory_key, category, project_id, title, content, tags, source,
-                    credibility, version, status, task_id, evidence_ref,
-                    trigger_events, path_patterns, guard_spec)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
-                (record_id, key, category, project_id, title.strip(), content.strip(),
-                 json.dumps(clean_tags, ensure_ascii=False), source.strip(),
-                 credibility, next_version, task_id, evidence_ref,
-                 json.dumps(clean_triggers, ensure_ascii=False),
-                 json.dumps(clean_paths, ensure_ascii=False),
-                 json.dumps(validated_guard, ensure_ascii=False) if validated_guard is not None else None),
+                "UPDATE memories SET status='superseded', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?",
+                (previous["id"],),
             )
-            row = db.execute("SELECT * FROM memories WHERE id = ?", (record_id,)).fetchone()
-            return self._row(row)
+        # Include archived rows and databases created before version numbers were monotonic.
+        version = db.execute(
+            """SELECT coalesce(max(version), 0) + 1 FROM memories
+               WHERE category=:category AND project_id IS :project_id AND memory_key=:memory_key""", fields,
+        ).fetchone()[0]
+        values = dict(fields, id=uuid4().hex, version=version)
+        for name in ("tags", "trigger_events", "path_patterns", "guard_spec"):
+            if values[name] is not None:
+                values[name] = json.dumps(values[name], ensure_ascii=False)
+        db.execute(
+            """INSERT INTO memories
+               (id, memory_key, category, project_id, title, content, tags, source,
+                credibility, version, status, task_id, evidence_ref, trigger_events, path_patterns, guard_spec)
+               VALUES (:id, :memory_key, :category, :project_id, :title, :content, :tags, :source,
+                       :credibility, :version, 'active', :task_id, :evidence_ref, :trigger_events, :path_patterns,
+                       :guard_spec)""", values,
+        )
+        return cls._row(db.execute("SELECT * FROM memories WHERE id=?", (values["id"],)).fetchone())
 
     def update(self, memory_id: str, *, title: str | None = None, content: str | None = None,
                tags: list[str] | None = None, credibility: str | None = None,
@@ -173,36 +183,23 @@ class MemoryGateway:
             )
             if new_guard is not None and (not current["project_id"] or current["category"] == "user"):
                 raise ValueError("Guard rules must belong to a specific non-user project scope")
-            db.execute(
-                "UPDATE memories SET status='superseded', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?",
-                (memory_id,),
-            )
-            new_id = uuid4().hex
-            db.execute(
-                """INSERT INTO memories
-                   (id, memory_key, category, project_id, title, content, tags, source,
-                    credibility, version, status, task_id, evidence_ref,
-                    trigger_events, path_patterns, guard_spec)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
-                (new_id, current["memory_key"], current["category"], current["project_id"],
-                 (title if title is not None else current["title"]).strip(),
-                 (content if content is not None else current["content"]).strip(),
-                 json.dumps(new_tags, ensure_ascii=False),
-                 (source if source is not None else current["source"]).strip(),
-                 new_cred, current["version"] + 1, current["task_id"],
-                 evidence_ref if evidence_ref is not None else current["evidence_ref"],
-                 json.dumps(new_triggers, ensure_ascii=False),
-                 json.dumps(new_paths, ensure_ascii=False),
-                 json.dumps(new_guard, ensure_ascii=False) if new_guard is not None else None),
-            )
-            row = db.execute("SELECT * FROM memories WHERE id = ?", (new_id,)).fetchone()
-            return self._row(row)
+            return self._store(db, current_row, None, {
+                "category": current["category"], "project_id": current["project_id"], "memory_key": current["memory_key"],
+                "title": (title if title is not None else current["title"]).strip(),
+                "content": (content if content is not None else current["content"]).strip(),
+                "source": (source if source is not None else current["source"]).strip(),
+                "credibility": new_cred, "tags": new_tags, "task_id": current["task_id"],
+                "evidence_ref": evidence_ref if evidence_ref is not None else current["evidence_ref"],
+                "trigger_events": new_triggers, "path_patterns": new_paths, "guard_spec": new_guard,
+            }, by_id=True)
 
     def archive(self, memory_id: str) -> dict:
         with self.connection(write=True) as db:
             current = db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             if current is None:
                 raise KeyError("Memory record not found")
+            if current["status"] == "superseded":
+                raise MemoryConflict("该记忆已有新版本，请刷新并核对当前版本后再归档。")
             if current["status"] != "archived":
                 db.execute(
                     "UPDATE memories SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?",

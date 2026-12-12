@@ -675,7 +675,12 @@ def generate_editable_plan(
         )
         return validate_and_order_plan(project_id, draft_plan, allowed_paths=allowed_paths)
 
-    test_files = [p for p in allowed_paths if "test" in p.lower()]
+    test_files = [p for p in allowed_paths if "test" in p.lower()][:5]
+    # A small, explicit set can cover both questions without sending the same tests twice.
+    shared_tests = bool(test_files) and len(selected) <= 4 and set(test_files) <= set(selected)
+    scope_goal = f"Inspect {files_label} and pinpoint exact change points for: {goal[:160]}"
+    if shared_tests:
+        scope_goal = f"Inspect regression expectations and exact change points for {goal[:160]} ({files_label})."
     nodes = [
         PlanNodeInput(
             id="research_scope",
@@ -683,13 +688,13 @@ def generate_editable_plan(
             depends_on=[],
             input=files_label,
             artifact="scope_findings",
-            acceptance=f"Inspect {files_label} and pinpoint exact change points for: {goal[:160]}",
+            acceptance=scope_goal,
             target_files=selected,
         ),
     ]
     coding_deps = ["research_scope"]
-    if test_files:
-        tests_label = ", ".join(test_files[:5])
+    if test_files and not shared_tests:
+        tests_label = ", ".join(test_files)
         nodes.append(PlanNodeInput(
             id="research_tests",
             role="Research",
@@ -697,7 +702,7 @@ def generate_editable_plan(
             input=tests_label,
             artifact="test_findings",
             acceptance=f"Inspect existing tests ({tests_label}) to confirm regression expectations.",
-            target_files=test_files[:5],
+            target_files=test_files,
         ))
         coding_deps.append("research_tests")
 
