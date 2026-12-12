@@ -1,4 +1,4 @@
-"""Construct the fixed CSV workflow's candidate in host-owned Git storage."""
+"""Construct repository and CSV candidates in host-owned Git storage."""
 
 import json
 import os
@@ -40,20 +40,27 @@ def _transfer_pack(source, destination, revisions):
 
 
 def build_candidate(repo: Path, storage: Path, base: str, writable: set[str],
-                    returned: list[SourceFile]) -> str:
-    baseline = {item.path: item for item in read_source_files(repo, base, writable)}
+                    returned: list[SourceFile], *, operations=None) -> str:
+    create = set(operations.additions) if operations else set()
+    remove = set(operations.removals) if operations else set()
+    baseline = {item.path: item for item in read_source_files(repo, base, (writable - create) | remove)}
+    if create - writable or remove & writable:
+        raise ValueError("Invalid file operation manifest")
     if len(returned) != len(writable) or {item.path for item in returned} != writable:
         raise ValueError("candidate paths differ from the authorized output set")
-    if any(item.mode != baseline[item.path].mode for item in returned):
-        raise ValueError("CSV workflow does not authorize file mode changes")
+    if any(item.path not in create and item.mode != baseline[item.path].mode for item in returned):
+        raise ValueError("This workflow does not authorize file mode changes")
     storage.mkdir(parents=True, exist_ok=False)
     object_format = "sha256" if len(base) == 64 else "sha1"
     _git(storage, "init", "--bare", "--template=", f"--object-format={object_format}")
     _transfer_pack(repo, storage, base + "\n")
     _git(storage, "read-tree", base)
+    for path in sorted(remove):
+        entry = b"0 " + b"0" * len(base) + b"\t" + path.encode() + b"\0"
+        _git(storage, "update-index", "-z", "--index-info", data=entry)
     for item in returned:
         oid = _git(storage, "hash-object", "-w", "--stdin", data=item.data).strip()
-        entry = item.mode.encode() + b" " + oid + b"\t" + os.fsencode(item.path) + b"\0"
+        entry = item.mode.encode() + b" " + oid + b"\t" + item.path.encode() + b"\0"
         _git(storage, "update-index", "-z", "--index-info", data=entry)
     tree = _git(storage, "write-tree").strip().decode("ascii")
     if tree == _git(storage, "rev-parse", base + "^{tree}").strip().decode("ascii"):
@@ -61,6 +68,8 @@ def build_candidate(repo: Path, storage: Path, base: str, writable: set[str],
     candidate = _git(storage, "-c", "user.name=PersonalAgent", "-c", "user.email=worker@localhost",
                      "commit-tree", tree, "-p", base, "-m", "Reviewed workflow candidate")
     candidate = candidate.strip().decode("ascii")
+    if operations:
+        operations.validate_diff(storage, base, candidate, writable | remove)
     _git(storage, "update-ref", "refs/heads/candidate", candidate)
     return candidate
 
@@ -68,7 +77,7 @@ def build_candidate(repo: Path, storage: Path, base: str, writable: set[str],
 def build_candidate_changes(repo: Path, storage: Path, base: str, grant, changes) -> str:
     """Experimental create/update/delete import; never delete filtered-out baseline files.
 
-    Legacy build_candidate() remains strict. Git history stays in host storage and
+    The regular workflow requires separate explicit operations. Git history stays in host storage and
     the worker's synthetic tree or commits never become the source ancestry.
     """
     from core.execution_grant import FileChange, validate_input_files

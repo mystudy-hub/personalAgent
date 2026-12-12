@@ -3,6 +3,7 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 import re
+import posixpath
 
 from core.task_constraints import named_files
 
@@ -61,17 +62,52 @@ def select_paths(paths: list[str], goal: str, maximum: int = MAX_FILES) -> list[
     return result
 
 
-def related_paths(files, selected: list[str], authorized: list[str]) -> list[str]:
-    """Follow direct imports inside the approved scope and include adjacent tests."""
-    imports = set()
+def dependency_edges(files, authorized):
+    """Index imports and neighbouring tests without resolving paths on the working tree."""
+    visible = set(authorized)
+    by_name = defaultdict(list)
+    for path in authorized:
+        by_name[PurePosixPath(path).name].append(path)
+    edges = []
     for item in files:
         text = item.data[:MAX_BYTES].decode("utf-8", "ignore")
-        for name in re.findall(r"(?m)^(?:from|import)\s+([\w.]+)", text):
-            imports.add(name.replace(".", "/").lstrip("/") + ".py")
-        for name in re.findall(r"""from\s+['"]\.\/([^'"]+)['"]""", text):
-            imports.update(str(PurePosixPath(item.path).parent / (name + ext)) for ext in (".ts", ".tsx", ".js"))
-    test_names = {"test_" + PurePosixPath(path).name for path in selected}
-    return [p for p in authorized if p in imports or PurePosixPath(p).name in test_names]
+        folder, name = posixpath.split(item.path)
+        refs = set()
+        for module in re.findall(r"(?m)^\s*(?:from|import)\s+([\w.]+)", text):
+            depth = len(module) - len(module.lstrip("."))
+            path = module.lstrip(".").replace(".", "/")
+            if depth:
+                path = posixpath.normpath(posixpath.join(folder, *[".."] * (depth - 1), path))
+            refs.update([path + ".py", path + "/__init__.py", posixpath.join(folder, path + ".py")])
+        for module in re.findall(r"""(?:from\s*|import\s*\(?|require\s*\()\s*['"](\.\.?/[^'"]+)['"]""", text):
+            path = posixpath.normpath(posixpath.join(folder, module))
+            refs.update(path + ext for ext in ("", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx"))
+        refs.update(by_name.get("test_" + name, []))
+        for suffix in (".test.ts", ".test.tsx", ".test.js", ".spec.ts"):
+            refs.update(by_name.get(PurePosixPath(name).stem + suffix, []))
+        edges.extend((item.path, target) for target in sorted((refs & visible) - {item.path}))
+    return edges
+
+
+def related_paths(files, selected: list[str], authorized: list[str]) -> list[str]:
+    return list(dict.fromkeys(dest for _, dest in dependency_edges(files, authorized) if dest not in selected))
+
+
+def module_batches(entries, rounds):
+    if rounds <= 1:
+        return [entries]
+    modules = defaultdict(list)
+    for entry in entries:
+        modules[entry["path"].partition("/")[0]].append(entry)
+    batches = [[] for _ in range(min(rounds, len(entries)))]
+    for group in sorted(modules.values(), key=len, reverse=True):
+        min(batches, key=len).extend(group)
+    for batch in batches:
+        if not batch:
+            largest = max(batches, key=len)
+            batch.extend(largest[len(largest) // 2:])
+            del largest[len(largest) // 2:]
+    return batches
 
 
 def _excerpt(data: bytes, limit: int, terms: set[str]) -> tuple[str, list[int]]:

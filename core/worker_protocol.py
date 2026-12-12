@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.workflow_options import workflow
 from core.task_constraints import forbidden_paths
 
 
@@ -73,11 +74,14 @@ def review_contract(task: dict) -> dict:
     requirements = [{"id": f"goal-{i}", "text": text} for i, text in enumerate(goals, 1)]
     requirements.extend({"id": "node-" + node["id"], "text": node["acceptance"]}
                         for node in plan.get("nodes", []) if node.get("acceptance") and node["role"] != "Research")
+    operations = workflow(plan).describe()
+    if operations:
+        requirements.append({"id": "file-operations", "text": "核对文件操作 " + "、".join(operations)})
     return {
         "goal": task["goal"],
         "requirements": requirements,
         "write_files": snapshot.get("write_files", plan.get("target_files", ["csv_import.py"])),
-        "forbidden": ["禁止越界写入、增删或重命名文件", "禁止修改原工作区和基线分支", "禁止跳过回归测试",
+        "forbidden": ["禁止越界写入和未授权的增删或重命名", "禁止修改原工作区和基线分支", "禁止跳过回归测试",
                       *["禁止修改 " + path for path in denied]],
         "require_failing_baseline": plan.get("require_failing_baseline", True),
     }

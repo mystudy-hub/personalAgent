@@ -7,6 +7,7 @@ import json
 import re
 from pathlib import Path
 from threading import Event
+from tempfile import TemporaryDirectory
 
 from core.claude_adapter import ClaudeCodeAdapter
 from core.codex_adapter import CodexAdapter
@@ -59,6 +60,32 @@ def _parse_repo_test_report(report: dict) -> RepoTestResult:
     if report.get("timed_out") is True:
         status = "timeout"
     return RepoTestResult(exit_code=raw_exit, output=output, status=status)
+
+
+async def edit_with_operations(edit, options, *, repo, store, base, allowed_paths, target_files, goal, test_command):
+    """Prepare an isolated view for existing adapters, then reparent validated bytes to the real base."""
+    seed = await asyncio.to_thread(options.initial_files, repo, base)
+    moved = {op.destination for op in options.operations if op.kind == "rename"}
+    editable = set(target_files) - set(options.removals) - moved
+    if not editable:
+        commit = await asyncio.to_thread(build_candidate, repo, store, base, moved, seed, operations=options)
+        return CsvCandidate(commit, {}, b"", b"")
+    with TemporaryDirectory(prefix="pa-files-") as temp:
+        staged = Path(temp) / "staged.git"
+        output = Path(temp) / "edited.git"
+        revision = await asyncio.to_thread(build_candidate, repo, staged, base, set(options.additions), seed,
+                                           operations=options)
+        response = await edit(
+            repo=staged, store=output, base=revision, allowed_paths=options.candidate_files(allowed_paths),
+            target_files=sorted(editable), test_command=test_command,
+            goal=goal + "\nThe host already applied these operations: " + ", ".join(options.describe())
+            + ". Fill the empty new files and update only editable files. Do not repeat moves or deletions.",
+        )
+        files = await asyncio.to_thread(read_source_files, output, response.commit, editable | moved)
+        if any(f.path in options.additions and f.path not in moved and not f.data.strip() for f in files):
+            raise ValueError("新增文件尚未填写内容。")
+        commit = await asyncio.to_thread(build_candidate, repo, store, base, editable | moved, files, operations=options)
+        return CsvCandidate(commit, response.usage, response.events, response.stderr)
 
 
 async def generate_repo_candidate(
@@ -180,7 +207,31 @@ def _baseline_summary(result: RepoTestResult, command: list[str], required: bool
     return summary
 
 
-def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
+def collect_repo_evidence(*, test_command, additional_tests=(), require_failing_baseline=False, **kwargs):
+    """Every configured check must pass on the candidate. Only the primary command must reproduce a bug."""
+    runs = []
+    for i, command in enumerate([test_command, *additional_tests]):
+        try:
+            runs.append(_collect_single(test_command=command,
+                                        require_failing_baseline=require_failing_baseline and i == 0, **kwargs))
+        except ValueError as error:
+            raise ValueError(f"{' '.join(command)} — {error}") from error
+    result = dict(runs[0])
+    if len(runs) > 1:
+        result["test_summary"] = {**runs[0]["test_summary"], "runs": [
+            {"command": run["command"], **run["test_summary"]} for run in runs
+        ]}
+        for run in runs:
+            if run["candidate_exit"] or run["candidate_status"] != "exited":
+                result.update(candidate_exit=run["candidate_exit"], candidate_status=run["candidate_status"])
+                break
+        for key in ("baseline_log", "candidate_log"):
+            log = b"\n".join(run["command"].encode() + b"\n" + base64.b64decode(run[key]["data"]) for run in runs)
+            result[key] = {"encoding": "base64", "data": base64.b64encode(log).decode("ascii")}
+    return result
+
+
+def _collect_single(*, candidate_paths=None, repo: Path, store: Path, base: str, candidate: str,
                           allowed_paths: list[str], test_command: list[str],
                           distro: str | None = None, user: str | None = None,
                           windows_python: Path | None = None,
@@ -202,7 +253,7 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
             raise InterruptedError("Windows trusted regression cancelled")
         baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
         cand_exit, cand_out = run_windows_trusted_test_revision(
-            store, candidate, allowed_paths, test_command, cancel=cancel,
+            store, candidate, candidate_paths if candidate_paths is not None else allowed_paths, test_command, cancel=cancel,
         )
         candidate_res = RepoTestResult(exit_code=cand_exit, output=cand_out, status="exited")
     elif windows_python is None:
@@ -215,12 +266,11 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
             raise InterruptedError("WSL regression cancelled")
         baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
         candidate_res = run_repo_test_revision(
-            store, candidate, allowed_paths, test_command, distro, user, cancel=cancel,
+            store, candidate, candidate_paths if candidate_paths is not None else allowed_paths, test_command, distro, user, cancel=cancel,
         )
     else:
         if distro or user:
             raise ValueError("Select one regression backend")
-        from tempfile import TemporaryDirectory
         from core.windows_regression import run_windows_test_revision, stage_python_runtime
 
         with TemporaryDirectory(prefix="pa-win-runtime-") as runtime_temp:
@@ -233,7 +283,7 @@ def collect_repo_evidence(*, repo: Path, store: Path, base: str, candidate: str,
                 raise InterruptedError("Windows regression cancelled")
             baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
             cand_exit, cand_out = run_windows_test_revision(
-                store, candidate, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
+                store, candidate, candidate_paths if candidate_paths is not None else allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
             )
             candidate_res = RepoTestResult(exit_code=cand_exit, output=cand_out, status="exited")
 

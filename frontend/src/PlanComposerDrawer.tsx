@@ -14,6 +14,7 @@ import {
   TaskAnalysisResult,
   TaskRecord,
   TaskSummary,
+  Workflow,
 } from "./api";
 import ExecutionTargetSelect, { formatExecutionTarget } from "./ExecutionTargetSelect";
 import OrchestrationGraph, { buildGraphItemsFromPlan } from "./OrchestrationGraph";
@@ -220,6 +221,10 @@ export default function PlanComposerDrawer({
   const [scopeChosen, setScopeChosen] = useState(false);
   const [readonlyChosen, setReadonlyChosen] = useState(false);
   const [saveDefaults, setSaveDefaults] = useState(false);
+  const [operations, setOperations] = useState<Workflow["operations"]>([]);
+  const [extraCommands, setExtraCommands] = useState("");
+  const [rounds, setRounds] = useState(1);
+  const [confirmedKey, setConfirmedKey] = useState("");
   const [readExtras, setReadExtras] = useState("");
   const [prepared, setPrepared] = useState<{ key: string; submissionKey: string } | null>(null);
   const [draftNotice, setDraftNotice] = useState("");
@@ -350,6 +355,10 @@ export default function PlanComposerDrawer({
     setReadonlyChosen(false);
     setSaveDefaults(false);
     setReadExtras("");
+    setOperations([]);
+    setExtraCommands("");
+    setConfirmedKey("");
+    setRounds(1);
     setPrepared(null);
     setDraftNotice("");
   }, [projectId, open]);
@@ -489,6 +498,10 @@ export default function PlanComposerDrawer({
     const plan = summary?.plan as Record<string, unknown> | null | undefined;
     setTitle(task.title);
     setGoal(task.goal);
+    const options = summary?.plan?.workflow;
+    setOperations(options?.operations ?? []);
+    setExtraCommands(options?.additional_tests.map((args) => args.join(" ")).join("\n") ?? "");
+    setRounds(options?.research_rounds ?? 1);
     setTemplate("multi_step");
     setResubmitFromId(task.id);
     const hint = extractFailureHint(task, summary);
@@ -576,16 +589,28 @@ export default function PlanComposerDrawer({
 
   const isRepoTask = template === "multi_step" || template === "repo_change";
   const isReadonly = preset === "research_only";
+  const workflow: Workflow = {
+    operations: isReadonly ? [] : operations,
+    additional_tests: isReadonly ? [] : extraCommands.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/)),
+    research_rounds: isReadonly || includeResearch ? rounds : 1,
+  };
+  const structural = workflow.operations.length > 0;
+  const needsConfirmation = workflow.operations.some((op) => op.kind !== "create");
+  const newPaths = workflow.operations.flatMap((op) => op.kind === "delete" ? [] : [op.destination || op.path]);
+  const sources = workflow.operations.filter((op) => op.kind !== "create").map((op) => op.path);
+  const targets = structural
+    ? Array.from(new Set([...allRequestedScopes.filter((p) => !p.endsWith("/")), ...sources, ...newPaths]))
+    : allRequestedScopes;
   const taskConstraints = {
     readonly: isReadonly,
-    write_limit: isReadonly ? [] : allRequestedScopes,
+    write_limit: isReadonly ? [] : targets,
     require_failure: requireFailingBaseline,
   };
   const useWindows = regressionRuntimes.includes("windows") && !regressionRuntimes.includes("wsl");
   const runtime = useWindows ? "windows" : (projectConfig?.regression_runtime ?? "wsl");
   // The initial "./" selects all previously authorized files. Explicit selection can request more.
-  const requestedReads = projectConfig && !scopeChosen && allRequestedScopes.includes("./")
-    ? [] : allRequestedScopes;
+  const requestedReads = structural ? targets.filter((path) => !newPaths.includes(path))
+    : projectConfig && !scopeChosen && allRequestedScopes.includes("./") ? [] : allRequestedScopes;
   const originalCommand = projectConfig?.test_command;
   const command = originalCommand && originalCommand.join(" ") === quickTestCmd.trim()
     ? originalCommand
@@ -605,7 +630,7 @@ export default function PlanComposerDrawer({
     try {
       sessionStorage.setItem(draftKey, JSON.stringify({
         goal, title, preset, selectedScopes, parallelGroups, requireFailingBaseline,
-        quickBaseRef, quickTestCmd, readExtras, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
+        quickBaseRef, quickTestCmd, readExtras, operations, extraCommands, rounds, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
         edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
       }));
       setDraftNotice("草稿已保存到当前标签页");
@@ -632,6 +657,10 @@ export default function PlanComposerDrawer({
       setQuickBaseRef(draft.quickBaseRef);
       setQuickTestCmd(draft.quickTestCmd);
       setReadExtras(draft.readExtras);
+      setOperations(draft.operations ?? []);
+      setExtraCommands(draft.extraCommands ?? "");
+      setRounds(draft.rounds ?? 1);
+      setConfirmedKey("");
       setTemplate(draft.template);
       setCodingEngine(draft.codingEngine);
       setReviewEngine(draft.reviewEngine);
@@ -760,7 +789,7 @@ export default function PlanComposerDrawer({
   };
 
   const formKey = JSON.stringify({
-    projectId, title, effectiveGoal, preset, template, parallelGroups, taskConstraints, executionConfig,
+    projectId, title, effectiveGoal, preset, template, parallelGroups, taskConstraints, executionConfig, workflow,
     codingMode, codingEngine, reviewMode, reviewEngine, useModelForPlan, saveDefaults,
     edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
   });
@@ -779,22 +808,28 @@ export default function PlanComposerDrawer({
     try {
       setPrepared(null);
       setManualExpanded(true);
+      setConfirmedKey("");
+      if (structural && (preset !== "standard" || template !== "multi_step")) {
+        throw new Error("文件操作请使用标准单路编码计划。");
+      }
+      if (!executionConfig.allowed_paths.length) throw new Error("请填写基线可读文件或测试目录。");
       if (!command.length) throw new Error("请输入回归命令。");
       if (advancedDirty && editablePlan && template === "multi_step") {
         const report = await client.preflightPlan({
           ...stripEditorPlan(editablePlan), require_failing_baseline: requireFailingBaseline,
-        }, { goal: effectiveGoal, constraints: taskConstraints, execution_config: executionConfig });
+        }, { goal: effectiveGoal, constraints: taskConstraints, execution_config: executionConfig, workflow });
         setPreflight(report);
         if (report.blocking) setShowExpert(true);
         else setPrepared({ key: formKey, submissionKey: crypto.randomUUID() });
         return;
       }
       const res = await client.generatePlan({
+        workflow,
         execution_config: executionConfig,
         project_id: projectId,
         title: deriveTitle(title, goal),
         goal: effectiveGoal,
-        target_files: preset !== "parallel" ? effectiveStandardScopes : null,
+        target_files: preset !== "parallel" ? targets : null,
         require_failing_baseline: requireFailingBaseline,
         use_model: (preset === "standard" || preset === "research_standard") && modelConfigured && useModelForPlan,
         preset: template === "repo_change" && !isReadonly ? "research_standard" : apiPreset,
@@ -843,6 +878,8 @@ export default function PlanComposerDrawer({
         const { project_id, target_files, require_failing_baseline, nodes } = preflight.plan;
         body.custom_plan = { project_id, template: "multi_step", target_files, require_failing_baseline, nodes };
         body.execution_config = executionConfig;
+        body.workflow = workflow;
+        body.confirm_removals = needsConfirmation && confirmedKey === formKey;
         body.save_as_default = saveDefaults;
         body.expected_base = preflight.base_commit;
         body.expected_defaults = preflight.defaults_version;
@@ -1553,7 +1590,61 @@ export default function PlanComposerDrawer({
                 <label className="check-row"><input type="radio" name="grant-duration" checked={saveDefaults}
                   onChange={() => setSaveDefaults(true)} />派发成功后保存为项目默认</label>
               </div>
-              <div className="muted text-xs">普通任务支持修改已有文件。新建、删除和重命名暂未开放。</div>
+              {(isReadonly || includeResearch) && (
+                <label className="row mt-sm">调研轮数
+                  <select value={rounds} onChange={(e) => setRounds(Number(e.target.value))}>
+                    {[1, 2, 3].map((n) => <option key={n} value={n}>{n} 轮</option>)}
+                  </select>
+                  <span className="muted text-xs">按模块分组，每轮占用一次模型调用额度。</span>
+                </label>
+              )}
+              {!isReadonly && (
+                <details className="mt-sm" open={structural || !!extraCommands || undefined}>
+                  <summary>文件操作与联合验证 · 仅本次</summary>
+                  <p className="muted text-xs">标准单路支持增删和原样重命名。启用后只写下列路径及明确选中的文件，目录选择不会扩大可写范围。</p>
+                  {structural && (preset !== "standard" || template !== "multi_step") &&
+                    <button className="btn sm" type="button" onClick={() => {
+                      setPreset("standard"); setTemplate("multi_step"); setAdvancedDirty(false);
+                    }}>切换到标准单路并重新生成计划</button>}
+                  {operations.map((op, i) => (
+                    <div key={i} className="row mb-sm">
+                      <select aria-label="操作类型" value={op.kind} onChange={(e) => setOperations(operations.map((v, j) =>
+                        i === j ? { kind: e.target.value as typeof op.kind, path: v.path } : v))}>
+                        <option value="create">新增</option><option value="rename">重命名</option><option value="delete">删除</option>
+                      </select>
+                      <input aria-label="文件相对路径" placeholder="src/example.py" value={op.path}
+                        onChange={(e) => setOperations(operations.map((v, j) => i === j ? { ...v, path: e.target.value } : v))} />
+                      {op.kind === "rename" && <input aria-label="重命名目标" placeholder="新路径" value={op.destination ?? ""}
+                        onChange={(e) => setOperations(operations.map((v, j) => i === j ? { ...v, destination: e.target.value } : v))} />}
+                      <button type="button" className="btn sm" onClick={() => setOperations(operations.filter((_, j) => j !== i))}>移除</button>
+                    </div>
+                  ))}
+                  <button type="button" className="btn sm" disabled={operations.length >= 12}
+                    onClick={() => {
+                      setOperations([...operations, { kind: "create", path: "" }]);
+                      setConfirmedKey("");
+                    }}>添加文件操作</button>
+                  <div className="field mt-sm">
+                    <label htmlFor="extra-tests">额外验证命令（每行一条，最多四条，按空格分隔参数）</label>
+                    <textarea id="extra-tests" rows={2} placeholder="npm --prefix frontend run build"
+                      value={extraCommands} onChange={(e) => setExtraCommands(e.target.value)} />
+                    <span className="muted text-xs">每条命令都会在基线和候选副本执行。只有主命令承担基线失败要求。</span>
+                    {analysis?.config_suggestions.additional_tests?.filter((args) =>
+                      !args.includes("frontend") && args.join(" ") !== command.join(" ") &&
+                      !extraCommands.includes(args.join(" "))).map((args) =>
+                      <button type="button" key={args.join(" ")} className="btn sm" onClick={() => {
+                        setExtraCommands([extraCommands, args.join(" ")].filter(Boolean).join("\n"));
+                        if (repoFiles.some((path) => path.startsWith("tests/")))
+                          setReadExtras(mergeAllowedPaths(parseList(readExtras), ["tests/"]).join(", "));
+                      }}>加入 {args.join(" ")} 及测试目录</button>)}
+                    {repoFiles.includes("frontend/package.json") && !command.includes("frontend") && !extraCommands.includes("frontend") &&
+                      <button type="button" className="btn sm" onClick={() => {
+                        setExtraCommands([extraCommands, "npm --prefix frontend run build"].filter(Boolean).join("\n"));
+                        setReadExtras(mergeAllowedPaths(parseList(readExtras), ["frontend/"]).join(", "));
+                      }}>加入前端构建和只读依赖</button>}
+                  </div>
+                </details>
+              )}
               {preflight && (prepared?.key === formKey || preflight.blocking) && (
                 <div className="mt-sm">
                   {preflight.issues.map((issue, index) => <div key={index} className="error-banner">{issue.message}</div>)}
@@ -1568,6 +1659,17 @@ export default function PlanComposerDrawer({
                     <div className="mono artifact-text">本次可读 {preflight.read_files?.join("、")}</div>
                     {!!preflight.additional_read_files?.length && <div className="mono artifact-text">新增 {preflight.additional_read_files.join("、")}</div>}
                   </details>
+                  {preflight.file_operations?.map((op) => <div className="mono" key={op}>{op}</div>)}
+                  {preflight.operation_impact && <div className="muted text-xs">
+                    已检查 {preflight.operation_impact.scanned} 个可读源码文件。可能引用旧路径的文件
+                    {preflight.operation_impact.references.join("、") || "暂未发现"}。抽样检查可能遗漏动态引用，请人工核对。
+                  </div>}
+                  {needsConfirmation && !preflight.blocking && (
+                    <label className="check-row warn-banner">
+                      <input type="checkbox" checked={confirmedKey === formKey} onChange={(e) => setConfirmedKey(e.target.checked ? formKey : "")} />
+                      已核对原路径，确认从候选分支删除或移动上述文件
+                    </label>
+                  )}
                   {preflight.node_routes.map((route) => (
                     <div key={route.node_id} className="muted">{route.node_id} · {route.planned_engine || route.model_label} · {route.planned_runtime || "待配置"}</div>
                   ))}
@@ -1578,6 +1680,7 @@ export default function PlanComposerDrawer({
                           ? analysis.config_suggestions.command_source : "当前任务"} ·
                         {command.includes("unittest") ? " Python 测试" : command.includes("build") ? " 构建检查" : " 自定义验证"}</div>
                       <div>验证（{preflight.execution_mode}） <code>{preflight.test_command.join(" ")}</code></div>
+                      {preflight.test_commands?.slice(1).map((args, i) => <div key={i}>额外验证 <code>{args.join(" ")}</code></div>)}
                       {preflight.execution_mode === "trusted_direct" && (
                         <div className="warn-banner">本机可信直连会在临时副本中以当前用户权限执行命令，未经沙箱隔离。人工审批控制最终分支交付。</div>
                       )}
@@ -1613,7 +1716,7 @@ export default function PlanComposerDrawer({
               <button
                 type="submit"
                 className={showOrchestrationPanel ? "btn primary" : "btn"}
-                disabled={!canSubmit}
+                disabled={!canSubmit || Boolean(readyToDispatch && needsConfirmation && confirmedKey !== formKey)}
               >
                 {busy ? "正在派发..." : previewBusy ? "预检中..." : isRepoTask && !readyToDispatch ? "预检并确认范围" : "确认派发"}
               </button>

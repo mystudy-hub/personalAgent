@@ -92,6 +92,16 @@ def classify_failure_layer(
         layer = "harness"
 
     label, hint = FAILURE_LAYER_META[layer]
+    if "基线已变更" in msg_l or "授权已" in msg_l or "已撤销" in msg_l:
+        hint = "核对最新提交与可读文件，在修改后重投中重新预检。"
+    elif "没有发现测试" in msg_l or "缺少具体用例" in msg_l or "测试环境" in msg_l:
+        hint = "核对测试命令、发现目录和只读依赖，在同一基线上验证失败用例后重投。"
+    elif "cleanup unconfirmed" in msg_l:
+        hint = "先确认上一进程已退出并检查执行器状态，再重新派发。"
+    elif "no model grant" in msg_l:
+        hint = "核对 PA_REVIEW_DIFF_ENDPOINTS 与宿主模型端点，重启服务后重试。"
+    elif "budget" in msg_l:
+        hint = "调用额度已用完，请核对失败记录与任务范围后重新预检。"
     return {"layer": layer, "label": label, "hint": hint}
 
 

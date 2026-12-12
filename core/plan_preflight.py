@@ -8,6 +8,7 @@ from core.execution_options import infer_cli_family, infer_runtime, normalize_ta
 from core.git_delivery import read_delivery_ref
 from core.orchestrator import CustomPlanInput, PlanValidationError, validate_and_order_plan
 from core.project_inspector import expand_target_scope, inspect_project_structure
+from core.workflow_options import WorkflowOptions
 from core.task_constraints import check_task_constraints, write_scopes
 
 
@@ -46,8 +47,10 @@ def preflight_plan(
     readonly: bool = False,
     write_limit: list[str] | None = None,
     require_failure: bool = False,
+    workflow_options: WorkflowOptions | None = None,
 ) -> dict[str, Any]:
     """Validate DAG topology, engine modes, cross-engine review feasibility, base_ref, and worker coverage."""
+    options = workflow_options or WorkflowOptions()
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     allowed_paths = project_config["allowed_paths"] if project_config is not None else None
@@ -79,11 +82,12 @@ def preflight_plan(
             except Exception:
                 allowed_paths = []
                 issues.append(_issue("invalid_allowed_paths", "error",
-                                     "基线缺少指定文件或目录。当前执行器只支持修改已有文件，不能新建、删除或重命名。"))
+                                     "基线读取清单包含不存在的文件或目录。新路径请在文件操作中单独授权。"))
 
+    eligible = allowed_paths + options.additions if allowed_paths else allowed_paths
     ordered_plan: dict | None = None
     try:
-        ordered_plan = validate_and_order_plan(project_id, raw_plan, allowed_paths=allowed_paths)
+        ordered_plan = validate_and_order_plan(project_id, raw_plan, allowed_paths=eligible)
     except PlanValidationError as error:
         for item in error.issues:
             issues.append(_issue(
@@ -109,7 +113,10 @@ def preflight_plan(
 
     if allowed_paths:
         try:
-            check_task_constraints(goal, ordered_plan, allowed_paths, readonly=readonly,
+            if options != WorkflowOptions() and base_commit:
+                options.validate_plan(project_path, base_commit, allowed_paths, ordered_plan)
+                ordered_plan["workflow"] = options.model_dump()
+            check_task_constraints(goal, ordered_plan, eligible, readonly=readonly,
                                    write_limit=write_limit, require_failure=require_failure)
         except ValueError as error:
             issues.append(_issue("task_constraint_conflict", "error", str(error)))
@@ -549,7 +556,15 @@ def preflight_plan(
             ))
 
     command = list((project_config or {}).get("test_command") or [])
-    if write_coding_nodes and command and allowed_paths:
+    commands = [command, *options.additional_tests] if write_coding_nodes and command else []
+    for index, args in enumerate(commands):
+        if args in commands[:index] or args[0].startswith("-") or any("\0" in part for part in args):
+            issues.append(_issue("invalid_test_command", "error", "验证命令重复或参数无效。"))
+        if index and regression_runtime == "windows" and not windows_trusted_direct and args[0].lower() not in {
+            "python", "python3", "python.exe", "python3.exe",
+        }:
+            issues.append(_issue("incompatible_regression_runtime", "error", "Windows 隔离回归只接受 Python 命令。"))
+    for command in commands if allowed_paths else []:
         if "unittest" in command and "-s" in command:
             start = command.index("-s") + 1
             directory = command[start].strip("/") if start < len(command) else ""
@@ -560,11 +575,13 @@ def preflight_plan(
             warnings.append(_issue("test_discovery", "warning", "未发现已授权的 Python 测试，请检查只读依赖。"))
         if "--prefix" in command and "frontend" in command and "frontend/package.json" not in allowed_paths:
             issues.append(_issue("missing_test_inputs", "error", "前端构建需要授权 frontend/ 及安装项目依赖。"))
-        if "unittest" in command and any(scope.startswith("frontend/") for scope in write_scopes(ordered_plan)):
+        if "unittest" in command and not any("frontend" in c for c in commands) and any(scope.startswith("frontend/") for scope in write_scopes(ordered_plan)):
             warnings.append(_issue("frontend_validation", "warning", "Python 测试不覆盖前端，请核对前端构建或测试命令。"))
+    command = commands[0] if commands else []
     for route in node_routes:
         if route["role"] == "Coding":
             route["test_command"] = command
+            route["test_commands"] = commands
     final_candidate_node = (
         merge_nodes[0]["id"]
         if merge_nodes
@@ -585,11 +602,17 @@ def preflight_plan(
         else None
     )
 
+    impact = None
+    if options.removals and not issues and base_commit:
+        impact = options.impact(project_path, base_commit, allowed_paths)
     return {
+        "operation_impact": impact,
         "valid": len(issues) == 0,
         "base_commit": base_commit,
         "read_files": allowed_paths or [],
-        "write_files": expand_target_scope(write_scopes(ordered_plan), allowed_paths) if allowed_paths else [],
+        "write_files": expand_target_scope(write_scopes(ordered_plan), eligible) if eligible else [],
+        "file_operations": options.describe(),
+        "test_commands": commands,
         "execution_mode": "trusted_direct" if windows_trusted_direct and regression_runtime == "windows" else regression_runtime,
         "test_command": command if write_coding_nodes else [],
         "blocking": len(issues) > 0,

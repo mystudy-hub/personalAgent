@@ -347,10 +347,15 @@ def _default_test_command(files: list[str], regression_runtime: str, targets: li
     py = "python" if regression_runtime == "windows" else "python3"
     if "frontend/package.json" in files and targets and all(p.startswith("frontend/") for p in targets):
         return ["npm", "--prefix", "frontend", "run", "build"]
+    if any(f in files for f in ("pytest.ini", "conftest.py", "tests/conftest.py", ".pytest.ini")):
+        return [py, "-B", "-m", "pytest", "-q"]
     if any(f.startswith("tests/") and f.endswith(".py") for f in files):
         return [py, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
-    if any(f.endswith("package.json") for f in files) and not any(f.endswith(".py") for f in files):
-        return ["npm", "test"]
+    if not any(f.endswith(".py") for f in files):
+        if "package.json" in files:
+            return ["npm", "test"]
+        if "frontend/package.json" in files:
+            return ["npm", "--prefix", "frontend", "run", "build"]
     return [py, "-B", "-m", "unittest", "-v"]
 
 
@@ -468,7 +473,7 @@ def analyze_task_request(
             preset = "parallel"
             parallel_groups = [[sc] for sc in disjoint_scopes[:4]]
             target_files = [sc for grp in parallel_groups for sc in grp]
-        elif is_refactor or (matched_scopes == ["./"] and file_count > 25):
+        elif is_refactor or re.search(r"先(?:分析|调研|研究).*?再", goal) or (matched_scopes == ["./"] and file_count > 25):
             task_kind = "refactor" if is_refactor else ("bugfix" if is_bugfix else "feature")
             preset = "research_standard"
             target_files = matched_scopes
@@ -588,6 +593,24 @@ def analyze_task_request(
     ):
         default_test_cmd = ["python", "-B", "-m", "unittest", "-v"]
 
+    suggested_tests = []
+    if preset != "research_only":
+        frontend = "frontend/package.json" in files and any(
+            p == "./" or p.startswith("frontend/") for p in target_files)
+        backend = any(p == "./" or not p.startswith("frontend/") for p in target_files)
+        if frontend and "frontend" not in default_test_cmd:
+            suggested_tests.append(["npm", "--prefix", "frontend", "run", "build"])
+        if backend and "frontend" in default_test_cmd and any(f.endswith(".py") for f in files):
+            suggested_tests.append(_default_test_command(files, default_reg, ["./"]))
+    test_inputs = []
+    if "frontend" in default_test_cmd:
+        test_inputs.append("frontend/")
+    elif "pytest" in default_test_cmd or "unittest" in default_test_cmd:
+        test_inputs = [p for p in ("tests/", "pytest.ini", ".pytest.ini", "conftest.py", "pyproject.toml")
+                       if p in directories or p in files]
+    elif "npm" in default_test_cmd:
+        test_inputs = [p for p in ("package.json", "package-lock.json") if p in files]
+
     steps = _build_steps_preview(
         preset=preset,
         target_files=target_files,
@@ -659,8 +682,8 @@ def analyze_task_request(
             "base_ref": default_base_ref,
             "test_command": default_test_cmd,
             "command_source": "项目配置" if project_config else "根据仓库文件推断",
-            "test_inputs": [p for p in ("tests/", "frontend/") if p in directories
-                            and (p == "frontend/") == ("frontend" in default_test_cmd)],
+            "test_inputs": test_inputs if preset != "research_only" else [],
+            "additional_tests": suggested_tests,
             "regression_runtime": default_reg,
         },
         "recalled_memories": list(recalled_memories or []),

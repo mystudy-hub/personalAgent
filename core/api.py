@@ -50,6 +50,7 @@ from core.orchestrator import (
     generate_editable_plan,
     is_readonly_goal,
 )
+from core.workflow_options import WorkflowOptions
 from core.plan_preflight import preflight_plan
 from core.task_analyzer import analyze_task_request, build_analysis_model_prompt
 from core.project_inspector import (
@@ -132,12 +133,14 @@ class TaskConstraints(BaseModel):
 
 
 class PreflightInput(CustomPlanInput):
+    workflow: WorkflowOptions = Field(default_factory=WorkflowOptions)
     goal: str = ""
     execution_config: ProjectConfigInput | None = None
     constraints: TaskConstraints = Field(default_factory=TaskConstraints)
 
 
 class PlanGenerateInput(TaskFields):
+    workflow: WorkflowOptions = Field(default_factory=WorkflowOptions)
     execution_config: ProjectConfigInput | None = None
     model_config = ConfigDict(extra="forbid")
 
@@ -174,6 +177,8 @@ class TaskPruneInput(BaseModel):
 
 
 class TaskInput(TaskFields):
+    confirm_removals: bool = False
+    workflow: WorkflowOptions = Field(default_factory=WorkflowOptions)
     execution_config: ProjectConfigInput | None = None
     save_as_default: bool = False
     expected_base: str | None = None
@@ -1117,7 +1122,7 @@ def create_app() -> FastAPI:
         return validated_plan(project_id, parameters, allowed_paths=allowed_paths)
 
     def _run_preflight(request: Request, project_id: str, custom_plan: CustomPlanInput,
-                       cfg=None, goal="", constraints=None) -> dict:
+                       cfg=None, goal="", constraints=None, workflow=None) -> dict:
         project = manager.get_project(project_id)
         defaults = manager.get_project_config(project_id)
         cfg = cfg or defaults
@@ -1138,9 +1143,15 @@ def create_app() -> FastAPI:
             windows_regression_available=(windows_python is not None or windows_trusted_direct),
             wsl_regression_available=(csv_worker is not None),
             windows_trusted_direct=windows_trusted_direct,
-            goal=goal,
+            goal=goal, workflow_options=workflow,
             **(constraints or TaskConstraints()).model_dump(),
         )
+        research_nodes = sum(n.role == "Research" for n in custom_plan.nodes)
+        if workflow and workflow.research_rounds > 1 and research_nodes * workflow.research_rounds > model_call_limit:
+            report["blocking"] = True
+            report["valid"] = False
+            report["issues"].append({"code": "research_budget", "severity": "error",
+                                     "message": "调研轮数超过任务模型调用上限，请减少轮数或节点。", "node_ids": [], "edges": []})
         grants = (defaults or {}).get("allowed_paths") or []
         report["defaults_version"] = manager.config_version(defaults)
         report["additional_read_files"] = [
@@ -1160,7 +1171,7 @@ def create_app() -> FastAPI:
         if not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
         cfg = _config_values(body.project_id, body.execution_config) if body.execution_config else None
-        return _run_preflight(request, body.project_id, body, cfg=cfg, goal=body.goal, constraints=body.constraints)
+        return _run_preflight(request, body.project_id, body, cfg=cfg, goal=body.goal, constraints=body.constraints, workflow=body.workflow)
 
     @app.post("/plans/analyze")
     async def analyze_task_endpoint(body: TaskAnalyzeInput):
@@ -1253,13 +1264,17 @@ def create_app() -> FastAPI:
     async def generate_plan(body: PlanGenerateInput, request: Request):
         if not await asyncio.to_thread(manager.project_exists, body.project_id):
             raise HTTPException(404, "Project not found")
-        if body.execution_config and getattr(request.state, "mcp", False):
+        if (body.execution_config or body.workflow != WorkflowOptions()) and getattr(request.state, "mcp", False):
             raise HTTPException(403, "MCP cannot grant task execution settings")
         cfg = (_config_values(body.project_id, body.execution_config) if body.execution_config
                else await asyncio.to_thread(manager.get_project_config, body.project_id))
         if cfg is None:
             raise HTTPException(422, "Configure project base_ref, test_command, and allowed_paths first")
         allowed_paths = await asyncio.to_thread(_authorized_files, body.project_id, cfg)
+        if body.workflow.operations:
+            allowed_paths = list(dict.fromkeys(allowed_paths + body.workflow.additions))
+            targets = list(dict.fromkeys((body.target_files or []) + body.workflow.removals + body.workflow.additions))
+            body = body.model_copy(update={"target_files": targets, "use_model": False})
         model_answer = None
         readonly_plan = body.preset == "research_only" or is_readonly_goal(body.goal)
         # A preview may propose extra grants. Do not send those paths to a planner.
@@ -1346,7 +1361,7 @@ def create_app() -> FastAPI:
             require_failure=body.require_failing_baseline,
         )
         preflight = await asyncio.to_thread(_run_preflight, request, body.project_id, custom_plan_obj,
-                                            cfg, body.goal, constraints)
+                                            cfg, body.goal, constraints, body.workflow)
         preflight["conflicts"] = plan.get("conflicts", [])
         recalled = await asyncio.to_thread(
             memory.recall_for_event,
@@ -1368,6 +1383,7 @@ def create_app() -> FastAPI:
                 "expected_base": preflight.get("base_commit"),
                 "expected_defaults": preflight.get("defaults_version"),
                 "execution_config": body.execution_config,
+                "workflow": body.workflow.model_dump(),
             },
             "plan": plan,
             "preflight": preflight,
@@ -1396,20 +1412,24 @@ def create_app() -> FastAPI:
             raise HTTPException(422, "Choose at most one of plan_parameters, custom_plan, or model_plan")
         if (body.plan_parameters or body.custom_plan) and not manager.project_exists(body.project_id):
             raise HTTPException(404, "Project not found")
-        if getattr(request.state, "mcp", False) and (body.execution_config or body.save_as_default):
+        if getattr(request.state, "mcp", False) and (body.execution_config or body.save_as_default or body.workflow != WorkflowOptions()):
             raise HTTPException(403, "MCP cannot grant task execution settings")
+        if body.workflow != WorkflowOptions() and not body.custom_plan:
+            raise HTTPException(422, "扩展设置需要编排计划。")
+        if body.workflow.removals and not body.confirm_removals:
+            raise HTTPException(422, "请复核原路径并明确确认删除或重命名。")
         override = _config_values(body.project_id, body.execution_config) if body.execution_config else None
         if body.save_as_default and not override:
             raise HTTPException(422, "保存项目默认配置需要提供任务配置。")
         report = {}
         if body.custom_plan is not None:
             plan, report = _resolve_custom_plan(request, body.project_id, body.custom_plan,
-                                                 cfg=override, goal=body.goal, constraints=body.constraints)
+                                                 cfg=override, goal=body.goal, constraints=body.constraints, workflow=body.workflow)
         elif isinstance(body.plan_parameters, RepoChangeParameters):
             generated = validated_plan(body.project_id, body.plan_parameters)
             plan, report = _resolve_custom_plan(request, body.project_id,
                 CustomPlanInput.model_validate({**generated, "template": "multi_step"}),
-                cfg=override, goal=body.goal, constraints=body.constraints)
+                cfg=override, goal=body.goal, constraints=body.constraints, workflow=body.workflow)
         elif body.plan_parameters is not None:
             plan = _resolve_plan(body.project_id, body.plan_parameters)
         else:
@@ -1685,7 +1705,7 @@ def create_app() -> FastAPI:
             raise HTTPException(409, str(error)) from error
 
     @app.post("/tasks/{task_id}/{action}")
-    def control_task(task_id: str, action: Literal["pause", "resume", "cancel"]):
+    def control_task(task_id: str, action: Literal["pause", "resume", "cancel", "retry"]):
         try:
             return manager.control(task_id, action)
         except KeyError as error:

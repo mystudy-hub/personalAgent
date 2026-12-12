@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import ApprovalPanel from "./ApprovalPanel";
 import ElapsedTime from "./ElapsedTime";
 import ChatModelSettings from "./ChatModelSettings";
-import NodeDetailPanel from "./NodeDetailPanel";
+import NodeDetailPanel, { renderArtifactSummary } from "./NodeDetailPanel";
 import OrchestrationGraph, {
   HUMAN_APPROVAL_NODE_ID,
   buildGraphItemsFromTask,
@@ -242,7 +242,7 @@ export default function App() {
   // Task inspection & Observe/SSE view
   const [selectedTaskId, setSelectedTaskId] = useState("");
   const [selectedNodeId, setSelectedNodeId] = useState("");
-  const [detailView, setDetailView] = useState<DetailViewMode>("graph");
+  const [detailView, setDetailView] = useState<DetailViewMode>("summary");
   const [observeViewBytes, setObserveViewBytes] = useState<number>(observeMaxBytes);
   const [observedTask, setTaskObserve] = useState<{ snapshot: TaskObserveView; maxBytes: number } | null>(null);
   const [summarizedTask, setTaskSummary] = useState<TaskSummary | null>(null);
@@ -250,7 +250,7 @@ export default function App() {
   const [taskApprovalLoading, setTaskApprovalLoading] = useState(false);
   const [taskApprovalReloadNonce, setTaskApprovalReloadNonce] = useState(0);
   const [taskApprovalError, setTaskApprovalError] = useState("");
-  const [taskControlBusy, setTaskControlBusy] = useState<"pause" | "resume" | "cancel" | null>(null);
+  const [taskControlBusy, setTaskControlBusy] = useState<"pause" | "resume" | "cancel" | "retry" | null>(null);
   const [confirmCancelTaskId, setConfirmCancelTaskId] = useState<string | null>(null);
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
   const [taskDeleteBusy, setTaskDeleteBusy] = useState(false);
@@ -918,7 +918,7 @@ export default function App() {
     }
   };
 
-  const handleControlTask = async (taskId: string, action: "pause" | "resume" | "cancel") => {
+  const handleControlTask = async (taskId: string, action: "pause" | "resume" | "cancel" | "retry") => {
     if (!client) return;
     setTaskControlBusy(action);
     setBannerError("");
@@ -1959,6 +1959,13 @@ export default function App() {
                             )}
                           </div>
                           <div className="row">
+                            {selectedTask.status === "BLOCKED" && !!taskSummary?.retry_nodes?.length && (
+                              <button type="button" className="btn sm" disabled={taskControlBusy !== null}
+                                title={taskSummary.retry_nodes.join(", ")}
+                                onClick={() => void handleControlTask(selectedTask.id, "retry")}>
+                                重试阻塞节点（{taskSummary.retry_nodes.length}）
+                              </button>
+                            )}
                             {(selectedTask.status === "BLOCKED"
                               || selectedTask.status === "FAILED"
                               || selectedTask.status === "CANCELLED") && (
@@ -2089,6 +2096,8 @@ export default function App() {
                             <span className="min-w-0 flex-1">
                               <strong>阻塞原因：</strong>
                               {selectedTask.blocked_reason}
+                              {taskSummary?.failure_diagnosis && <div>建议 · {taskSummary.failure_diagnosis.hint}</div>}
+                              {!!taskSummary?.retry_nodes?.length && <div>重试将保留已完成节点和原有额度，仅重跑 {taskSummary.retry_nodes.join("、")}</div>}
                             </span>
                             {isWorkerConfigReason(selectedTask.blocked_reason) && (
                               <button
@@ -2280,7 +2289,24 @@ export default function App() {
                       )}
                       {detailView === "summary" && taskSummary && (
                         <div className="card" style={{ marginBottom: 0, background: "var(--panel-alt)" }}>
-                          <h3 style={{ marginTop: 0 }}>开发报告摘要</h3>
+                          <h3 style={{ marginTop: 0 }}>任务报告</h3>
+                          <p className="artifact-text">{selectedTask.goal}</p>
+                          {taskSummary.execution_snapshot && (
+                            <div className="artifact-summary-box mb-sm">
+                              <strong>基线 {taskSummary.execution_snapshot.base_commit.slice(0, 12)}</strong>
+                              <details><summary>可读 {taskSummary.execution_snapshot.read_files.length} 个文件 · 可写 {taskSummary.execution_snapshot.write_files.length} 个文件</summary>
+                                <div className="artifact-text">可写 {taskSummary.execution_snapshot.write_files.join("、") || "无"}</div>
+                                <div className="artifact-text">可读 {taskSummary.execution_snapshot.read_files.join("、")}</div>
+                              </details>
+                              {summaryHasCoding && <div>主验证 <code>{taskSummary.execution_snapshot.config.test_command.join(" ")}</code></div>}
+                              {taskSummary.plan?.workflow?.additional_tests.map((cmd, i) => <div key={i}>额外验证 <code>{cmd.join(" ")}</code></div>)}
+                            </div>
+                          )}
+                          {taskSummary.artifacts.filter((artifact, i, all) =>
+                            !all.slice(i + 1).some((a) => a.node_id === artifact.node_id) &&
+                            ["findings", "tested_git_candidate", "review"].includes(String(artifact.payload.kind))
+                          ).map((a) => <div className="mb-sm" key={a.attempt_id}>{renderArtifactSummary(a.payload)}</div>)}
+
                           {taskSummary.plan?.nodes && (
                             <div className="muted" style={{ marginBottom: 6 }}>
                               执行计划（{taskSummary.plan.template || "plan"}）：

@@ -21,6 +21,18 @@ export interface ProjectConfig {
 
 export type ExecutionConfig = Omit<ProjectConfig, "project_id" | "updated_at">;
 
+export interface Workflow {
+  operations: Array<{ kind: "create" | "delete" | "rename"; path: string; destination?: string | null }>;
+  additional_tests: string[][];
+  research_rounds: number;
+}
+
+export interface TestRun {
+  command: string;
+  baseline: { exit: number; failed_cases?: string[] };
+  candidate: { exit: number; tests?: number | null; failed_cases?: string[] };
+}
+
 export interface TaskConstraints {
   readonly: boolean;
   write_limit: string[];
@@ -76,6 +88,9 @@ export interface PreflightNodeRoute {
 }
 
 export interface PreflightReport {
+  test_commands?: string[][];
+  file_operations?: string[];
+  operation_impact?: { scanned: number; references: string[] } | null;
   defaults_version?: string;
   base_commit?: string;
   read_files?: string[];
@@ -177,6 +192,7 @@ export interface TaskAnalysisResult {
   config_suggestions: {
     needs_config: boolean;
     test_inputs?: string[];
+    additional_tests?: string[][];
     command_source?: string;
     base_ref: string;
     test_command: string[];
@@ -466,6 +482,8 @@ export interface BatchObserveView {
 }
 
 export interface TaskSummary {
+  retry_nodes?: string[];
+  execution_snapshot?: { base_commit: string; read_files: string[]; write_files: string[]; config: ExecutionConfig };
   id: string;
   status: string;
   checkpoint: number;
@@ -473,6 +491,7 @@ export interface TaskSummary {
   blocked_reason: string | null;
   model_calls: number;
   plan: {
+    workflow?: Workflow;
     template?: string;
     target_files?: string[];
     execution_order?: string[];
@@ -498,7 +517,7 @@ export interface TaskSummary {
       sources?: Array<{ node_id: string; attempt_id: string; executor: string; candidate: string }>;
       review?: { verdict?: string; reason?: string; checks?: Array<{ id: string; status: string; evidence: string }> };
       contract?: { goal: string; requirements: Array<{ id: string; text: string }>; write_files: string[] };
-      test_summary?: { baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
+      test_summary?: { runs?: TestRun[]; baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
     };
   }>;
   recalled_memories?: Array<{
@@ -574,7 +593,7 @@ export interface ApprovalRecord {
     review_executor?: string;
     review?: { verdict?: string; reason?: string; checks?: Array<{ id: string; status: string; evidence: string }> };
     contract?: { goal: string; requirements: Array<{ id: string; text: string }>; write_files: string[] };
-    test_summary?: { baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
+    test_summary?: { runs?: TestRun[]; baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
     usage?: Record<string, number>;
   };
 }
@@ -786,6 +805,7 @@ export class ApiClient {
   }
 
   generatePlan(body: {
+    workflow?: Workflow;
     execution_config?: ExecutionConfig;
     project_id: string;
     title: string;
@@ -813,6 +833,7 @@ export class ApiClient {
   }
 
   preflightPlan(plan: CustomPlan, options?: {
+    workflow?: Workflow;
     goal: string;
     execution_config: ExecutionConfig;
     constraints: TaskConstraints;
@@ -856,7 +877,7 @@ export class ApiClient {
     });
   }
 
-  controlTask(taskId: string, action: "pause" | "resume" | "cancel") {
+  controlTask(taskId: string, action: "pause" | "resume" | "cancel" | "retry") {
     return this.request<TaskRecord>(`/tasks/${taskId}/${action}`, { method: "POST" });
   }
 

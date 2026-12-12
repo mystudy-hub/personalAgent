@@ -19,6 +19,7 @@ from core.execution_diagnostics import classify_failure_layer, redact_diagnostic
 from core.delivery_service import DEFAULT_DELIVERY_LEASE_SECONDS, deliver_next_approval
 from core.execution_options import REGRESSION_RUNTIMES, RUNTIMES, infer_cli_family, infer_runtime, normalize_target_id
 from core.project_inspector import expand_target_scope, inspect_project_structure, path_matches_scope
+from core.workflow_options import workflow
 from core.task_constraints import check_task_constraints, is_readonly_goal, write_scopes
 
 from core.worker_protocol import CodingResult, RESULT_TYPES, defect_signature, evidence_problem, review_contract, review_problem
@@ -547,10 +548,13 @@ class TaskManager:
             if expected_base and structure["commit"] != expected_base:
                 raise Conflict("基线在预检后发生变化，请重新预检。")
             files = expand_target_scope(cfg["allowed_paths"], structure["files"])
-            check_task_constraints(goal, plan, files)
+            options = workflow(plan)
+            options.validate_plan(repo, structure["commit"], files, plan)
+            eligible = files + options.additions
+            check_task_constraints(goal, plan, eligible)
             snapshot = {
                 "base_commit": structure["commit"], "read_files": files,
-                "write_files": expand_target_scope(write_scopes(plan), files),
+                "write_files": expand_target_scope(write_scopes(plan), eligible),
                 "config": cfg, "defaults": defaults, "trusted_direct": trusted_direct,
                 "override": execution_config, "save_as_default": save_as_default,
             }
@@ -789,7 +793,39 @@ class TaskManager:
                 self._delete_task_rows(db, tid)
             return {"deleted_ids": ids, "deleted_count": len(ids)}
 
+    def _retry_nodes(self, db, task):
+        """Only retry failed work. Never reset approval, cleanup, review or model-call limits."""
+        reason = (task.get("blocked_reason") or "").lower()
+        if (task["status"] != "BLOCKED" or not (task.get("plan") or {}).get("execution_snapshot")
+                or task["review_round"] >= self.review_limit or task["pending_action"]
+                or any(token in reason for token in ("cleanup", "budget", "基线已变更", "授权已收窄", "已撤销", "已变更"))
+                or db.execute("SELECT 1 FROM delivery_approvals WHERE task_id=? AND "
+                              "(decision IS NULL OR decision IN ('approve','expired'))", (task["id"],)).fetchone()):
+            return []
+        return [row["node_id"] for row in db.execute(
+            "SELECT node_id FROM task_nodes WHERE task_id=? AND status='BLOCKED' ORDER BY position", (task["id"],)
+        )]
+
+    def retry_blocked(self, task_id):
+        task = self.get_task(task_id)
+        try:
+            self.execution_config(task)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise Conflict(str(error)) from error
+        with self.connection(write=True) as db:
+            current = self._load(db, task_id)
+            failed = self._retry_nodes(db, current)
+            if not failed or current["version"] != task["version"]:
+                raise Conflict("当前任务不能原地重试，请核对执行状态后重新预检。")
+            if task["parallel_nodes"]:
+                db.execute("UPDATE task_nodes SET status='PENDING', attempt_id=NULL, artifact_attempt_id=NULL, "
+                           "input_attempts='{}' WHERE task_id=? AND status='BLOCKED'", (task_id,))
+            return self._transition(db, current, "task.retried", status="READY", blocked_reason=None,
+                                    detail={"rerun_nodes": failed, "previous_reason": current["blocked_reason"]})
+
     def control(self, task_id: str, action: str) -> dict:
+        if action == "retry":
+            return self.retry_blocked(task_id)
         with self.connection(write=True) as db:
             task = self._load(db, task_id)
             status, pending = task["status"], task["pending_action"]
@@ -1629,6 +1665,7 @@ class TaskManager:
                 "current_stage": stage,
                 "waiting_reason": waiting_reason,
                 "failure_diagnosis": failure_diagnosis,
+                "retry_nodes": self._retry_nodes(db, task),
                 "recent_engine_failures": recent_engine_failures,
             }
 
@@ -1709,6 +1746,8 @@ class TaskManager:
         node_status = "PENDING"
         reason = task["blocked_reason"]
         artifact = None
+        if cleanup_unconfirmed and "cleanup" not in (blocked_reason or "").lower():
+            blocked_reason = f"Process cleanup unconfirmed. {blocked_reason or ''}"
         if cleanup_unconfirmed or (outcome == "blocked" and not pending):
             outcome, node_status, reason = "blocked", "BLOCKED", blocked_reason
         elif pending == "cancel":
@@ -1732,6 +1771,8 @@ class TaskManager:
                 artifact, node_status = attempt_id, "SUCCEEDED"
         elif outcome == "completed":
             outcome = "released"
+        if "cleanup" in (task["blocked_reason"] or "").lower():
+            reason = task["blocked_reason"]
         db.execute("UPDATE attempts SET outcome=?, finished_at=? WHERE id=?", (outcome, now, attempt_id))
         db.execute("""UPDATE task_nodes SET status=?, attempt_id=NULL, artifact_attempt_id=?,
                       input_attempts=CASE WHEN ?='SUCCEEDED' THEN input_attempts ELSE '{}' END
@@ -1941,7 +1982,7 @@ class TaskManager:
     def reserve_research_call(self, attempt, limit):
         with self.connection(write=True) as db:
             task = self._live_task(db, attempt, self.clock())
-            if (not task or self._node_role(task) != "research" or task["pending_action"]
+            if (not task or attempt.role != "research" or task["pending_action"]
                     or task["model_calls"] >= limit):
                 return False
             self._transition(db, task, "research.call_reserved", model_calls=task["model_calls"] + 1)
@@ -1957,6 +1998,8 @@ class TaskManager:
             return True
 
     def block_attempt(self, attempt, reason, *, cleanup_unconfirmed=False):
+        if cleanup_unconfirmed and "cleanup" not in reason.lower():
+            reason = f"Process cleanup unconfirmed. {reason}"
         with self.connection(write=True) as db:
             now = self.clock()
             task = self._live_task(db, attempt, now)
@@ -2011,13 +2054,14 @@ class TaskManager:
         snapshot = plan.get("execution_snapshot")
         if snapshot:
             self.execution_config(task)
+            options = workflow(plan)
             allowed = set(snapshot["write_files"])
             node = next((n for n in plan["nodes"] if n["id"] == attempt.node_id), {})
             if node.get("target_files"):
-                allowed.intersection_update(expand_target_scope(node["target_files"], snapshot["read_files"]))
-            if (base_ref != snapshot["config"]["base_ref"] or base != snapshot["base_commit"]
-                    or not set(delivery_paths(store, base, candidate)) <= allowed):
+                allowed.intersection_update(expand_target_scope(node["target_files"], snapshot["read_files"] + options.additions))
+            if base_ref != snapshot["config"]["base_ref"] or base != snapshot["base_commit"]:
                 raise ValueError("候选提交与任务基线或可写范围不符。")
+            options.validate_diff(store, base, candidate, allowed)
 
     def record_partial_candidate(self, attempt, *, store, base_ref, base, candidate, executor, usage):
         self._check_candidate_scope(attempt, store, base_ref, base, candidate)
@@ -2114,7 +2158,16 @@ class TaskManager:
                 baseline_invalid = baseline_supervision_failed or (require_fail and baseline_exit == 0)
                 candidate_invalid = candidate_status != "exited" or candidate_exit != 0
                 summaries = evidence.get("test_summary") or {}
-                if any(run.get("zero_tests") or run.get("setup_error") for run in summaries.values()):
+                suite = summaries.get("runs") or [summaries]
+                extra_tests = workflow(task["plan"]).additional_tests
+                if extra_tests and (
+                    [r.get("command") for r in suite[1:]] != [" ".join(c) for c in extra_tests]
+                    or any(r.get("candidate", {}).get("exit") != 0 or
+                           r.get("candidate", {}).get("status") != "exited" for r in suite)
+                ):
+                    output = output.model_copy(update={"verdict": "revise", "reason": "联合验证未通过或缺少执行记录。"})
+                if any(r.get("zero_tests") or r.get("setup_error") for pair in suite
+                       for r in (pair.get("baseline", {}), pair.get("candidate", {}))):
                     output = output.model_copy(update={"verdict": "revise", "reason": "测试未发现用例或测试环境不完整。"})
                 if baseline_invalid or candidate_invalid:
                     if baseline_supervision_failed:
@@ -2123,6 +2176,13 @@ class TaskManager:
                         reason = "Candidate regression timed out or failed supervision"
                     else:
                         reason = "Regression evidence failed"
+                    for run in suite:
+                        candidate_run = run.get("candidate", {})
+                        if candidate_run.get("exit") or candidate_run.get("status", "exited") != "exited":
+                            command = run.get("command") or evidence.get("command", "")
+                            cases = ", ".join(candidate_run.get("failed_cases", [])[:3])
+                            reason = f"{reason} · {command} · {cases}"[:1000].rstrip(" ·")
+                            break
                     output = output.model_copy(update={"verdict": "revise", "reason": reason})
                 if output.verdict == "pass":
                     guards = MemoryGateway.active_guards_on(db, task["project_id"])

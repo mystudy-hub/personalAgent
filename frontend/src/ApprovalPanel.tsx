@@ -209,6 +209,9 @@ export default function ApprovalPanel({
                     <div className="muted">{check.evidence}</div>
                   </div>
                 ))}
+                {selectedApproval.evidence.test_summary?.runs?.map((run, i) => (
+                  <div className="mono" key={i}>{run.command} · 基线 {run.baseline.exit} → 候选 {run.candidate.exit}</div>
+                ))}
                 {selectedApproval.evidence.test_summary?.baseline?.failed_cases?.map((name) => (
                   <div key={name} className="mono">基线失败用例 {name}</div>
                 ))}
