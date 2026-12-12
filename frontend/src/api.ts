@@ -663,6 +663,34 @@ export interface MemoryRecord {
   updated_at: string;
 }
 
+export type CloudScope = { category: "user" | "project"; project_id: string | null };
+export type CloudTarget = { memory_id: string } | { remote_ref: string };
+export type CloudMode = "off" | "manual" | "auto";
+export type CloudDecision = "push" | "pull" | "link";
+export type CloudDocument = Pick<MemoryRecord, "memory_key" | "title" | "content">;
+
+export interface CloudStatus {
+  mode: CloudMode;
+  revision: string | null;
+  links: Array<{
+    memory_key: string;
+    remote_ref: string;
+    state: "synced" | "local_changed" | "cloud_changed" | "conflict" | "missing" | "retry" | "ineligible";
+    synced_at: number;
+    next_check: number;
+    retries: number;
+  }>;
+}
+
+export interface CloudPreview {
+  state: "archived" | "cloud_only" | "missing" | "local_only" | "equal" | "cloud_changed" | "local_changed" | "conflict";
+  remote_ref: string;
+  local: CloudDocument | null;
+  remote: CloudDocument | null;
+  local_version: number | null;
+  snapshot: string;
+}
+
 export class ApiClient {
   constructor(private token = "") {}
 
@@ -980,6 +1008,38 @@ export class ApiClient {
       method: "POST",
       body: JSON.stringify(body),
     });
+  }
+
+  private cloudRequest<T>(action: string, body: object) {
+    return this.request<T>("/api/memory/cloud/" + action, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  readCloudStartup() {
+    return this.cloudRequest<{ output: string }>("login", {});
+  }
+
+  cloudStatus(scope: CloudScope) {
+    return this.cloudRequest<CloudStatus>("status", scope);
+  }
+
+  setCloudMode(scope: CloudScope, mode: CloudMode, revision: string | null) {
+    return this.cloudRequest<CloudStatus>("settings", { ...scope, mode, revision });
+  }
+
+  cloudCatalog(scope: CloudScope) {
+    return this.cloudRequest<{ refs: string[] }>("catalog", scope);
+  }
+
+  previewCloudMemory(scope: CloudScope, target: CloudTarget) {
+    return this.cloudRequest<CloudPreview>("preview", { ...scope, ...target });
+  }
+
+  applyCloudMemory(scope: CloudScope, target: CloudTarget, snapshot: string, decision: CloudDecision) {
+    return this.cloudRequest<{ version: number; memory_id: string }>("apply", { ...scope, ...target, snapshot, decision });
+  }
+
+  unlinkCloudMemory(scope: CloudScope, remote_ref: string) {
+    return this.cloudRequest<CloudStatus>("unlink", { ...scope, remote_ref });
   }
 
   writeMemory(body: Record<string, unknown>) {

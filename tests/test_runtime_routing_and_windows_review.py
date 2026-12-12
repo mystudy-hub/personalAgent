@@ -561,7 +561,7 @@ print(json.dumps({"type": "result", "is_error": False, "result": verdict, "usage
             tm_post = TaskManager(db)
             tm_post.migrate()
             with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 18)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 19)
                 cfg_cols = {row[1] for row in conn.execute("PRAGMA table_info(project_configs)").fetchall()}
                 exec_cols = {row[1] for row in conn.execute("PRAGMA table_info(attempt_executions)").fetchall()}
                 self.assertTrue({"allow_cross_runtime_fallback", "allowed_runtimes", "regression_runtime"} <= cfg_cols)

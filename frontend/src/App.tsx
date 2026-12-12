@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import ApprovalPanel from "./ApprovalPanel";
 import TaskUsagePanel from "./TaskUsagePanel";
 import ElapsedTime from "./ElapsedTime";
+import CloudMemoryPanel from "./CloudMemoryPanel";
 import ChatModelSettings from "./ChatModelSettings";
 import NodeDetailPanel, { renderArtifactSummary } from "./NodeDetailPanel";
 import OrchestrationGraph, {
@@ -187,7 +188,8 @@ export default function App() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalListItem[]>([]);
-  const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [memoryResults, setMemories] = useState<MemoryRecord[]>([]);
+  const memoryRequest = useRef(0);
 
   // Chat state
   const [chatMode, setChatMode] = useState<"answer" | "task">("answer");
@@ -428,24 +430,30 @@ export default function App() {
     }
   }, [configMissing, capabilities, cfgRegressionRuntime]);
 
+  const memoryScope = useMemo(() => ({
+    category: memScope,
+    project_id: memScope === "user" ? null : selectedProjectId,
+  }), [memScope, selectedProjectId]);
+  const memories = useMemo(() => memoryResults.filter((m) => m.category === memoryScope.category
+    && m.project_id === memoryScope.project_id), [memoryResults, memoryScope]);
+  const memorySearch = useMemo(() => ({ ...memoryScope, query: memQuery,
+    authorized_project_id: memoryScope.project_id }), [memoryScope, memQuery]);
+  const latestSearch = useRef(memorySearch);
+  latestSearch.current = memorySearch;
   const refreshMemories = useCallback(async () => {
-    if (!client) return;
-    try {
-      const list = await client.searchMemory(
-        memScope === "user"
-          ? { category: "user", query: memQuery }
-          : {
-              category: "project",
-              project_id: selectedProjectId || null,
-              authorized_project_id: selectedProjectId || null,
-              query: memQuery,
-            },
-      );
-      setMemories(list);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+    if (!client || latestSearch.current !== memorySearch) return;
+    const request = ++memoryRequest.current;
+    if (memorySearch.category === "project" && !memorySearch.project_id) {
+      setMemories([]);
+      return;
     }
-  }, [client, memScope, memQuery, selectedProjectId]);
+    try {
+      const list = await client.searchMemory(memorySearch);
+      if (request === memoryRequest.current) setMemories(list);
+    } catch (err) {
+      if (request === memoryRequest.current) setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  }, [client, memorySearch]);
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1480,6 +1488,18 @@ export default function App() {
                       搜索
                     </button>
                   </div>
+
+                  {client && (
+                    <CloudMemoryPanel
+                      key={memScope + "/" + memoryScope.project_id}
+                      client={client}
+                      configured={!!capabilities?.cloud_memory_configured}
+                      scope={memoryScope}
+                      projectName={selectedProject?.name}
+                      memories={memories}
+                      onChanged={refreshMemories}
+                    />
+                  )}
 
                   {showAddMemory && (
                     <form onSubmit={handleSaveMemory} className="advanced-panel" style={{ marginBottom: 10 }}>

@@ -22,10 +22,11 @@ from core.api import create_app
 from core.model_adapter import ModelReply
 from core.memory_gateway import MemoryGateway
 from core.task_manager import TaskManager
+from tests.test_cloud_memory import FixtureCloud
 from tests.test_workbench_constraints import CONFIG, ResearchSpy, _init_repo
 
 
-def check_workbench(page, manager, pid, original):
+def check_workbench(page, manager, pid, original, cloud):
     def button(text):
         return page.get_by_role("button", name=text, exact=True)
 
@@ -47,6 +48,29 @@ def check_workbench(page, manager, pid, original):
     expect(page.get_by_text("同键记忆已变化", exact=False)).to_be_visible()
     assert memory.search() == [current]
     page.get_by_label("关闭错误提示").click()
+    button("搜索").click()
+    expect(page.get_by_text("当前为 v2。", exact=False)).to_be_visible()
+    page.locator(".cloud-memory > summary").click()
+    button("启用手动同步").click()
+    expect(button("对比云端")).to_be_visible()
+    assert not cloud.calls
+    button("对比云端").click()
+    button("确认上传到云端").click()
+    expect(page.get_by_text("已核对并关联本地 v2。")).to_be_visible()
+    assert json.loads(next(iter(cloud.nodes.values())))["content"] == "English"
+    cloud.edit(content="云端更新")
+    button("查看云端目录").click()
+    button("预览云端条目").click()
+    expect(page.get_by_text("云端更新", exact=True)).to_be_visible()
+    assert memory.search() == [current]
+    button("确认导入本地").click()
+    expect(page.get_by_text("已核对并关联本地 v3。")).to_be_visible()
+    assert memory.search()[0]["content"] == "云端更新"
+    button("开启自动备份").click()
+    expect(button("切换手动同步")).to_be_visible()
+    button("关闭云端同步").click()
+    expect(button("启用手动同步")).to_be_visible()
+    assert len(cloud.nodes) == 1
     plan_requests = []
     page.on("request", lambda req: plan_requests.append(req.url.split("/")[-1])
             if req.url.endswith(("/plans/generate", "/plans/preflight")) else None)
@@ -140,7 +164,10 @@ def main():
                    PA_MODEL_PRICES_USD=json.dumps({"host_model": {"input": 2, "output": 5}}),
                    PA_SESSION_TOKEN=token, PA_REVIEW_DIFF_ENDPOINTS=json.dumps({pid: spy.endpoint}),
                    PA_WSL_WORKER_DISTRO="fixture", PA_WSL_WORKER_USER="worker", PA_WSL_CLAUDE_ENABLED="1")
-        with patch.dict(os.environ, env, clear=True), patch("core.api.ResponsesModel.from_environment", return_value=spy):
+        cloud = FixtureCloud()
+        with (patch.dict(os.environ, env, clear=True),
+              patch("core.api.ResponsesModel.from_environment", return_value=spy),
+              patch("core.api.AISoulKeeper.from_environment", return_value=cloud)):
             app = create_app()
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
             thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
@@ -161,13 +188,13 @@ def main():
                     page.on("pageerror", lambda e: errors.append(str(e)))
                     page.add_init_script(f"sessionStorage.setItem('pa_token','{token}')")
                     page.goto(f"http://127.0.0.1:{port}/")
-                    check_workbench(page, manager, pid, original)
+                    check_workbench(page, manager, pid, original, cloud)
                     assert not errors, errors
                     browser.close()
             finally:
                 server.should_exit = True
                 thread.join(10)
-    print("PASS memory version conflict, file operation confirmation, recheck, draft, cancellation, read-only dispatch, budget and usage report")
+    print("PASS memory version conflict, cloud preview/push/pull/revoke, file operation confirmation, recheck, draft, cancellation, read-only dispatch, budget and usage report")
 
 
 if __name__ == "__main__":

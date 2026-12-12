@@ -48,6 +48,9 @@ ROLE_SCHEMA = (
     "CREATE INDEX artifacts_by_task ON artifacts(task_id, node_id)",
 )
 
+LATEST_VERSION = 19
+
+
 def migrate_database(db, backfill_task_nodes):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == 0:
@@ -223,5 +226,23 @@ def migrate_database(db, backfill_task_nodes):
                 db.execute(f"ALTER TABLE attempt_executions ADD COLUMN {col} TEXT")
         db.execute("PRAGMA user_version = 18")
         version = 18
-    elif version != 18:
+    if version == 18:
+        db.execute("""CREATE TABLE IF NOT EXISTS cloud_memory_scopes (
+            account TEXT NOT NULL, scope TEXT NOT NULL, project_id TEXT REFERENCES projects(id),
+            category TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('off','manual','auto')),
+            revision TEXT NOT NULL, lease TEXT, lease_until REAL,
+            PRIMARY KEY(account, scope)
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS cloud_memory_links (
+            account TEXT NOT NULL, scope TEXT NOT NULL, memory_key TEXT NOT NULL,
+            remote_ref TEXT NOT NULL, baseline TEXT NOT NULL, synced_at REAL NOT NULL,
+            state TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0, next_check REAL NOT NULL,
+            PRIMARY KEY(account, scope, memory_key), UNIQUE(account, scope, remote_ref),
+            FOREIGN KEY(account, scope) REFERENCES cloud_memory_scopes(account, scope)
+        )""")
+        db.execute("""CREATE INDEX IF NOT EXISTS cloud_memory_due
+                      ON cloud_memory_links(account, next_check)""")
+        db.execute("PRAGMA user_version = 19")
+        version = 19
+    if version != LATEST_VERSION:
         raise RuntimeError(f"Unsupported database schema version: {version}")

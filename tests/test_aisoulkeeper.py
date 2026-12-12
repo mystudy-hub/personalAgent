@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,14 +27,22 @@ class AISoulKeeperRouteTests(unittest.TestCase):
                     self.assertEqual(client.post(route, headers=headers).status_code, 503)
             with patch("core.aisoulkeeper.AISoulKeeper.from_environment", return_value=AISoulKeeper("cloud-fixture")):
                 with TestClient(create_app(), base_url="http://127.0.0.1:8000") as client:
-                    with patch("core.aisoulkeeper.httpx.post") as post:
+                    with patch("core.aisoulkeeper.httpx.stream") as post:
                         self.assertEqual(client.post(route).status_code, 401)
                         post.assert_not_called()
-                        post.return_value = httpx.Response(200, json={"output": "fixture"}, request=endpoint)
+                        post.return_value = nullcontext(httpx.Response(200, json={"output": "fixture"}, request=endpoint))
                         self.assertEqual(client.post(route, headers=headers).json(), {"output": "fixture"})
                         self.assertEqual(post.call_args.kwargs["json"], {"args": ["login"]})
                         self.assertIs(post.call_args.kwargs["follow_redirects"], False)
-                        post.return_value = httpx.Response(401, text="private fixture", request=endpoint)
+                        self.assertEqual(post.call_args.args, ("POST", AISoulKeeper.endpoint))
+                        for invalid in ({"ok": False, "output": "private fixture", "error": "secret"},
+                                        {"exit_code": 2, "output": "private fixture"}, [], {"output": None}):
+                            post.return_value = nullcontext(httpx.Response(200, json=invalid, request=endpoint))
+                            reply = client.post(route, headers=headers)
+                            self.assertEqual(reply.status_code, 502)
+                            self.assertNotIn("private fixture", reply.text)
+                            self.assertNotIn("secret", reply.text)
+                        post.return_value = nullcontext(httpx.Response(401, text="private fixture", request=endpoint))
                         reply = client.post(route, headers=headers)
                         self.assertEqual(reply.status_code, 502)
                         self.assertEqual(reply.json(), {"detail": "AISoulKeeper returned HTTP 401"})

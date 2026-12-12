@@ -152,6 +152,21 @@ class MemoryGateway:
         )
         return cls._row(db.execute("SELECT * FROM memories WHERE id=?", (values["id"],)).fetchone())
 
+    @classmethod
+    def import_reviewed(cls, db, category, project_id, current, document, ref):
+        """Use only reviewed text from the remote. Never copy rules or claim prior task evidence."""
+        retained = current or {}
+        if retained.get("guard_spec") is not None:
+            raise MemoryConflict("不能通过云端同步修改守卫规则。")
+        return cls._store(db, current, None, {
+            "category": category, "project_id": project_id, "memory_key": document["memory_key"],
+            "title": document["title"], "content": document["content"], "source": "aisoulkeeper",
+            "credibility": retained.get("credibility", "confirmed_fact"), "tags": retained.get("tags", []),
+            "task_id": None, "evidence_ref": "aisoulkeeper:" + ref,
+            "trigger_events": retained.get("trigger_events", []), "path_patterns": retained.get("path_patterns", []),
+            "guard_spec": None,
+        })
+
     def update(self, memory_id: str, *, title: str | None = None, content: str | None = None,
                tags: list[str] | None = None, credibility: str | None = None,
                source: str | None = None, evidence_ref: str | None = None,
@@ -201,6 +216,10 @@ class MemoryGateway:
             if current["status"] == "superseded":
                 raise MemoryConflict("该记忆已有新版本，请刷新并核对当前版本后再归档。")
             if current["status"] != "archived":
+                # End the opt-in for this topic. A later local recreation requires fresh approval.
+                db.execute("""DELETE FROM cloud_memory_links WHERE memory_key=? AND (account, scope) IN
+                              (SELECT account,scope FROM cloud_memory_scopes WHERE category=? AND project_id IS ?)""",
+                           (current["memory_key"], current["category"], current["project_id"]))
                 db.execute(
                     "UPDATE memories SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=?",
                     (memory_id,),

@@ -413,7 +413,7 @@ class DeliveryConcurrencyTests(unittest.TestCase):
             tm.migrate()
             with closing(sqlite3.connect(db)) as conn:
                 self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 18)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 19)
 
             proj = tm.register_project("Calc", repo)
             task, _ = tm.submit(proj["id"], "wal-task", "WAL check", "Ensure RO and backup work")
@@ -423,9 +423,9 @@ class DeliveryConcurrencyTests(unittest.TestCase):
             bak = root / "backup.sqlite3"
             restored = root / "restored.sqlite3"
             bak_info = backup_database(db, bak)
-            self.assertEqual(bak_info["schema_version"], 18)
+            self.assertEqual(bak_info["schema_version"], 19)
             res_info = restore_database(bak, restored)
-            self.assertEqual(res_info["schema_version"], 18)
+            self.assertEqual(res_info["schema_version"], 19)
             self.assertEqual(TaskManager(restored).get_task(task["id"])["title"], "WAL check")
 
             # Clean rollback from WAL to DELETE mode.

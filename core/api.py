@@ -17,7 +17,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from core.agent_router import AgentRouter, RoutePolicy
-from core.aisoulkeeper import AISoulKeeper, CloudMemoryError, CloudMemoryTimeout
+from core.aisoulkeeper import AISoulKeeper
+from core.cloud_memory import CloudSync
+from core.cloud_memory_routes import cloud_router
 from core.claude_adapter import DEFAULT_CLAUDE_VERSION, ClaudeCodeAdapter
 from core.change_signal import ChangeSignal
 from core.chat_model_settings import ChatModelSettings
@@ -290,6 +292,7 @@ def create_app() -> FastAPI:
     model = ResponsesModel.from_environment()
     chat_settings = ChatModelSettings(db_path)
     cloud_memory = AISoulKeeper.from_environment()
+    cloud_sync = CloudSync(memory, cloud_memory) if cloud_memory else None
     review_grants = object_setting("PA_REVIEW_DIFF_ENDPOINTS")
     memory_grants = object_setting("PA_MEMORY_EXPORT_GRANTS")
     if not all(
@@ -706,11 +709,15 @@ def create_app() -> FastAPI:
                                   windows_python=windows_python,
                                   windows_trusted_direct=windows_trusted_direct)
                 _app.state.worker_pool = pool
+                cloud_stop = asyncio.Event()
+                if cloud_sync:
+                    group.create_task(cloud_sync.run(cloud_stop))
                 for _ in range(workers):
                     pool.register()
                 try:
                     yield
                 finally:
+                    cloud_stop.set()
                     pool.close()
         finally:
             await github.close()
@@ -720,6 +727,7 @@ def create_app() -> FastAPI:
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     app.include_router(chat_router(manager, memory, model, chat_settings))
+    app.include_router(cloud_router(cloud_sync))
 
     frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
@@ -1563,17 +1571,6 @@ def create_app() -> FastAPI:
                             for key in ("coding_executor", "review_executor")}}
             for item in approvals
         ]
-
-    @app.post("/api/memory/cloud/login")
-    def cloud_memory_login():
-        if cloud_memory is None:
-            raise HTTPException(503, "AISoulKeeper is not configured")
-        try:
-            return {"output": cloud_memory.login()}
-        except CloudMemoryTimeout as error:
-            raise HTTPException(504, str(error)) from error
-        except CloudMemoryError as error:
-            raise HTTPException(502, str(error)) from error
 
     @app.post("/api/memory/write", status_code=201)
     def memory_write(body: MemoryWriteInput):

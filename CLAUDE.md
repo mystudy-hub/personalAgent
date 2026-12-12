@@ -80,11 +80,12 @@ One process (`python -m core.api`) hosts the HTTP API and the worker loops, with
 |---|---|
 | `api.py` | `create_app()` factory: environment config, auth middleware, preflight/task/approval/GitHub metadata endpoints, lifespan worker startup |
 | `task_manager.py` / `delivery_service.py` | Task and DAG scheduling, fenced leases, bound artifact handoff, execution metadata, approval transactions, and out-of-lock leased Git delivery recovery |
-| `db_migrations.py` | SQLite migration ladder through v18 |
+| `db_migrations.py` | SQLite migration ladder through v19 |
 | `service_config.py` / `chat_routes.py` / `chat_model_settings.py` | Startup env validation, authenticated Chat/model routes, and DPAPI-protected workbench Chat model settings |
 | `mcp_server.py` / `task_observer.py` | Scoped stdio bridge and bounded task observation |
 | `agent_router.py` / `execution_options.py` / `worker_pool.py` | Runtime + CLI-family options, `auto`/`prefer`/`lock` routing, explicit cross-runtime fallback, and local worker registration |
-| `memory_gateway.py` / `memory_extractor.py` / `memory_guard.py` / `aisoulkeeper.py` | Project-scoped memory recall/persistence, post-delivery memory draft extraction, declarative host-enforced evidence guards, and opt-in AISoulKeeper cloud memory client |
+| `memory_gateway.py` / `memory_extractor.py` / `memory_guard.py` | Project-scoped memory recall/persistence, post-delivery memory draft extraction and declarative host-enforced evidence guards |
+| `aisoulkeeper.py` / `cloud_memory.py` / `cloud_memory_routes.py` | Host-only AISoulKeeper client, scoped manual sync and optional backup of linked memories. Remote changes require review before import. |
 | `worker_runtime.py` / `change_signal.py` | asyncio worker loops (claim, independent monotonic-clock lease renewal, Main planning, real CSV/repo Research/Coding/Review, bound handoff injection, delivery dispatch) and commit wakeup signals |
 | `orchestrator.py` / `plan_preflight.py` / `task_analyzer.py` | Builds preset/template plans, validates editable DAGs (single final Review & required merge node for multi-Coding), runs unified pre-submission route preflight, and performs pre-dispatch intelligent task analysis (`POST /plans/analyze`) |
 | `worker_protocol.py` | Typed role results, the evidence check, and the M2 simulated roles |
