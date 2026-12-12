@@ -25,12 +25,27 @@ export interface Workflow {
   operations: Array<{ kind: "create" | "delete" | "rename"; path: string; destination?: string | null }>;
   additional_tests: string[][];
   research_rounds: number;
+  retest_before_delivery?: boolean;
+}
+
+export interface TestResult {
+  exit: number;
+  tests?: number | null;
+  skipped?: number;
+  executed?: number | null;
+  failed_cases?: string[];
 }
 
 export interface TestRun {
   command: string;
-  baseline: { exit: number; failed_cases?: string[] };
-  candidate: { exit: number; tests?: number | null; failed_cases?: string[] };
+  baseline: TestResult;
+  candidate: TestResult;
+}
+
+export interface TestSummary {
+  runs?: TestRun[];
+  baseline?: TestResult;
+  candidate?: TestResult;
 }
 
 export interface TaskConstraints {
@@ -90,7 +105,7 @@ export interface PreflightNodeRoute {
 export interface PreflightReport {
   test_commands?: string[][];
   file_operations?: string[];
-  operation_impact?: { scanned: number; references: string[] } | null;
+  operation_impact?: { scanned: number; unparsed?: number; references: string[] } | null;
   defaults_version?: string;
   base_commit?: string;
   read_files?: string[];
@@ -483,6 +498,9 @@ export interface BatchObserveView {
 
 export interface TaskSummary {
   retry_nodes?: string[];
+  retry_remaining?: number;
+  retry_limit?: number;
+  verified_runs?: Array<TestResult & { command: string }>;
   execution_snapshot?: { base_commit: string; read_files: string[]; write_files: string[]; config: ExecutionConfig };
   id: string;
   status: string;
@@ -517,7 +535,8 @@ export interface TaskSummary {
       sources?: Array<{ node_id: string; attempt_id: string; executor: string; candidate: string }>;
       review?: { verdict?: string; reason?: string; checks?: Array<{ id: string; status: string; evidence: string }> };
       contract?: { goal: string; requirements: Array<{ id: string; text: string }>; write_files: string[] };
-      test_summary?: { runs?: TestRun[]; baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
+      test_summary?: TestSummary;
+      retest_before_delivery?: boolean;
     };
   }>;
   recalled_memories?: Array<{
@@ -593,7 +612,8 @@ export interface ApprovalRecord {
     review_executor?: string;
     review?: { verdict?: string; reason?: string; checks?: Array<{ id: string; status: string; evidence: string }> };
     contract?: { goal: string; requirements: Array<{ id: string; text: string }>; write_files: string[] };
-    test_summary?: { runs?: TestRun[]; baseline?: { failed_cases?: string[] }; candidate?: { tests?: number | null } };
+    test_summary?: TestSummary;
+    retest_before_delivery?: boolean;
     usage?: Record<string, number>;
   };
 }

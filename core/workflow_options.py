@@ -9,7 +9,7 @@ from core.execution_grant import safe_project_path
 from core.git_snapshot import SourceFile, read_source_files
 from core.project_inspector import _git
 from core.task_constraints import write_scopes
-from core.research_scope import dependency_edges
+from core.source_index import scan_sources
 
 
 class FileOperation(BaseModel):
@@ -38,6 +38,7 @@ class WorkflowOptions(BaseModel):
     additional_tests: list[Annotated[list[Argument], Field(min_length=1, max_length=20)]] = Field(
         default_factory=list, max_length=4)
     research_rounds: int = Field(default=1, ge=1, le=3)
+    retest_before_delivery: bool = False
 
     @property
     def additions(self):
@@ -52,7 +53,7 @@ class WorkflowOptions(BaseModel):
 
     def validate_plan(self, repo: Path, base: str, files: list[str], plan: dict):
         coding = [n for n in plan["nodes"] if n["role"] == "Coding"]
-        if self.additional_tests and not coding:
+        if (self.additional_tests or self.retest_before_delivery) and not coding:
             raise ValueError("只读调研不能执行测试命令。")
         if not self.operations:
             return
@@ -81,22 +82,12 @@ class WorkflowOptions(BaseModel):
     def impact(self, repo, base, files):
         """Bound the advisory import scan to the operator's proposed readable snapshot."""
         allowed = set(files) - set(self.removals)
-        subset = set()
-        for entry in _git(repo, "ls-tree", "-rlz", base).split(b"\0"):
-            if not entry:
-                continue
-            info, raw = entry.split(b"\t", 1)
-            path = raw.decode("utf-8", "surrogateescape")
-            if path not in allowed or not path.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
-                continue
-            mode, _, _, size = info.split()
-            if mode in (b"100644", b"100755") and int(size) <= 131072:
-                subset.add(path)
-            if len(subset) == 40:
-                break
-        data = read_source_files(repo, base, subset) if subset else []
-        refs = {src for src, dest in dependency_edges(data, files) if dest in self.removals}
-        return {"scanned": len(subset), "references": sorted(refs)}
+        folders = {path.rpartition("/")[0] for path in self.removals}
+        ranked = sorted(allowed, key=lambda p: (p.rpartition("/")[0] not in folders, p))
+        index, _ = scan_sources(repo, base, ranked, files)
+        refs = [src for src, deps in index.imports.items() if deps.intersection(self.removals)]
+        return {"scanned": len(index.symbols), "references": sorted(refs),
+                "unparsed": len(index.unparsed)}
 
     def describe(self):
         labels = {"create": "新增", "delete": "删除", "rename": "重命名"}

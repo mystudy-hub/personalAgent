@@ -2097,7 +2097,8 @@ export default function App() {
                               <strong>阻塞原因：</strong>
                               {selectedTask.blocked_reason}
                               {taskSummary?.failure_diagnosis && <div>建议 · {taskSummary.failure_diagnosis.hint}</div>}
-                              {!!taskSummary?.retry_nodes?.length && <div>重试将保留已完成节点和原有额度，仅重跑 {taskSummary.retry_nodes.join("、")}</div>}
+                              {!!taskSummary?.retry_nodes?.length && <div>还可重试 {taskSummary.retry_remaining} 次。仅重跑 {taskSummary.retry_nodes.join("、")}，保留已完成节点，已用额度不重置。</div>}
+                              {taskSummary?.retry_remaining === 0 && <div>本任务已无重试次数。请核对原因后重新预检。</div>}
                             </span>
                             {isWorkerConfigReason(selectedTask.blocked_reason) && (
                               <button
@@ -2299,6 +2300,12 @@ export default function App() {
                                 <div className="artifact-text">可读 {taskSummary.execution_snapshot.read_files.join("、")}</div>
                               </details>
                               {summaryHasCoding && <div>主验证 <code>{taskSummary.execution_snapshot.config.test_command.join(" ")}</code></div>}
+                              {taskSummary.plan?.workflow?.retest_before_delivery &&
+                                <div>交付前复测 · {taskSummary.verified_runs?.length ? "通过" : selectedTask.status === "SUCCEEDED" ? "已交付，未记录明细" : "已启用"}</div>}
+                              {taskSummary.verified_runs?.map((run, i) => <div key={i}>
+                                <code>{run.command}</code> · 退出码 {run.exit}
+                                {run.executed != null && <span> · 实际执行 {run.executed} 项</span>}
+                              </div>)}
                               {taskSummary.plan?.workflow?.additional_tests.map((cmd, i) => <div key={i}>额外验证 <code>{cmd.join(" ")}</code></div>)}
                             </div>
                           )}

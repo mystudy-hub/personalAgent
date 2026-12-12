@@ -283,7 +283,7 @@ def create_app() -> FastAPI:
     db_path = Path(os.environ.get("PA_DB_PATH", "data/database/pa.sqlite3"))
     signal = ChangeSignal()
     manager = TaskManager(db_path, review_limit=review_limit, on_change=signal.notify,
-                          project_max_active=project_max_active)
+                          project_max_active=project_max_active, retry_limit=integer_setting("PA_TASK_RETRY_LIMIT", 3, 0, 20))
     memory = MemoryGateway(db_path)
     model = ResponsesModel.from_environment()
     chat_settings = ChatModelSettings(db_path)

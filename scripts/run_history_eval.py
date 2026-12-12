@@ -1,4 +1,4 @@
-"""Replay pinned personalAgent revisions offline and compare optional paired human measurements."""
+"""Compare the latest committed code with pinned reference checks and optional human measurements."""
 import argparse
 import io
 import json
@@ -43,22 +43,24 @@ def git(*args):
 def probe(revision):
     """Executed in a clean interpreter with only the pinned core package on the local import path."""
     sys.path.insert(0, str(Path.cwd()))
-    if revision == CATALOG:
+    checks = {}
+    if revision in (CATALOG, "current"):
         import core.windows_cli_catalog as catalog
         with patch.object(catalog, "os") as runtime:
             runtime.name = "nt"
             with catalog._CATALOG_LOCKS["codex"]:
                 busy = catalog.windows_cli_catalog("codex")
             unknown = catalog.windows_cli_catalog("unknown")
-        return {"N1": [busy == {"status": "busy", "models": []} and
-                       unknown == {"status": "failed", "models": []}, [busy, unknown]]}
+        checks["N1"] = [busy == {"status": "busy", "models": []} and
+                        unknown == {"status": "failed", "models": []}, [busy, unknown]]
+        if revision == CATALOG:
+            return checks
 
     from core.task_analyzer import analyze_task_request
     from core.orchestrator import generate_editable_plan
     from core.project_inspector import inspect_project_structure, expand_target_scope
     from core.repo_execution import collect_repo_evidence
     structure = inspect_project_structure(ROOT, ref=BEFORE, limit=None)
-    checks = {}
     for key in ("B1", "B2", "B3", "X1"):
         goal = GOALS[key]
         kw = {"model_answer": '{"require_failing_baseline":false}'} if key == "B3" else {}
@@ -81,7 +83,7 @@ def probe(revision):
             checks["B4"] = ["没有发现测试" in str(error), str(error)]
         else:
             checks["B4"] = [False, "accepted"]
-    if revision == FIXED:
+    if revision in (FIXED, "current"):
         from core.worker_protocol import review_problem, review_contract, ReviewResult
         req = review_contract({"goal": "验证修复"})["requirements"]
         output = ReviewResult(candidate_id="c", verdict="pass", reason="ok")
@@ -93,7 +95,7 @@ def probe(revision):
     return checks
 
 
-def run_revision(revision):
+def run_revision(revision, *, current=False):
     with TemporaryDirectory(prefix="pa-history-") as temp:
         with ZipFile(io.BytesIO(git("archive", "--format=zip", revision, "core"))) as archive:
             for name in archive.namelist():
@@ -102,17 +104,34 @@ def run_revision(revision):
         env = {k: v for k, v in os.environ.items() if k.upper() in
                {"PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP", "LANG", "COMSPEC"}}
         result = subprocess.check_output([sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
-                                          "--probe", revision], cwd=temp, env=env, timeout=45)
+                                          "--probe", "current" if current else revision], cwd=temp, env=env, timeout=45)
         return json.loads(result)
 
 
+def _locations(revision, paths, anchors):
+    locations = dict.fromkeys(anchors)
+    for path in paths:
+        if not git("ls-tree", revision, "--", path):
+            continue
+        lines = git("show", f"{revision}:{path}").decode().splitlines()
+        for anchor in anchors:
+            if not locations[anchor]:
+                locations[anchor] = next((f"{path}:{i}" for i, line in enumerate(lines, 1) if anchor in line), None)
+    return locations
+
+
 def replay():
+    head = git("rev-parse", "--verify", "HEAD").decode().strip()
+    before, fixed, catalog = map(run_revision, [BEFORE, FIXED, CATALOG])
+    current = run_revision(head, current=True)
     rows = []
     for key, (rev, path, goal, anchors) in READ.items():
-        lines = git("show", f"{rev}:{path}").decode().splitlines()
-        sources = {a: next((f"{path}:{i}" for i, line in enumerate(lines, 1) if a in line), None) for a in anchors}
-        rows.append(dict(id=key, goal=goal, base=rev, check="source_locations", passed=all(sources.values()), evidence=sources))
-    before, fixed, catalog = map(run_revision, [BEFORE, FIXED, CATALOG])
+        sources = _locations(rev, [path], anchors)
+        paths = [path, "core/db_migrations.py"] if key == "R2" else [path]
+        latest = _locations(head, paths, anchors)
+        rows.append(dict(id=key, goal=goal, base=rev, check="source_locations", evidence=sources,
+                         reference_passed=all(sources.values()), head=head, head_evidence=latest,
+                         head_passed=all(latest.values()), passed=all(sources.values()) and all(latest.values())))
     for key, goal in GOALS.items():
         passed, evidence = (catalog if key == "N1" else fixed)[key]
         base, candidate = BEFORE, FIXED
@@ -124,7 +143,9 @@ def replay():
             row.update(baseline_passed=before[key][0], baseline_evidence=before[key][1])
         if key.startswith("B"):
             passed = passed and not row["baseline_passed"]
-        rows.append({**row, "passed": bool(passed)})
+        latest_passed, latest_evidence = current[key]
+        rows.append({**row, "reference_passed": bool(passed), "head": head, "head_passed": latest_passed,
+                     "head_evidence": latest_evidence, "passed": bool(passed and latest_passed)})
     return rows
 
 
@@ -165,7 +186,7 @@ def compare(rows, records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", choices=[BEFORE, FIXED, CATALOG], help=argparse.SUPPRESS)
+    parser.add_argument("--probe", choices=[BEFORE, FIXED, CATALOG, "current"], help=argparse.SUPPRESS)
     parser.add_argument("--records", type=Path, help="JSON array of measured runs")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -182,8 +203,10 @@ def main():
     if args.json:
         print(json.dumps(dict(tasks=rows, replay_seconds=seconds, paired_means=metrics, cross_module_means=cross), ensure_ascii=False, indent=2))
     else:
+        print("对照提交", rows[0]["head"])
         for row in rows:
-            print(row["id"], "PASS" if row["passed"] else "FAIL", row["goal"], row["evidence"])
+            print(row["id"], "PASS" if row["passed"] else "FAIL", row["goal"],
+                  "历史检查", row["reference_passed"], "当前检查", row["head_passed"], row["head_evidence"])
         print("离线回放耗时", seconds, "秒")
         if args.records:
             print(json.dumps(dict(paired_means=metrics, cross_module_means=cross), indent=2))

@@ -223,6 +223,7 @@ export default function PlanComposerDrawer({
   const [saveDefaults, setSaveDefaults] = useState(false);
   const [operations, setOperations] = useState<Workflow["operations"]>([]);
   const [extraCommands, setExtraCommands] = useState("");
+  const [retest, setRetest] = useState(false);
   const [rounds, setRounds] = useState(1);
   const [confirmedKey, setConfirmedKey] = useState("");
   const [readExtras, setReadExtras] = useState("");
@@ -359,6 +360,7 @@ export default function PlanComposerDrawer({
     setExtraCommands("");
     setConfirmedKey("");
     setRounds(1);
+    setRetest(false);
     setPrepared(null);
     setDraftNotice("");
   }, [projectId, open]);
@@ -502,6 +504,7 @@ export default function PlanComposerDrawer({
     setOperations(options?.operations ?? []);
     setExtraCommands(options?.additional_tests.map((args) => args.join(" ")).join("\n") ?? "");
     setRounds(options?.research_rounds ?? 1);
+    setRetest(options?.retest_before_delivery ?? false);
     setTemplate("multi_step");
     setResubmitFromId(task.id);
     const hint = extractFailureHint(task, summary);
@@ -593,6 +596,7 @@ export default function PlanComposerDrawer({
     operations: isReadonly ? [] : operations,
     additional_tests: isReadonly ? [] : extraCommands.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/)),
     research_rounds: isReadonly || includeResearch ? rounds : 1,
+    retest_before_delivery: !isReadonly && retest,
   };
   const structural = workflow.operations.length > 0;
   const needsConfirmation = workflow.operations.some((op) => op.kind !== "create");
@@ -630,7 +634,7 @@ export default function PlanComposerDrawer({
     try {
       sessionStorage.setItem(draftKey, JSON.stringify({
         goal, title, preset, selectedScopes, parallelGroups, requireFailingBaseline,
-        quickBaseRef, quickTestCmd, readExtras, operations, extraCommands, rounds, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
+        quickBaseRef, quickTestCmd, readExtras, operations, extraCommands, rounds, retest, template, codingEngine, reviewEngine, codingLocked, reviewLocked,
         edited: advancedDirty && editablePlan ? stripEditorPlan(editablePlan) : null,
       }));
       setDraftNotice("草稿已保存到当前标签页");
@@ -660,6 +664,7 @@ export default function PlanComposerDrawer({
       setOperations(draft.operations ?? []);
       setExtraCommands(draft.extraCommands ?? "");
       setRounds(draft.rounds ?? 1);
+      setRetest(draft.retest === true);
       setConfirmedKey("");
       setTemplate(draft.template);
       setCodingEngine(draft.codingEngine);
@@ -1599,7 +1604,7 @@ export default function PlanComposerDrawer({
                 </label>
               )}
               {!isReadonly && (
-                <details className="mt-sm" open={structural || !!extraCommands || undefined}>
+                <details className="mt-sm" open={structural || !!extraCommands || retest || undefined}>
                   <summary>文件操作与联合验证 · 仅本次</summary>
                   <p className="muted text-xs">标准单路支持增删和原样重命名。启用后只写下列路径及明确选中的文件，目录选择不会扩大可写范围。</p>
                   {structural && (preset !== "standard" || template !== "multi_step") &&
@@ -1643,6 +1648,11 @@ export default function PlanComposerDrawer({
                         setReadExtras(mergeAllowedPaths(parseList(readExtras), ["frontend/"]).join(", "));
                       }}>加入前端构建和只读依赖</button>}
                   </div>
+                  <label className="check-row mt-sm">
+                    <input type="checkbox" checked={retest} onChange={(e) => setRetest(e.target.checked)} />
+                    批准后复测交付提交
+                  </label>
+                  <p className="muted text-xs">在独立副本中再执行全部验证命令，成功后才创建分支。只对可以重复执行的命令启用。</p>
                 </details>
               )}
               {preflight && (prepared?.key === formKey || preflight.blocking) && (
@@ -1661,7 +1671,7 @@ export default function PlanComposerDrawer({
                   </details>
                   {preflight.file_operations?.map((op) => <div className="mono" key={op}>{op}</div>)}
                   {preflight.operation_impact && <div className="muted text-xs">
-                    已检查 {preflight.operation_impact.scanned} 个可读源码文件。可能引用旧路径的文件
+                    已检查 {preflight.operation_impact.scanned} 个可读源码文件，{preflight.operation_impact.unparsed ?? 0} 个未能解析。可能引用旧路径的文件 ·
                     {preflight.operation_impact.references.join("、") || "暂未发现"}。抽样检查可能遗漏动态引用，请人工核对。
                   </div>}
                   {needsConfirmation && !preflight.blocking && (
@@ -1681,6 +1691,7 @@ export default function PlanComposerDrawer({
                         {command.includes("unittest") ? " Python 测试" : command.includes("build") ? " 构建检查" : " 自定义验证"}</div>
                       <div>验证（{preflight.execution_mode}） <code>{preflight.test_command.join(" ")}</code></div>
                       {preflight.test_commands?.slice(1).map((args, i) => <div key={i}>额外验证 <code>{args.join(" ")}</code></div>)}
+                      {workflow.retest_before_delivery && <div>批准后将对交付提交再次运行以上命令。</div>}
                       {preflight.execution_mode === "trusted_direct" && (
                         <div className="warn-banner">本机可信直连会在临时副本中以当前用户权限执行命令，未经沙箱隔离。人工审批控制最终分支交付。</div>
                       )}

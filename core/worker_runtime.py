@@ -25,10 +25,9 @@ from core.project_inspector import expand_allowed_paths, expand_target_scope
 from core.git_snapshot import SourceFile, read_source_files
 from core.memory_gateway import MemoryGateway
 from core.orchestrator import parse_model_plan
-from core.research_scope import MAX_BYTES, MAX_FILE_BYTES, MAX_FILES, build_entries, dependency_edges, module_batches, related_paths, select_paths
+from core.research_scope import MAX_BYTES, MAX_FILE_BYTES, MAX_FILES, module_batches, prepare_research
 from core.repo_execution import collect_repo_evidence, edit_with_operations, generate_repo_candidate
 from core.workflow_options import workflow
-from core.task_constraints import named_files
 from core.task_manager import Conflict, TaskManager
 from core.worker_protocol import ResearchResult, ReviewResult, review_contract, simulate_role
 
@@ -201,26 +200,10 @@ async def research_repo_project(manager, attempt, stop, lease_seconds, model, gr
         if not resolved_targets:
             raise ValueError("Research target files must be authorized at the base commit")
         goal = task["goal"] + "\n" + current_node.get("input", "")
-        selected_paths = select_paths(resolved_targets, goal, RESEARCH_MAX_FILES)
-        if not selected_paths:
-            raise ValueError("没有可供调研的文本文件。")
-        first = selected_paths[:3]
-        files = await asyncio.to_thread(read_source_files, repo, base_commit, set(first))
-        related = related_paths(files, first, resolved_targets)
-        explicit = named_files(goal, resolved_targets)
-        selected_paths = list(dict.fromkeys(explicit + first + related[:4] + selected_paths))[:RESEARCH_MAX_FILES]
-        if remaining := set(selected_paths) - set(first):
-            files.extend(await asyncio.to_thread(read_source_files, repo, base_commit, remaining))
-        if options.research_rounds > 1:
-            adjacent = related_paths(files, selected_paths, resolved_targets)
-            reserved = list(dict.fromkeys(explicit + first + related[:4]))
-            chosen = list(dict.fromkeys(reserved + adjacent[:3] + selected_paths))[:RESEARCH_MAX_FILES]
-            missing = set(chosen) - set(selected_paths)
-            if missing:
-                files.extend(await asyncio.to_thread(read_source_files, repo, base_commit, missing))
-            selected_paths = chosen
-        file_entries = build_entries(files, selected_paths, goal,
-                                     total=RESEARCH_MAX_TOTAL_BYTES, per_file=RESEARCH_MAX_FILE_BYTES)
+        file_entries, index_info = await asyncio.to_thread(
+            prepare_research, repo, base_commit, resolved_targets, goal, options.research_rounds,
+            RESEARCH_MAX_FILES, RESEARCH_MAX_TOTAL_BYTES, RESEARCH_MAX_FILE_BYTES,
+        )
         if not file_entries:
             raise ValueError("没有可供调研的文本文件。")
     except (OSError, ValueError, DeliveryConflict, subprocess.SubprocessError):
@@ -251,8 +234,8 @@ async def research_repo_project(manager, attempt, stop, lease_seconds, model, gr
         payload["upstream_context"] = handoff_text
 
     batches = module_batches(file_entries, options.research_rounds)
-    edges = dependency_edges([f for f in files if f.path in sent_path_set], sent_paths)[:80]
-    coverage.update(rounds=len(batches), dependencies=edges,
+    edges = index_info["dependencies"]
+    coverage.update(rounds=len(batches), **index_info,
                     modules=sorted({p.partition("/")[0] for p in sent_paths}))
     instructions = (
         "Inspect the authorized pinned repository files and identify the root cause or implementation scope for the goal. "
@@ -275,7 +258,8 @@ async def research_repo_project(manager, attempt, stop, lease_seconds, model, gr
             paths = [e["path"] for e in batch]
             payload.update(files=batch, allowed_paths=paths, round=index, rounds=len(batches),
                            previous_findings=[r.finding[:1000] for r in results],
-                           dependencies=[e for e in edges if e[0] in paths and e[1] in paths])
+                           dependencies=[e for e in edges if e[0] in paths and e[1] in paths],
+                           call_sites=[s for s in index_info["call_sites"] if s[0] in paths and s[2] in paths])
             request = asyncio.create_task(model.ask(instructions, json.dumps(payload, ensure_ascii=False)))
             while not request.done():
                 await asyncio.wait({request}, timeout=min(0.1, lease_seconds / 3))
@@ -750,7 +734,7 @@ async def finish_csv_coding(manager, attempt, stop, lease_seconds, configuration
                 last_error = error
                 continue
         if candidate is None or store is None or selected_engine is None:
-            raise ValueError("All coding CLI engines failed or exhausted budget: " + "; ".join(skip_reasons))
+            raise ValueError("All coding CLI engines failed: " + "; ".join(skip_reasons))
         regression = asyncio.create_task(asyncio.to_thread(
             collect_csv_evidence, repo=repo, store=store, base=expected_base,
             candidate=candidate.commit, distro=distro, user=user,
@@ -1034,7 +1018,9 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
             await asyncio.to_thread(manager.pin_coding_baseline, attempt, base_ref, base_commit)
         if options.operations and set(resolved_target_files) == set(options.removals + [
                 op.destination for op in options.operations if op.kind == "rename"]):
-            # Moves and deletions without content edits are deterministic host operations.
+            # Fence the external regression even when there is no CLI call to reserve.
+            if not await asyncio.to_thread(manager.reserve_coding_call, attempt, "host_files", 3):
+                raise ValueError("File operation regression budget unavailable")
             store = manager.database.resolve().parent / "candidates" / (attempt.id + ".git")
             candidate = await edit_with_operations(None, options, repo=repo, store=store, base=base_commit,
                                                     allowed_paths=allowed_paths, target_files=resolved_target_files,
@@ -1128,7 +1114,7 @@ async def finish_repo_coding(manager, attempt, stop, lease_seconds, configuratio
                 last_error = error
                 continue
         if candidate is None or store is None or selected_engine is None:
-            raise ValueError("All repo coding engines failed or exhausted budget: " + "; ".join(skip_reasons))
+            raise ValueError("All repo coding engines failed: " + "; ".join(skip_reasons))
         if stop.is_set():
             raise asyncio.CancelledError
         actual_runtime = (
@@ -1220,10 +1206,15 @@ async def run_worker(manager: TaskManager, stop: asyncio.Event, *, step_seconds:
         if router is not None
         else (csv_worker[0] if (csv_worker and isinstance(csv_worker[0], AgentRouter)) else None)
     )
+    regression_env = {
+        "distro": csv_worker[1] if csv_worker else None, "user": csv_worker[2] if csv_worker else None,
+        "windows_python": windows_python, "windows_trusted_direct": windows_trusted_direct,
+    }
     while not stop.is_set() and not (drain and drain.is_set()):
         try:
             changed = signal.event if signal is not None else None
-            if (roles is None or "delivery" in roles) and await asyncio.to_thread(manager.deliver_next, project_ids):
+            if (roles is None or "delivery" in roles) and await asyncio.to_thread(
+                    manager.deliver_next, project_ids, regression_env=regression_env):
                 now_mono = loop.time()
                 if now_mono - last_gc_at >= 600.0:
                     last_gc_at = now_mono

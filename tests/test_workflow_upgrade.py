@@ -51,8 +51,8 @@ class UpgradeTests(unittest.TestCase):
         return plan
 
     def test_add_delete_rename_are_delivered_together_only_after_approval(self):
-        plan = self.coding_plan(WorkflowOptions(operations=OPS))
-        task, _ = self.tm.submit(self.pid, "key", "Fix", "Fix addition", plan=plan)
+        plan = self.coding_plan(WorkflowOptions(operations=OPS, retest_before_delivery=True))
+        task, _ = self.tm.submit(self.pid, "key", "Fix", "Fix addition", plan=plan, trusted_direct=True)
         code = _EvalCodingAdapter("win-codex", "codex", lambda *_: {
             "calc.py": b"def add(a,b): return a+b\n", "more.py": b"from calc import add\n"})
         review = _EvalReviewAdapter("win-claude-code", "claude_code", [{"verdict": "pass", "reason": "verified"}])
@@ -64,8 +64,11 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(_git(self.repo, "branch", "--list").strip(), "* main")
         aid = self.tm.summary(task["id"])["final_approval_id"]
         self.tm.decide_approval(task["id"], aid, "approve", "fixture")
-        while self.tm.deliver_next():
-            pass
+        with fixture_runner():
+            while self.tm.deliver_next(regression_env={"windows_trusted_direct": True}):
+                pass
+        completed, = [e["payload"] for e in self.tm.events(task["id"], 0, 100) if e["kind"] == "delivery.completed"]
+        self.assertEqual(completed["verified_runs"][0]["executed"], 1)
         target = self.tm.summary(task["id"])["deliveries"][-1]["target"]
         self.assertEqual(_git(self.repo, "rev-parse", target + "^").strip(), self.base)
         self.assertEqual(set(_git(self.repo, "ls-tree", "-r", "--name-only", target).splitlines()),
@@ -147,6 +150,24 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.tm.summary(task["id"])["retry_nodes"], [])
         with self.assertRaises(Conflict):
             self.tm.control(task["id"], "retry")
+
+    def test_retry_limit_survives_restart_and_preserves_invocation_count(self):
+        task, _ = self.tm.submit(self.pid, "retry-cap", "调研", "只读调研", plan=self.research_plan())
+        attempt = self.tm.claim("worker", 30)
+        self.assertTrue(self.tm.reserve_research_call(attempt, 3))
+        self.tm.block_attempt(attempt, "model unavailable")
+        manager = TaskManager(self.tm.database, retry_limit=1)
+        manager.control(task["id"], "retry")
+        retry = manager.claim("worker", 30)
+        manager.block_attempt(retry, "still offline")
+        restarted = TaskManager(self.tm.database, retry_limit=1)
+        summary = restarted.summary(task["id"])
+        self.assertEqual(summary["model_calls"], 1)
+        self.assertEqual(summary["retry_remaining"], 0)
+        self.assertFalse(summary["retry_nodes"])
+        with self.assertRaisesRegex(Conflict, "重试次数"):
+            restarted.control(task["id"], "retry")
+        self.assertIsNone(restarted.claim("worker", 30))
 
     def test_reference_scan_excludes_unread_files(self):
         options = WorkflowOptions(operations=[{"kind": "delete", "path": "calc.py"}])

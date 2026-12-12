@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
+import TestEvidence from "./TestEvidence";
 import ElapsedTime from "./ElapsedTime";
-import { ApiClient, ApprovalRecord, TaskEvent, TaskNodeState, TaskSummary, TestRun } from "./api";
+import { ApiClient, ApprovalRecord, TaskEvent, TaskNodeState, TaskSummary, TestSummary } from "./api";
 import { DiffViewer, EvidenceLogViewer, ExpiryLabel, formatUsage } from "./DiffViewer";
 import { formatExecutionTarget, formatRuntimeName } from "./ExecutionTargetSelect";
 import { HUMAN_APPROVAL_NODE_ID } from "./OrchestrationGraph";
@@ -53,6 +54,7 @@ export function renderArtifactSummary(payload: Record<string, unknown>) {
   if (kind === "findings") {
     const coverage = payload.coverage as {
       partial: boolean; total: number; read_files: string[]; unread_modules: string[];
+      indexed?: number; unparsed?: string[]; call_sites?: Array<[string, number, string, string, number]>;
       unread_files: string[]; truncated: string[]; rounds?: number; dependencies?: string[][];
     } | undefined;
     const findings = (payload.findings ?? []) as Array<{finding: string; sources: string[]}>;
@@ -78,6 +80,12 @@ export function renderArtifactSummary(payload: Record<string, unknown>) {
             <summary>{coverage.partial ? "部分覆盖" : "完整覆盖"} · 已读 {coverage.read_files.length}/{coverage.total} 个文件</summary>
             <div className="mono">已读 {coverage.read_files.join("、")}</div>
             {!!coverage.rounds && <div>实际调研 {coverage.rounds} 轮</div>}
+            {coverage.indexed != null && <div>本地索引 {coverage.indexed} 个文件，模型读取 {coverage.read_files.length} 个文件</div>}
+            {!!coverage.unparsed?.length && <div>未解析 {coverage.unparsed.join("、")}</div>}
+            {!!coverage.call_sites?.length && <details><summary>Python 静态调用线索（{coverage.call_sites.length}）</summary>
+              {coverage.call_sites.map(([src, line, dest, name, targetLine], i) =>
+                <div key={i} className="mono">{src} 第 {line} 行 → {name} · {dest} 第 {targetLine} 行</div>)}
+            </details>}
             {!!coverage.dependencies?.length && <details><summary>导入与相关测试（{coverage.dependencies.length}）</summary>
               {coverage.dependencies.map(([from, to], i) => <div key={i} className="mono">{from} → {to}</div>)}
             </details>}
@@ -166,26 +174,21 @@ export function renderArtifactSummary(payload: Record<string, unknown>) {
     const candidate = typeof payload.candidate === "string" ? payload.candidate : "";
     const executor = typeof payload.executor === "string" ? payload.executor : "";
     const command = typeof payload.command === "string" ? payload.command : "";
-    const tests = payload.test_summary as { runs?: TestRun[]; baseline?: TestRun["baseline"]; candidate?: TestRun["candidate"] } | undefined;
-    const runs = tests?.runs ?? (tests?.baseline && tests?.candidate ? [{ command, baseline: tests.baseline, candidate: tests.candidate }] : []);
+    const tests = payload.test_summary as TestSummary | undefined;
     const baseExit = payload.baseline_exit;
     const candExit = payload.candidate_exit;
+    const passed = candExit === 0 && (payload.candidate_status ?? "exited") === "exited";
     const regRuntime = typeof payload.regression_runtime === "string" ? payload.regression_runtime : "";
     const diffDigest = typeof payload.diff_digest === "string" ? payload.diff_digest : "";
     return (
       <div className="artifact-summary-box">
         <div className="row row-between mb-xs">
-          <strong>已验证 Git 候选</strong>
-          <span className="badge SUCCEEDED">{artifactKindLabel(kind)}</span>
+          <strong>Git 候选验证结果</strong>
+          <span className={passed ? "badge SUCCEEDED" : "badge BLOCKED"}>
+            {passed ? "候选命令通过" : "候选验证未通过"}
+          </span>
         </div>
-        {runs.map((run, i) => (
-          <div className="mb-sm" key={i}>
-            <code>{run.command}</code> · 基线 {run.baseline.exit} → 候选 {run.candidate.exit}
-            {run.candidate.tests != null && <span> · {run.candidate.tests} 个测试</span>}
-            {run.baseline.failed_cases?.map((name) => <div key={name}>基线失败 · {name}</div>)}
-            {run.candidate.failed_cases?.map((name) => <div className="error-banner" key={name}>候选失败 · {name}</div>)}
-          </div>
-        ))}
+        <TestEvidence command={command} summary={tests} />
         <div className="detail-kv">
           {candidate && <div><span className="muted">候选提交：</span><span className="mono">{candidate.slice(0, 12)}</span></div>}
           {executor && <div><span className="muted">执行目标：</span><span className="mono">{formatExecutionTarget(executor, typeof payload.executor_runtime === "string" ? payload.executor_runtime : undefined, typeof payload.executor_cli === "string" ? payload.executor_cli : undefined)}</span></div>}
@@ -413,6 +416,8 @@ export default function NodeDetailPanel({
           </div>
         )}
 
+        {(activeApproval?.evidence ?? latestDelivery?.evidence)?.retest_before_delivery &&
+          <div className="warn-banner">批准后将对交付提交再运行全部验证命令，通过后才创建分支。</div>}
         {reviewInfo && (reviewInfo.verdict || reviewInfo.reason) && (
           <div className="detail-section">
             <div className="artifact-summary-box">

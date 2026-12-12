@@ -20,6 +20,7 @@ from core.delivery_service import DEFAULT_DELIVERY_LEASE_SECONDS, deliver_next_a
 from core.execution_options import REGRESSION_RUNTIMES, RUNTIMES, infer_cli_family, infer_runtime, normalize_target_id
 from core.project_inspector import expand_target_scope, inspect_project_structure, path_matches_scope
 from core.workflow_options import workflow
+from core.regression_evidence import regression_problem
 from core.task_constraints import check_task_constraints, is_readonly_goal, write_scopes
 
 from core.worker_protocol import CodingResult, RESULT_TYPES, defect_signature, evidence_problem, review_contract, review_problem
@@ -51,10 +52,11 @@ class _Connection(sqlite3.Connection):
 
 class TaskManager:
     def __init__(self, database: Path, *, clock=time.time, review_limit=2, on_change=None,
-                 project_max_active=16, wal_mode: bool | None = None):
+                 project_max_active=16, wal_mode: bool | None = None, retry_limit=3):
         self.database = database
         self.clock = clock
         self.review_limit = review_limit
+        self.retry_limit = retry_limit
         self.on_change = on_change
         self.project_max_active = project_max_active
         self.wal_mode = wal_mode
@@ -108,7 +110,7 @@ class TaskManager:
     def _backfill_task_nodes(self, db, row):
         self._sync_task_nodes(db, self._task(row))
 
-    def deliver_next(self, project_ids=None, *, lease_seconds: float = DEFAULT_DELIVERY_LEASE_SECONDS):
+    def deliver_next(self, project_ids=None, *, lease_seconds: float = DEFAULT_DELIVERY_LEASE_SECONDS, regression_env=None):
         return deliver_next_approval(
             self,
             project_ids=project_ids,
@@ -116,7 +118,7 @@ class TaskManager:
             read_ref=read_delivery_ref,
             check_digest=check_delivery_digest,
             import_candidate=import_reviewed_candidate,
-            create_ref=create_delivery_ref,
+            create_ref=create_delivery_ref, regression_env=regression_env,
         )
 
     def list_approvals(self, limit: int = 100, *, include_evidence: bool = True) -> list[dict]:
@@ -793,12 +795,18 @@ class TaskManager:
                 self._delete_task_rows(db, tid)
             return {"deleted_ids": ids, "deleted_count": len(ids)}
 
-    def _retry_nodes(self, db, task):
+    def _retries_left(self, db, task_id):
+        used = db.execute("SELECT count(*) FROM events WHERE task_id=? AND kind='task.retried'",
+                          (task_id,)).fetchone()[0]
+        return max(0, self.retry_limit - used)
+
+    def _retry_nodes(self, db, task, remaining):
         """Only retry failed work. Never reset approval, cleanup, review or model-call limits."""
         reason = (task.get("blocked_reason") or "").lower()
-        if (task["status"] != "BLOCKED" or not (task.get("plan") or {}).get("execution_snapshot")
+        if (not remaining or task["status"] != "BLOCKED" or not (task.get("plan") or {}).get("execution_snapshot")
                 or task["review_round"] >= self.review_limit or task["pending_action"]
-                or any(token in reason for token in ("cleanup", "budget", "基线已变更", "授权已收窄", "已撤销", "已变更"))
+                or any(token in reason for token in ("cleanup", "budget unavailable", "budget exhausted",
+                                                     "基线已变更", "授权已收窄", "已撤销", "已变更"))
                 or db.execute("SELECT 1 FROM delivery_approvals WHERE task_id=? AND "
                               "(decision IS NULL OR decision IN ('approve','expired'))", (task["id"],)).fetchone()):
             return []
@@ -814,7 +822,10 @@ class TaskManager:
             raise Conflict(str(error)) from error
         with self.connection(write=True) as db:
             current = self._load(db, task_id)
-            failed = self._retry_nodes(db, current)
+            remaining = self._retries_left(db, task_id)
+            if not remaining:
+                raise Conflict("任务重试次数已用完，请核对失败原因后重新预检。")
+            failed = self._retry_nodes(db, current, remaining)
             if not failed or current["version"] != task["version"]:
                 raise Conflict("当前任务不能原地重试，请核对执行状态后重新预检。")
             if task["parallel_nodes"]:
@@ -1460,7 +1471,7 @@ class TaskManager:
                 delivery["evidence"] = {
                     key: evidence[key] for key in (
                         "command", "baseline_exit", "candidate_exit", "coding_executor",
-                        "review_executor", "coding_attempt", "review_attempt", "review", "sources", "contract", "test_summary",
+                        "review_executor", "coding_attempt", "review_attempt", "review", "sources", "contract", "test_summary", "retest_before_delivery",
                     ) if key in evidence
                 }
                 delivery_history.append(delivery)
@@ -1632,6 +1643,13 @@ class TaskManager:
                     "hint": fl["hint"],
                     "created_at": ef_row["created_at"],
                 })
+            verified_runs = []
+            if task["status"] == "SUCCEEDED" and workflow(task["plan"]).retest_before_delivery:
+                row = db.execute("SELECT payload FROM events WHERE task_id=? AND kind='delivery.completed' "
+                                 "ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
+                if row:
+                    verified_runs = json.loads(row["payload"]).get("verified_runs", [])
+            retry_remaining = self._retries_left(db, task_id)
             failure_diagnosis: dict | None = None
             if task["blocked_reason"]:
                 fl = classify_failure_layer(message=task["blocked_reason"])
@@ -1665,7 +1683,10 @@ class TaskManager:
                 "current_stage": stage,
                 "waiting_reason": waiting_reason,
                 "failure_diagnosis": failure_diagnosis,
-                "retry_nodes": self._retry_nodes(db, task),
+                "retry_nodes": self._retry_nodes(db, task, retry_remaining),
+                "retry_remaining": retry_remaining,
+                "retry_limit": self.retry_limit,
+                "verified_runs": verified_runs,
                 "recent_engine_failures": recent_engine_failures,
             }
 
@@ -2147,43 +2168,11 @@ class TaskManager:
                 if problem and output.verdict == "pass":
                     output = output.model_copy(update={"verdict": "revise", "reason": problem})
                 require_fail = contract["require_failing_baseline"] or evidence.get("require_failing_baseline", True)
-                baseline_status = evidence.get("baseline_status", "exited")
-                candidate_status = evidence.get("candidate_status", "exited")
-                baseline_exit = evidence["baseline_exit"]
-                candidate_exit = evidence["candidate_exit"]
-                baseline_supervision_failed = (
-                    baseline_status != "exited"
-                    or (require_fail and baseline_exit in (124, 125))
-                )
-                baseline_invalid = baseline_supervision_failed or (require_fail and baseline_exit == 0)
-                candidate_invalid = candidate_status != "exited" or candidate_exit != 0
-                summaries = evidence.get("test_summary") or {}
-                suite = summaries.get("runs") or [summaries]
-                extra_tests = workflow(task["plan"]).additional_tests
-                if extra_tests and (
-                    [r.get("command") for r in suite[1:]] != [" ".join(c) for c in extra_tests]
-                    or any(r.get("candidate", {}).get("exit") != 0 or
-                           r.get("candidate", {}).get("status") != "exited" for r in suite)
-                ):
-                    output = output.model_copy(update={"verdict": "revise", "reason": "联合验证未通过或缺少执行记录。"})
-                if any(r.get("zero_tests") or r.get("setup_error") for pair in suite
-                       for r in (pair.get("baseline", {}), pair.get("candidate", {}))):
-                    output = output.model_copy(update={"verdict": "revise", "reason": "测试未发现用例或测试环境不完整。"})
-                if baseline_invalid or candidate_invalid:
-                    if baseline_supervision_failed:
-                        reason = "Baseline regression timed out or failed supervision"
-                    elif candidate_status != "exited":
-                        reason = "Candidate regression timed out or failed supervision"
-                    else:
-                        reason = "Regression evidence failed"
-                    for run in suite:
-                        candidate_run = run.get("candidate", {})
-                        if candidate_run.get("exit") or candidate_run.get("status", "exited") != "exited":
-                            command = run.get("command") or evidence.get("command", "")
-                            cases = ", ".join(candidate_run.get("failed_cases", [])[:3])
-                            reason = f"{reason} · {command} · {cases}"[:1000].rstrip(" ·")
-                            break
-                    output = output.model_copy(update={"verdict": "revise", "reason": reason})
+                cfg = ((task["plan"] or {}).get("execution_snapshot") or {}).get("config", {})
+                problem = regression_problem(evidence, require_fail, workflow(task["plan"]).additional_tests,
+                                             cfg.get("test_command"))
+                if problem:
+                    output = output.model_copy(update={"verdict": "revise", "reason": problem})
                 if output.verdict == "pass":
                     guards = MemoryGateway.active_guards_on(db, task["project_id"])
                     if guards:
@@ -2276,6 +2265,8 @@ class TaskManager:
                         "contract": contract,
                         "test_summary": evidence.get("test_summary"),
                     }
+                    if workflow(task["plan"]).retest_before_delivery:
+                        evidence_doc["retest_before_delivery"] = True
                     if evidence.get("sources"):
                         evidence_doc["sources"] = evidence["sources"]
                     if review_executor is not None:

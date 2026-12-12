@@ -3,8 +3,9 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 import re
-import posixpath
 
+from core.git_snapshot import read_source_files
+from core.source_index import SourceIndex, scan_sources
 from core.task_constraints import named_files
 
 
@@ -53,7 +54,7 @@ def select_paths(paths: list[str], goal: str, maximum: int = MAX_FILES) -> list[
     groups.sort(key=lambda group: group[0])
     result = mentioned[:maximum]
     # Reserve slots across modules, then fill in priority order within each.
-    for idx in range(maximum):
+    for idx in range(max((len(group) for group in groups), default=0)):
         for group in groups:
             if len(result) >= maximum:
                 return result
@@ -63,34 +64,24 @@ def select_paths(paths: list[str], goal: str, maximum: int = MAX_FILES) -> list[
 
 
 def dependency_edges(files, authorized):
-    """Index imports and neighbouring tests without resolving paths on the working tree."""
-    visible = set(authorized)
-    by_name = defaultdict(list)
-    for path in authorized:
-        by_name[PurePosixPath(path).name].append(path)
-    edges = []
-    for item in files:
-        text = item.data[:MAX_BYTES].decode("utf-8", "ignore")
-        folder, name = posixpath.split(item.path)
-        refs = set()
-        for module in re.findall(r"(?m)^\s*(?:from|import)\s+([\w.]+)", text):
-            depth = len(module) - len(module.lstrip("."))
-            path = module.lstrip(".").replace(".", "/")
-            if depth:
-                path = posixpath.normpath(posixpath.join(folder, *[".."] * (depth - 1), path))
-            refs.update([path + ".py", path + "/__init__.py", posixpath.join(folder, path + ".py")])
-        for module in re.findall(r"""(?:from\s*|import\s*\(?|require\s*\()\s*['"](\.\.?/[^'"]+)['"]""", text):
-            path = posixpath.normpath(posixpath.join(folder, module))
-            refs.update(path + ext for ext in ("", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx"))
-        refs.update(by_name.get("test_" + name, []))
-        for suffix in (".test.ts", ".test.tsx", ".test.js", ".spec.ts"):
-            refs.update(by_name.get(PurePosixPath(name).stem + suffix, []))
-        edges.extend((item.path, target) for target in sorted((refs & visible) - {item.path}))
-    return edges
+    return SourceIndex(files, authorized).edges(authorized)
 
 
-def related_paths(files, selected: list[str], authorized: list[str]) -> list[str]:
-    return list(dict.fromkeys(dest for _, dest in dependency_edges(files, authorized) if dest not in selected))
+def prepare_research(repo, base, authorized, goal, rounds, maximum, total, per_file):
+    ranked = select_paths(authorized, goal, len(authorized))
+    index, sizes = scan_sources(repo, base, ranked, authorized)
+    explicit = named_files(goal, ranked)
+    ranked = index.prioritize(goal, ranked, explicit, rounds)
+    selected = [path for path in ranked if path in sizes and sizes[path] <= 2 << 20][:maximum]
+    remaining = set(selected) - index.files.keys()
+    files = [index.files[p] for p in selected if p in index.files]
+    if remaining:
+        files.extend(read_source_files(repo, base, remaining))
+    entries = build_entries(files, selected, goal, total=total, per_file=per_file)
+    sent = [e["path"] for e in entries]
+    details = {"indexed": len(index.symbols), "unparsed": sorted(index.unparsed.intersection(sent)),
+               "dependencies": index.edges(sent)[:80], "call_sites": index.call_sites(sent, goal)}
+    return entries, details
 
 
 def module_batches(entries, rounds):

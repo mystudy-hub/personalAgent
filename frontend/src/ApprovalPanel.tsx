@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import TestEvidence from "./TestEvidence";
 import { ApprovalListItem, ApprovalRecord } from "./api";
 import { DiffViewer, ExpiryLabel, formatUsage } from "./DiffViewer";
 import { GitFollowupBox, decisionLabel, verdictLabel } from "./uiLabels";
@@ -209,12 +210,9 @@ export default function ApprovalPanel({
                     <div className="muted">{check.evidence}</div>
                   </div>
                 ))}
-                {selectedApproval.evidence.test_summary?.runs?.map((run, i) => (
-                  <div className="mono" key={i}>{run.command} · 基线 {run.baseline.exit} → 候选 {run.candidate.exit}</div>
-                ))}
-                {selectedApproval.evidence.test_summary?.baseline?.failed_cases?.map((name) => (
-                  <div key={name} className="mono">基线失败用例 {name}</div>
-                ))}
+                <TestEvidence command={selectedApproval.evidence.command} summary={selectedApproval.evidence.test_summary} />
+                {selectedApproval.evidence.retest_before_delivery &&
+                  <div className="warn-banner">批准后将对交付提交再运行全部验证命令，通过后才创建分支。</div>}
                 {reviewInfo.reason && (
                   <div className="artifact-text">{reviewInfo.reason}</div>
                 )}

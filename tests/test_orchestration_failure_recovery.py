@@ -138,6 +138,14 @@ class OrchestrationFailureRecoveryTests(unittest.TestCase):
             serialized = json.dumps([failures, blocked])
             self.assertNotIn("sk-private", serialized)
             self.assertNotIn("super-private-token", serialized)
+            summary = tm.summary(task["id"])
+            self.assertEqual(summary["retry_nodes"], [attempt.node_id])
+            self.assertNotIn("额度已用完", summary["failure_diagnosis"]["hint"])
+            tm.control(task["id"], "retry")
+            new_attempt = tm.claim("worker", 30)
+            self.assertEqual(new_attempt.node_id, attempt.node_id)
+            tm.block_attempt(new_attempt, "Research model request budget unavailable")
+            self.assertEqual(tm.summary(task["id"])["retry_nodes"], [])
             # A stale attempt must not append events after blocking.
             self.assertFalse(tm.record_engine_failure(attempt, engine="win-agy", phase="coding",
                                                      error=ValueError("late"), elapsed_seconds=1))

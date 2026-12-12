@@ -27,7 +27,7 @@ from core.git_delivery import (
     delivery_paths,
     read_delivery_ref,
 )
-from core.git_snapshot import SourceFile
+from core.git_snapshot import SourceFile, read_source_files
 from core.memory_gateway import MemoryGateway
 from core.orchestrator import RepoChangeParameters, build_plan
 from core.task_manager import TaskManager
@@ -57,7 +57,8 @@ def _init_repo(repo: Path) -> str:
 
 
 def _prepare_approved_task(tm: TaskManager, proj: dict, repo: Path, base: str, key: str, *,
-                           approve: bool = True, store_name: str = "cand.git", goal: str = "Fix add"):
+                           approve: bool = True, store_name: str = "cand.git", goal: str = "Fix add",
+                           retest: bool = False):
     cfg = tm.get_project_config(proj["id"])
     plan = build_plan(
         proj["id"],
@@ -67,6 +68,8 @@ def _prepare_approved_task(tm: TaskManager, proj: dict, repo: Path, base: str, k
         ),
         allowed_paths=cfg["allowed_paths"],
     )
+    if retest:
+        plan["workflow"] = {"retest_before_delivery": True}
     task, _ = tm.submit(proj["id"], key, f"Fix {key}", goal, plan=plan)
     r = tm.claim("worker", 30)
     tm.advance(r, 30, finished=True, result=simulate_role("research", None))
@@ -96,6 +99,43 @@ def _prepare_approved_task(tm: TaskManager, proj: dict, repo: Path, base: str, k
 
 
 class DeliveryConcurrencyTests(unittest.TestCase):
+    def test_delivery_rechecks_imported_candidate_and_stops_on_failure_or_cancel(self):
+        for scenario in ("failed", "cancel", "revoked"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                repo = root / "repo"
+                base = _init_repo(repo)
+                tm = TaskManager(root / "pa.sqlite3")
+                tm.migrate()
+                project = tm.register_project("fixture", repo)
+                config = dict(base_ref="refs/heads/main", test_command=["python3", "-m", "unittest"])
+                tm.set_project_config(project["id"], allowed_paths=["src/calc.py", "tests/test_calc.py"], **config)
+                task, candidate, _ = _prepare_approved_task(tm, project, repo, base, scenario, retest=True)
+                self.assertTrue(tm.deliver_next())
+
+                def check(actual_repo, revision, paths, commands, *, cancel, **kwargs):
+                    self.assertEqual(actual_repo, repo.resolve())
+                    self.assertEqual(revision, candidate)
+                    self.assertEqual(commands, [config["test_command"]])
+                    self.assertIn(b"a + b", read_source_files(repo, revision, {"src/calc.py"})[0].data)
+                    if scenario == "cancel":
+                        tm.control(task["id"], "cancel")
+                        self.assertTrue(cancel.wait(3))
+                        raise InterruptedError("cancelled")
+                    if scenario == "revoked":
+                        tm.set_project_config(project["id"], allowed_paths=["src/calc.py"], **config)
+                        return [{"exit": 0}]
+                    raise ValueError("test_add failed")
+
+                with patch("core.repo_execution.retest_candidate", side_effect=check) as runner:
+                    self.assertTrue(tm.deliver_next(lease_seconds=1))
+                    runner.assert_called_once()
+                result = tm.get_task(task["id"])
+                self.assertEqual(result["status"], "CANCELLED" if scenario == "cancel" else "BLOCKED")
+                self.assertIsNone(read_delivery_ref(repo, "refs/heads/pa/" + task["id"]))
+                if scenario == "failed":
+                    self.assertIn("test_add failed", result["blocked_reason"])
+
     def test_two_concurrent_delivery_workers_claim_only_once(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

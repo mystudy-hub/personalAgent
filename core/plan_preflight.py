@@ -1,11 +1,14 @@
 """Unified pre-submission route validation and delivery preview for multi-step DAG plans."""
 
+import json
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from core.agent_router import AgentRouter, resolve_engine_mode
 from core.execution_options import infer_cli_family, infer_runtime, normalize_target_id
 from core.git_delivery import read_delivery_ref
+from core.git_snapshot import read_source_files
 from core.orchestrator import CustomPlanInput, PlanValidationError, validate_and_order_plan
 from core.project_inspector import expand_target_scope, inspect_project_structure
 from core.workflow_options import WorkflowOptions
@@ -27,6 +30,56 @@ def _issue(
         "node_ids": list(dict.fromkeys(node_ids or [])),
         "edges": list(edges or []),
     }
+
+
+def _npm_script(command):
+    """Resolve common npm invocations only. Workspace-specific routing belongs to npm."""
+    if not command or command[0].replace("\\", "/").split("/")[-1].lower() not in {"npm", "npm.cmd", "npm.exe"}:
+        return None
+    args = command[1:]
+    prefix = ""
+    positional = []
+    while args:
+        word, *args = args
+        if word == "--":
+            break
+        if word == "--prefix" and args:
+            prefix, *args = args
+        elif word.startswith("--prefix="):
+            prefix = word.partition("=")[2]
+        elif word in ("--offline", "--silent", "-s", "--if-present"):
+            continue
+        elif word.startswith("-"):
+            return None
+        else:
+            positional.append(word)
+    if positional[:1] in (["test"], ["t"], ["tst"]):
+        script = "test"
+    elif positional[:1] in (["run"], ["run-script"]) and len(positional) > 1:
+        script = positional[1]
+    else:
+        return None
+    prefix = prefix.replace("\\", "/").removeprefix("./").rstrip("/")
+    return ("package.json" if prefix in ("", ".") else prefix + "/package.json", script)
+
+
+def _npm_problem(repo, base_commit, allowed_paths, command):
+    target = _npm_script(command)
+    if not target:
+        return None
+    path, script = target
+    if path not in allowed_paths:
+        return f"npm 验证需要授权基线文件 {path}。"
+    try:
+        item, = read_source_files(repo, base_commit, {path})
+        manifest = json.loads(item.data)
+    except (ValueError, OSError, RecursionError, subprocess.SubprocessError):
+        return f"无法读取或解析基线中的 {path}。"
+    scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+    entry = scripts.get(script) if isinstance(scripts, dict) else None
+    if not isinstance(entry, str) or not entry.strip():
+        return f"基线中的 {path} 未定义脚本 {script}，请调整验证命令。"
+    return None
 
 
 def preflight_plan(
@@ -573,8 +626,8 @@ def preflight_plan(
                                      f"测试目录 {directory}/ 未授权或不存在。请添加到只读依赖。", node_ids=write_coding_ids))
         elif "unittest" in command and not any("test" in p.rsplit("/", 1)[-1] and p.endswith(".py") for p in allowed_paths):
             warnings.append(_issue("test_discovery", "warning", "未发现已授权的 Python 测试，请检查只读依赖。"))
-        if "--prefix" in command and "frontend" in command and "frontend/package.json" not in allowed_paths:
-            issues.append(_issue("missing_test_inputs", "error", "前端构建需要授权 frontend/ 及安装项目依赖。"))
+        if base_commit and (problem := _npm_problem(project_path, base_commit, allowed_paths, command)):
+            issues.append(_issue("invalid_npm_script", "error", problem, node_ids=write_coding_ids))
         if "unittest" in command and not any("frontend" in c for c in commands) and any(scope.startswith("frontend/") for scope in write_scopes(ordered_plan)):
             warnings.append(_issue("frontend_validation", "warning", "Python 测试不覆盖前端，请核对前端构建或测试命令。"))
     command = commands[0] if commands else []

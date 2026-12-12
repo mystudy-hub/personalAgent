@@ -1,12 +1,16 @@
 """Out-of-lock Git delivery orchestration with recoverable SQLite claim leases."""
 
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from threading import Event
 import json
 from pathlib import Path
 import subprocess
 from uuid import uuid4
 
 from core.git_candidate import import_reviewed_candidate
+from core.execution_diagnostics import redact_diagnostic
+from core.workflow_options import workflow
 from core.git_delivery import (
     DeliveryConflict,
     check_delivery_digest,
@@ -33,6 +37,7 @@ class DeliveryOutcome:
     commit: str | None = None
     pending_action: str | None = None
     reason: str | None = None
+    verified_runs: list[dict] | None = None
 
 
 def claim_delivery(manager, project_ids=None, *,
@@ -142,6 +147,45 @@ def _interpret_renew(result) -> DeliveryOutcome | None:
     return None
 
 
+def _verify_import(claim, plan, env, renew, lease_seconds, recheck):
+    """Run outside the SQLite lock. Cancel the supervised command on lost ownership or user control."""
+    from core.repo_execution import retest_candidate
+
+    snapshot = plan["execution_snapshot"]
+    cfg = snapshot["config"]
+    options = workflow(plan)
+    approval = claim.approval
+    if cfg["regression_runtime"] == "windows":
+        if snapshot.get("trusted_direct") != env.get("windows_trusted_direct", False):
+            raise DeliveryConflict("Windows 执行模式已变更，请重新预检。")
+        backend = {k: env.get(k) for k in ("windows_python", "windows_trusted_direct")}
+    else:
+        backend = {k: env.get(k) for k in ("distro", "user")}
+    commands = [cfg["test_command"], *options.additional_tests]
+    paths = options.candidate_files(snapshot["read_files"])
+    baseline = None
+    if plan.get("require_failing_baseline"):
+        summary = json.loads(approval["evidence"]).get("test_summary") or {}
+        baseline = summary.get("baseline")
+    cancel = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(retest_candidate, Path(approval["path"]), approval["candidate"], paths,
+                              commands, cancel=cancel, baseline=baseline, recheck=recheck, **backend)
+        try:
+            while not wait([pending], timeout=min(1, lease_seconds / 3)).done:
+                interrupted = _interpret_renew(renew())
+                if interrupted:
+                    cancel.set()
+                    try:
+                        pending.result()
+                    except InterruptedError:
+                        pass
+                    return interrupted
+            return pending.result()
+        finally:
+            cancel.set()
+
+
 def execute_delivery_git(
     claim: DeliveryClaim,
     *,
@@ -152,6 +196,7 @@ def execute_delivery_git(
     import_candidate=import_reviewed_candidate,
     create_ref=create_delivery_ref,
     check_authorization=None,
+    verify_import=None,
 ) -> DeliveryOutcome:
     """Run all external Git verification, pack import, and ref creation outside any SQLite lock."""
     approval = claim.approval
@@ -184,11 +229,28 @@ def execute_delivery_git(
                 return stop_outcome
         if check_authorization:
             check_authorization()
+        runs = None
+        if verify_import:
+            try:
+                runs = verify_import(renew)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                raise DeliveryConflict("交付复测失败，未创建分支。 " + redact_diagnostic(str(error))) from error
+            if isinstance(runs, DeliveryOutcome):
+                return runs
+            if not runs:
+                raise DeliveryConflict("交付复测缺少记录，未创建分支。")
+            if check_authorization:
+                check_authorization()
+            stop_outcome = _interpret_renew(renew())
+            if stop_outcome is not None:
+                return stop_outcome
+        if clock() >= approval["expires_at"]:
+            raise DeliveryConflict("Delivery approval expired")
         actual = create_ref(
             repo, approval["base_ref"], approval["base"],
             approval["target"], approval["candidate"],
         )
-        return DeliveryOutcome("completed", commit=actual)
+        return DeliveryOutcome("completed", commit=actual, verified_runs=runs)
     except (ValueError, DeliveryConflict, subprocess.SubprocessError, OSError) as error:
         return DeliveryOutcome("blocked", reason=str(error))
 
@@ -278,6 +340,8 @@ def finalize_delivery(manager, claim: DeliveryClaim, outcome: DeliveryOutcome) -
                 "ref": row["target"],
                 "commit": outcome.commit,
             }
+            if outcome.verified_runs:
+                detail["verified_runs"] = outcome.verified_runs
             if task["pending_action"]:
                 detail["superseded_pending_action"] = task["pending_action"]
             manager._transition(
@@ -298,18 +362,32 @@ def deliver_next_approval(
     check_digest=check_delivery_digest,
     import_candidate=import_reviewed_candidate,
     create_ref=create_delivery_ref,
+    regression_env=None,
 ) -> bool:
     claim = claim_delivery(manager, project_ids=project_ids, lease_seconds=lease_seconds)
     if claim is None:
         return False
+    task = manager.get_task(claim.approval["task_id"])
+    plan = task.get("plan") or {}
+    requested = workflow(plan).retest_before_delivery
+
     def recheck():
-        task = manager.get_task(claim.approval["task_id"])
-        if (task.get("plan") or {}).get("template") in ("multi_step", "repo_change"):
+        if plan.get("template") in ("multi_step", "repo_change"):
             manager.execution_config(task)
+        if requested and not json.loads(claim.approval["evidence"]).get("retest_before_delivery"):
+            raise DeliveryConflict("审批记录缺少交付复测授权。")
+
+    def verify(renew):
+        def check_command():
+            recheck()
+            if manager.clock() >= claim.approval["expires_at"]:
+                raise DeliveryConflict("Delivery approval expired")
+        return _verify_import(claim, plan, regression_env or {}, renew, lease_seconds, check_command)
 
     outcome = execute_delivery_git(
         claim,
         check_authorization=recheck,
+        verify_import=verify if requested else None,
         clock=manager.clock,
         renew=lambda: renew_and_check_delivery(
             manager, claim.approval["id"], claim.claim_token, lease_seconds=lease_seconds,

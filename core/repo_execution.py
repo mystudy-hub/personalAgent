@@ -2,9 +2,9 @@
 
 import asyncio
 import base64
-from dataclasses import dataclass
+from contextlib import contextmanager
+from functools import partial
 import json
-import re
 from pathlib import Path
 from threading import Event
 from tempfile import TemporaryDirectory
@@ -15,17 +15,10 @@ from core.csv_coding import CsvCandidate
 from core.execution_options import infer_cli_family
 from core.git_candidate import build_candidate
 from core.git_snapshot import SourceFile, read_source_files
+from core.regression_evidence import (
+    RepoTestResult, _baseline_summary, _validate_discovery, skipped_regressions, summarize_test_run as summarize_test_run,
+)
 from core.wsl_framed_adapter import WslFramedAdapter
-
-
-RESERVED_SUPERVISION_EXITS = frozenset({124, 125})
-
-
-@dataclass(frozen=True)
-class RepoTestResult:
-    exit_code: int
-    output: bytes
-    status: str = "exited"
 
 
 class WslRepoAdapter(WslFramedAdapter):
@@ -170,43 +163,6 @@ def run_repo_test_revision(
     return _parse_repo_test_report(asyncio.run(_execute()))
 
 
-def summarize_test_run(result: RepoTestResult) -> dict:
-    text = result.output.decode("utf-8", "replace")
-    counts = re.findall(r"(?im)^\s*(?:Ran |collected |ℹ tests )(\d+)(?: tests?| items?|\s*$)", text)
-    failures = re.findall(r"(?m)^(?:FAIL: |ERROR: |FAILED |✖ )([^\n\r]{1,250})", text)
-    zero = bool(re.search(r"(?i)\b(?:ran 0 tests?|collected 0 items?|no tests (?:ran|found|collected)|0 tests? collected)\b", text))
-    setup_error = bool(re.search(
-        r"(?im)ModuleNotFoundError:|ImportError:|Failed to import test module|"
-        r"cannot find module|command not found|No module named |error collecting |"
-        r"can't open file |No such file or directory|unrecognized arguments:", text))
-    return {"status": result.status, "exit": result.exit_code, "tests": int(counts[-1]) if counts else None,
-            "failed_cases": failures[:20], "zero_tests": zero or (bool(counts) and int(counts[-1]) == 0),
-            "setup_error": setup_error}
-
-
-def _validate_discovery(result: RepoTestResult, command: list[str], *, baseline: bool, required: bool) -> dict:
-    summary = summarize_test_run(result)
-    python_tests = any(item.replace("\\", "/").rsplit("/", 1)[-1] in ("unittest", "pytest", "pytest.exe") for item in command)
-    if summary["zero_tests"] or (python_tests and result.exit_code == 5):
-        raise ValueError("验证不足：没有发现测试，请检查测试命令和只读依赖。")
-    if summary["setup_error"] or result.exit_code in (126, 127):
-        raise ValueError("测试环境或依赖缺失，请检查命令和只读依赖。")
-    if baseline and required and python_tests and (result.exit_code != 1 or not summary["failed_cases"]):
-        raise ValueError("基线失败缺少具体用例，无法确认缺陷已复现。")
-    return summary
-
-
-def _baseline_summary(result: RepoTestResult, command: list[str], required: bool) -> dict:
-    if result.status != "exited":
-        raise ValueError(f"Baseline regression did not complete normally ({result.status}, exit {result.exit_code})")
-    if required and result.exit_code in RESERVED_SUPERVISION_EXITS:
-        raise ValueError(f"Baseline regression exited with reserved supervision status {result.exit_code}")
-    summary = _validate_discovery(result, command, baseline=True, required=required and result.exit_code != 0)
-    if required and result.exit_code == 0:
-        raise ValueError("Baseline unexpectedly passed when require_failing_baseline=True")
-    return summary
-
-
 def collect_repo_evidence(*, test_command, additional_tests=(), require_failing_baseline=False, **kwargs):
     """Every configured check must pass on the candidate. Only the primary command must reproduce a bug."""
     runs = []
@@ -231,66 +187,82 @@ def collect_repo_evidence(*, test_command, additional_tests=(), require_failing_
     return result
 
 
-def _collect_single(*, candidate_paths=None, repo: Path, store: Path, base: str, candidate: str,
-                          allowed_paths: list[str], test_command: list[str],
-                          distro: str | None = None, user: str | None = None,
-                          windows_python: Path | None = None,
-                          windows_trusted_direct: bool = False,
-                          cancel: Event | None = None,
-                          require_failing_baseline: bool = False) -> dict:
-    if cancel is not None and cancel.is_set():
-        raise InterruptedError("Repository regression cancelled")
-    if windows_trusted_direct:
-        if distro or user:
+@contextmanager
+def _revision_runner(*, distro=None, user=None, windows_python=None, windows_trusted_direct=False, cancel=None):
+    """Use the same execution backend for the original pair and any delivery recheck."""
+    if distro or user:
+        if windows_python is not None or windows_trusted_direct:
             raise ValueError("Select one regression backend")
-        from core.windows_regression import run_windows_trusted_test_revision
-
-        base_exit, base_out = run_windows_trusted_test_revision(
-            repo, base, allowed_paths, test_command, cancel=cancel,
-        )
-        baseline_res = RepoTestResult(exit_code=base_exit, output=base_out, status="exited")
-        if cancel is not None and cancel.is_set():
-            raise InterruptedError("Windows trusted regression cancelled")
-        baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
-        cand_exit, cand_out = run_windows_trusted_test_revision(
-            store, candidate, candidate_paths if candidate_paths is not None else allowed_paths, test_command, cancel=cancel,
-        )
-        candidate_res = RepoTestResult(exit_code=cand_exit, output=cand_out, status="exited")
-    elif windows_python is None:
         if not distro or not user:
             raise ValueError("WSL regression requires a distro and user")
-        baseline_res = run_repo_test_revision(
-            repo, base, allowed_paths, test_command, distro, user, cancel=cancel,
-        )
-        if cancel is not None and cancel.is_set():
-            raise InterruptedError("WSL regression cancelled")
-        baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
-        candidate_res = run_repo_test_revision(
-            store, candidate, candidate_paths if candidate_paths is not None else allowed_paths, test_command, distro, user, cancel=cancel,
-        )
-    else:
-        if distro or user:
-            raise ValueError("Select one regression backend")
-        from core.windows_regression import run_windows_test_revision, stage_python_runtime
+        yield partial(run_repo_test_revision, distro=distro, user=user, cancel=cancel)
+        return
 
-        with TemporaryDirectory(prefix="pa-win-runtime-") as runtime_temp:
-            staged_python = stage_python_runtime(windows_python, Path(runtime_temp) / "python")
-            base_exit, base_out = run_windows_test_revision(
-                repo, base, allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
-            )
-            baseline_res = RepoTestResult(exit_code=base_exit, output=base_out, status="exited")
-            if cancel is not None and cancel.is_set():
-                raise InterruptedError("Windows regression cancelled")
-            baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
-            cand_exit, cand_out = run_windows_test_revision(
-                store, candidate, candidate_paths if candidate_paths is not None else allowed_paths, test_command, staged_python=staged_python, cancel=cancel,
-            )
-            candidate_res = RepoTestResult(exit_code=cand_exit, output=cand_out, status="exited")
+    from core.windows_regression import (
+        run_windows_test_revision, run_windows_trusted_test_revision, stage_python_runtime,
+    )
+
+    def windows(backend, *args):
+        code, output = backend(*args, cancel=cancel)
+        return RepoTestResult(code, output)
+
+    if windows_trusted_direct:
+        yield partial(windows, run_windows_trusted_test_revision)
+    elif windows_python is not None:
+        with TemporaryDirectory(prefix="pa-win-runtime-") as temp:
+            staged = stage_python_runtime(windows_python, Path(temp) / "python")
+            yield partial(windows, partial(run_windows_test_revision, staged_python=staged))
+    else:
+        raise ValueError("No regression backend configured")
+
+
+def retest_candidate(repo, commit, paths, commands, *, cancel, recheck=None, baseline=None, **backend):
+    """Verify the immutable imported commit before creating its delivery ref."""
+    results = []
+    with _revision_runner(cancel=cancel, **backend) as run:
+        for index, command in enumerate(commands):
+            if recheck:
+                recheck()
+            if cancel.is_set():
+                raise InterruptedError("Delivery verification cancelled")
+            result = run(repo, commit, paths, command)
+            try:
+                summary = _validate_discovery(result, command, baseline=False, required=False)
+                if index == 0 and baseline and skipped_regressions(baseline, summary):
+                    raise ValueError("复现缺陷的用例在交付复测中被跳过。")
+                if result.status != "exited" or result.exit_code:
+                    failures = ", ".join(summary["failed_cases"][:3])
+                    raise ValueError(f"{result.status} exit={result.exit_code} {failures}".strip())
+            except ValueError as error:
+                raise ValueError(f"{' '.join(command)} — {error}") from error
+            results.append({"command": " ".join(command), **summary})
+    return results
+
+
+def _collect_single(*, candidate_paths=None, repo: Path, store: Path, base: str, candidate: str,
+                    allowed_paths: list[str], test_command: list[str],
+                    distro: str | None = None, user: str | None = None,
+                    windows_python: Path | None = None,
+                    windows_trusted_direct: bool = False,
+                    cancel: Event | None = None,
+                    require_failing_baseline: bool = False) -> dict:
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("Repository regression cancelled")
+    with _revision_runner(distro=distro, user=user, windows_python=windows_python,
+                          windows_trusted_direct=windows_trusted_direct, cancel=cancel) as run:
+        baseline_res = run(repo, base, allowed_paths, test_command)
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("Repository regression cancelled")
+        baseline_summary = _baseline_summary(baseline_res, test_command, require_failing_baseline)
+        paths = candidate_paths if candidate_paths is not None else allowed_paths
+        candidate_res = run(store, candidate, paths, test_command)
 
     def log_payload(raw: bytes) -> dict:
         return {"encoding": "base64", "data": base64.b64encode(raw).decode("ascii")}
 
     candidate_summary = _validate_discovery(candidate_res, test_command, baseline=False, required=False)
+    if require_failing_baseline and (missing := skipped_regressions(baseline_summary, candidate_summary)):
+        raise ValueError(f"验证不足：候选提交跳过了基线失败用例 {missing[:3]}")
     result = {
         "test_summary": {"baseline": baseline_summary, "candidate": candidate_summary},
         "command": " ".join(test_command),
